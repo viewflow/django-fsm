@@ -62,6 +62,36 @@ To invoke a transition and persist the change:
         post.publish()
         post.save()
 
+Conditions and permissions can point to methods declared later in the class
+body with ``this``. It works like ``self``, but for class-level declarations:
+``this.can_publish`` is resolved to the instance method when the transition
+is checked. This keeps all transitions and their rules in one place, at the
+top of the class:
+
+.. code-block:: python
+
+    from django_fsm import FSMField, transition, this
+
+    class BlogPost(models.Model):
+        state = FSMField(default='draft', protected=True)
+        text = models.TextField()
+
+        @transition(field=state, source='draft', target='published',
+                    conditions=[this.can_publish])
+        def publish(self):
+            pass
+
+        @transition(field=state, source='published', target='hidden',
+                    permission=this.can_hide)
+        def hide(self):
+            pass
+
+        def can_publish(self):
+            return len(self.text) >= 300
+
+        def can_hide(self, user):
+            return user.is_staff
+
 
 Conditions and Permissions
 --------------------------
@@ -71,7 +101,8 @@ Conditions
 
 Use the ``conditions`` argument to enforce rules before a transition is
 allowed. Conditions are callables that take the model instance and return
-a boolean:
+a boolean, or ``this.method_name`` references to model methods (see
+`Quick start`_):
 
 .. code-block:: python
 
