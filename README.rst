@@ -9,8 +9,9 @@ and plain Python objects.
 Define states and transitions on the class. Your views can then call
 methods like ``post.publish()`` instead of assigning a new state directly.
 Each transition checks the source state and business conditions before
-running the method. Check user permissions with ``has_transition_perm()``
-or let a UI or REST integration handle them.
+running the method. Your view can check user permissions separately
+with ``has_transition_perm()`` or delegate authorization to a UI or REST
+`integration <Viewflow and Django REST Framework integrations_>`_.
 
 
 Installation
@@ -20,8 +21,11 @@ Installation
 
     python -m pip install django-fsm
 
-Plain Python classes need no other dependencies. Django models require
-Django 5.2 or later. To install Django along with ``django-fsm``, use:
+Plain Python classes need no other dependencies. See
+`Plain Python State Machines`_ for an example.
+
+Django models require Django 5.2 or later. To install Django along with
+``django-fsm``, use:
 
 .. code-block:: console
 
@@ -53,9 +57,10 @@ The ``protected=True`` option prevents direct state modification:
     post = BlogPost()
     post.state = 'published'  # Raises AttributeError
 
-The transition sets ``post.state`` to ``'published'`` in memory before
-the method body runs. If the method raises an exception, the state reverts
-to ``'draft'``. Call ``save()`` after a successful transition to persist it.
+Calling ``post.publish()`` sets ``post.state`` to ``'published'`` in memory
+before the method body runs. If the method raises an exception, the
+transition restores ``'draft'`` in memory but leaves any database writes
+intact. After a successful transition, call ``save()`` to persist the new state.
 
 Create and apply migrations for the model. Then try this in the Django
 shell, assuming your app is called ``blog``:
@@ -71,28 +76,31 @@ shell, assuming your app is called ``blog``:
     assert post.state == 'published'
 
 Calling ``post.publish()`` again raises ``TransitionNotAllowed`` because the
-post is no longer a draft. To check the source state and conditions without
-running the transition, use ``can_proceed()``:
+post is no longer a draft. ``can_proceed()`` checks the source state and
+conditions without running the transition:
 
 .. code-block:: python
 
     assert not can_proceed(post.publish)
 
-To include the user's permission in the check, use
-``has_transition_perm()`` (see `Permissions`_).
+``has_transition_perm()`` also checks the user's permission (see `Permissions`_).
 
-If publishing should notify users, wrap the transition and ``save()`` in
-``transaction.atomic()``. Register the notification with
-``transaction.on_commit()`` inside that block so it only runs after a
-successful commit.
+If the method writes to the database, wrap the transition and ``save()``
+in ``transaction.atomic()`` so those writes can roll back together.
+To notify users only after a successful commit, register the notification
+with ``transaction.on_commit()`` inside the same block.
 
-Use ``this`` in a decorator to refer to a method defined later in the class.
-For example, ``this.can_publish`` resolves to the post's ``can_publish()``
-method when the condition is checked. You can group the transitions at the
-top of the class and define their rules below:
+In this alternative definition of ``BlogPost``, publishing requires at
+least 300 characters of text. To try it, use a fresh Django app. Define
+the model below, then create and apply its migrations.
+
+Use the ``this`` helper to group transitions at the top of the class and
+define their rules below. When the transition checks the condition, it resolves
+``this.can_publish`` to the method on the post:
 
 .. code-block:: python
 
+    from django.db import models
     from django_fsm import FSMField, transition, this
 
     class BlogPost(models.Model):
@@ -147,6 +155,9 @@ state.
 
 .. code-block:: python
 
+    from django.db import models
+    from django_fsm import FSMField, transition
+
     def can_publish(instance):
         return bool(instance.title and instance.body)
 
@@ -168,7 +179,8 @@ the ``blog`` app defines a custom permission in ``Meta.permissions``:
 
 .. code-block:: python
 
-    from django_fsm import FSMField, transition, has_transition_perm
+    from django.db import models
+    from django_fsm import FSMField, transition
 
     class BlogPost(models.Model):
         state = FSMField(default='draft')
@@ -185,13 +197,14 @@ Create and apply the migration, then grant ``blog.can_publish`` to users
 or groups that should be able to publish.
 
 A direct call such as ``post.publish()`` does not check user permissions.
-Let an integration handle authorization or do it in your view before
-running the transition. ``has_transition_perm()`` checks the source state,
-conditions and user permission together:
+Your view or integration must authorize the user before running the
+transition. ``has_transition_perm()`` checks the source state, conditions
+and user permission together:
 
 .. code-block:: python
 
     from django.core.exceptions import PermissionDenied
+    from django_fsm import has_transition_perm
 
     if not has_transition_perm(post.publish, request.user):
         raise PermissionDenied
@@ -208,6 +221,7 @@ state. Here the task stays pending until ``review()`` returns:
 
 .. code-block:: python
 
+    from django.db import models
     from django_fsm import FSMField, RETURN_VALUE, transition
 
     class Task(models.Model):
@@ -224,6 +238,7 @@ Here it selects the target before ``review()`` starts:
 
 .. code-block:: python
 
+    from django.db import models
     from django_fsm import FSMField, GET_STATE, transition
 
     def review_target(task, score):
@@ -239,12 +254,17 @@ Here it selects the target before ``review()`` starts:
 
     assert Task().review(85) == 'approved'
 
+In both examples, an unlisted target raises ``InvalidTargetState`` and
+the task stays pending. ``GET_STATE`` rejects the target before ``review()``
+runs. ``RETURN_VALUE`` can only detect the error after ``review()`` returns.
+
 
 Plain Python State Machines
 ---------------------------
 
-Use ``State`` for plain Python classes. You don't need Django models or
-settings:
+Use ``State`` for plain Python classes without Django models or settings.
+Pass ``states=None`` to use string values directly. The transition below
+defines the allowed move from ``'draft'`` to ``'published'``:
 
 .. code-block:: python
 
@@ -268,13 +288,14 @@ Upgrading from django-fsm 3.x
 Version 5.0 uses the Viewflow transition engine. For a fixed target,
 django-fsm 3.x applied the new state after the method returned.
 Version 5.0 applies it **before the method body runs**. Code that reads
-``self.state`` inside the method therefore sees the target state in 5.0.
+``self.state`` inside the method therefore sees the target state.
 
 ``GET_STATE`` also computes and applies its target before the method runs.
 ``RETURN_VALUE`` applies the target after the method returns.
 
-If the method raises, the adapter restores the source state in memory, or
-applies ``on_error`` when specified. This does not undo database writes or
+If the method raises, the adapter restores the source state in memory
+by default. If you specify ``on_error``, the adapter applies that state
+instead. Neither action undoes database writes or
 external side effects performed by the method. Use ``transaction.atomic()``
 around the transition and ``save()`` when those database writes must roll
 back together.
@@ -282,6 +303,14 @@ back together.
 
 Viewflow and Django REST Framework integrations
 -----------------------------------------------
+
+All three mixins check the current user's permission before running a
+transition. Declare ``permission`` on each transition you want to restrict.
+
+These mixins expect a flow class that takes the model instance as its
+constructor argument. For example, if ``PostFlow`` wraps a ``BlogPost`` and
+defines a ``State`` attribute named ``state``, set ``flow_state = PostFlow.state``
+on the admin or viewset.
 
 With ``django-viewflow`` installed, you can add transitions to the Django
 admin or a Viewflow viewset:
