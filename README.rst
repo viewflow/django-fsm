@@ -6,10 +6,11 @@ Django-friendly finite state machine support.
 ``django-fsm`` adds simple, declarative state management for Django models
 and plain Python objects.
 
-Define states and transitions explicitly instead of spreading state
-assignments across views and models. Transitions check source states and
-business conditions before running a method. Permissions are checked
-explicitly with ``has_transition_perm()`` or by UI/REST integrations.
+Define states and transitions on the class. Your views can then call
+methods like ``post.publish()`` instead of assigning a new state directly.
+Each transition checks the source state and business conditions before
+running the method. Check user permissions with ``has_transition_perm()``
+or let a UI or REST integration handle them.
 
 
 Installation
@@ -19,12 +20,12 @@ Installation
 
     python -m pip install django-fsm
 
-For plain Python classes, no other dependencies are required. To use with Django models, make sure Django is installed or specify the extra:
+Plain Python classes need no other dependencies. Django models require
+Django 5.2 or later. To install Django along with ``django-fsm``, use:
 
 .. code-block:: console
 
     python -m pip install 'django-fsm[django]'
-
 
 
 Quick start
@@ -36,14 +37,14 @@ the ``@transition`` decorator:
 .. code-block:: python
 
     from django.db import models
-    from django_fsm import FSMField, transition, can_proceed
+    from django_fsm import FSMField, transition
 
     class BlogPost(models.Model):
         state = FSMField(default='draft', protected=True)
 
         @transition(field=state, source='draft', target='published')
         def publish(self):
-            """Side-effects when publishing a post (e.g. notify users, update cache)."""
+            pass
 
 The ``protected=True`` option prevents direct state modification:
 
@@ -52,21 +53,43 @@ The ``protected=True`` option prevents direct state modification:
     post = BlogPost()
     post.state = 'published'  # Raises AttributeError
 
-To invoke a transition and persist the change:
+The transition sets ``post.state`` to ``'published'`` in memory before
+the method body runs. If the method raises an exception, the state reverts
+to ``'draft'``. Call ``save()`` after a successful transition to persist it.
+
+Create and apply migrations for the model. Then try this in the Django
+shell, assuming your app is called ``blog``:
 
 .. code-block:: python
 
-    post = BlogPost.objects.get(pk=post_id)
+    from blog.models import BlogPost
+    from django_fsm import can_proceed
 
-    if can_proceed(post.publish):
-        post.publish()
-        post.save()
+    post = BlogPost.objects.create()
+    post.publish()
+    post.save()
+    assert post.state == 'published'
 
-Conditions and permissions can point to methods declared later in the class
-body with ``this``. It works like ``self``, but for class-level declarations:
-``this.can_publish`` is resolved to the instance method when the transition
-is checked. This keeps all transitions and their rules in one place, at the
-top of the class:
+Calling ``post.publish()`` again raises ``TransitionNotAllowed`` because the
+post is no longer a draft. To check the source state and conditions without
+running the transition, use ``can_proceed()``:
+
+.. code-block:: python
+
+    assert not can_proceed(post.publish)
+
+To include the user's permission in the check, use
+``has_transition_perm()`` (see `Permissions`_).
+
+If publishing should notify users, wrap the transition and ``save()`` in
+``transaction.atomic()``. Register the notification with
+``transaction.on_commit()`` inside that block so it only runs after a
+successful commit.
+
+Use ``this`` in a decorator to refer to a method defined later in the class.
+For example, ``this.can_publish`` resolves to the post's ``can_publish()``
+method when the condition is checked. You can group the transitions at the
+top of the class and define their rules below:
 
 .. code-block:: python
 
@@ -92,6 +115,21 @@ top of the class:
         def can_hide(self, user):
             return user.is_staff
 
+Calling ``post.hide()`` directly skips the permission check. In your view,
+use ``has_transition_perm()`` to pass the current user to ``can_hide()``.
+Only staff members can hide a published post through this view:
+
+.. code-block:: python
+
+    from django.core.exceptions import PermissionDenied
+    from django_fsm import has_transition_perm
+
+    if not has_transition_perm(post.hide, request.user):
+        raise PermissionDenied
+
+    post.hide()
+    post.save()
+
 
 Conditions and Permissions
 --------------------------
@@ -99,10 +137,13 @@ Conditions and Permissions
 Conditions
 ~~~~~~~~~~
 
-Use the ``conditions`` argument to enforce rules before a transition is
-allowed. Conditions are callables that take the model instance and return
-a boolean, or ``this.method_name`` references to model methods (see
-`Quick start`_):
+Each entry in ``conditions`` can be a callable or a reference to a model
+method such as ``this.can_publish`` (see `Quick start`_). A standalone
+callable receives the model instance. Both forms must return a boolean.
+
+All conditions must pass. If any returns ``False``, calling the transition
+raises ``TransitionNotAllowed`` without running the method or changing the
+state.
 
 .. code-block:: python
 
@@ -111,35 +152,46 @@ a boolean, or ``this.method_name`` references to model methods (see
 
     class BlogPost(models.Model):
         state = FSMField(default='draft')
+        title = models.CharField(max_length=200)
+        body = models.TextField()
 
-        @transition(field=state, source='draft', target='published', conditions=[can_publish])
+        @transition(field=state, source='draft', target='published',
+                    conditions=[can_publish])
         def publish(self):
             pass
 
 Permissions
 ~~~~~~~~~~~
 
-You can guard transitions with permissions and verify them using
-``has_transition_perm``:
+The ``permission`` argument can name a Django permission. In this example,
+the ``blog`` app defines a custom permission in ``Meta.permissions``:
 
 .. code-block:: python
 
-    from django_fsm import transition, has_transition_perm
+    from django_fsm import FSMField, transition, has_transition_perm
 
     class BlogPost(models.Model):
         state = FSMField(default='draft')
 
-        @transition(field=state, source='draft', target='published', permission='blog.can_publish')
+        class Meta:
+            permissions = [('can_publish', 'Can publish blog posts')]
+
+        @transition(field=state, source='draft', target='published',
+                    permission='blog.can_publish')
         def publish(self):
             pass
 
-A direct call such as ``post.publish()`` does not check user permissions.
-Use ``has_transition_perm()`` before calling it, as below, or use an
-integration that performs the check.
+Create and apply the migration, then grant ``blog.can_publish`` to users
+or groups that should be able to publish.
 
-In your view:
+A direct call such as ``post.publish()`` does not check user permissions.
+Let an integration handle authorization or do it in your view before
+running the transition. ``has_transition_perm()`` checks the source state,
+conditions and user permission together:
 
 .. code-block:: python
+
+    from django.core.exceptions import PermissionDenied
 
     if not has_transition_perm(post.publish, request.user):
         raise PermissionDenied
@@ -151,9 +203,8 @@ In your view:
 Dynamic Targets
 ---------------
 
-When the target state depends on runtime logic or method results:
-
-- ``RETURN_VALUE(*allowed_states)`` selects the target from the method's return value:
+Use ``RETURN_VALUE(*allowed_states)`` when the method returns the target
+state. Here the task stays pending until ``review()`` returns:
 
 .. code-block:: python
 
@@ -162,19 +213,38 @@ When the target state depends on runtime logic or method results:
     class Task(models.Model):
         status = FSMField(default='pending')
 
-        @transition(field=status, source='pending', target=RETURN_VALUE('approved', 'rejected'))
+        @transition(field=status, source='pending',
+                    target=RETURN_VALUE('approved', 'rejected'))
         def review(self, score):
             return 'approved' if score >= 80 else 'rejected'
 
-- ``GET_STATE(func, states=[...])`` calculates the target state before the
-  transition runs, based on the instance and method arguments.
+Use ``GET_STATE`` when the method needs to see the new state as it runs.
+The callback receives the instance and the arguments passed to the method.
+Here it selects the target before ``review()`` starts:
+
+.. code-block:: python
+
+    from django_fsm import FSMField, GET_STATE, transition
+
+    def review_target(task, score):
+        return 'approved' if score >= 80 else 'rejected'
+
+    class Task(models.Model):
+        status = FSMField(default='pending')
+
+        @transition(field=status, source='pending',
+                    target=GET_STATE(review_target, states=['approved', 'rejected']))
+        def review(self, score):
+            return self.status
+
+    assert Task().review(85) == 'approved'
 
 
 Plain Python State Machines
 ---------------------------
 
-``State`` also works with plain Python classes without Django database models
-or settings:
+Use ``State`` for plain Python classes. You don't need Django models or
+settings:
 
 .. code-block:: python
 
@@ -195,10 +265,10 @@ or settings:
 Upgrading from django-fsm 3.x
 -----------------------------
 
-Version 5.0 uses the Viewflow transition engine. Ordinary targets are now
-applied **before the method body runs**; django-fsm 3.x applied them after
-the method returned. Code that reads ``self.state`` inside a transition
-therefore observes the target state in 5.0.
+Version 5.0 uses the Viewflow transition engine. For a fixed target,
+django-fsm 3.x applied the new state after the method returned.
+Version 5.0 applies it **before the method body runs**. Code that reads
+``self.state`` inside the method therefore sees the target state in 5.0.
 
 ``GET_STATE`` also computes and applies its target before the method runs.
 ``RETURN_VALUE`` applies the target after the method returns.
@@ -210,14 +280,20 @@ around the transition and ``save()`` when those database writes must roll
 back together.
 
 
-Viewflow Pro Integrations
--------------------------
+Viewflow and Django REST Framework integrations
+-----------------------------------------------
 
-``django-fsm`` integrates out of the box with Viewflow Pro and Django REST Framework:
+With ``django-viewflow`` installed, you can add transitions to the Django
+admin or a Viewflow viewset:
 
-- ``django_fsm.admin.FlowAdminMixin``: Viewflow Admin integration for state workflows.
-- ``django_fsm.viewset.FlowViewsMixin``: Viewflow Viewset workflows.
-- ``django_fsm.rest.FlowRESTMixin``: Optional Django REST Framework viewset integration (requires ``django-fsm[rest]``).
+- ``django_fsm.admin.FlowAdminMixin`` adds transition actions to the
+  Django admin change form.
+- ``django_fsm.viewset.FlowViewsMixin`` shows available transitions on
+  the detail page and adds a state chart to the list page.
+
+For Django REST Framework, install ``django-fsm[rest]``.
+``django_fsm.rest.FlowRESTMixin`` adds endpoints to list and run transitions
+on a viewset. This mixin works without Viewflow or Viewflow Pro.
 
 
 Documentation & Contributing
