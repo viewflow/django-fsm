@@ -438,12 +438,16 @@ class LifecycleTests(TestCase):
             with self.subTest(stage=stage):
                 job = new_job(pause=stage)
                 async with suspended(job, job.compute("done", token=1)) as task:
-                    events = list(job.events)
                     with self.assertRaises(RuntimeError):
                         job.inspect()
                     with self.assertRaises(RuntimeError):
                         await asyncio.wait_for(job.probe(), 5)
-                    self.assertEqual(job.events, events)
+                    # The sync post receiver for compute may still be running.
+                    # Neither competing call may reach its condition or signals.
+                    self.assertNotIn(("check",), job.events)
+                    for _, _, instance, data in self.payloads:
+                        if instance is job:
+                            self.assertEqual(data["name"], "compute")
                     self.assertEqual(await asyncio.wait_for(job.advance(), 5), "b")
                     self.assertEqual(await asyncio.wait_for(new_job().probe(), 5), "new")
                     job.release.set()
