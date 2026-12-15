@@ -103,3 +103,34 @@ def receiver(
 
 
 post_transition.connect(receiver, sender=Job)
+
+
+# AC7. Typed consumers may combine ordinary and asynchronous predicates.
+async def ready(job: Job) -> bool:
+    return bool(job.pk)
+
+
+async def allowed(job: Job, user: Any) -> bool:
+    return bool(user)
+
+
+class AsyncJob(Job):
+    @transition(
+        field="status",
+        source="new",
+        target="done",
+        conditions=[lambda job: True, ready],
+        permission=allowed,
+    )
+    async def complete(self) -> int:
+        return 42
+
+
+async def use_async(job: AsyncJob, user: Any) -> int:
+    from django_fsm import acan_proceed, ahas_transition_perm
+
+    if await acan_proceed(job.complete) and await ahas_transition_perm(
+        job.complete, user
+    ):
+        return await job.complete()
+    return 0

@@ -14,6 +14,7 @@ import inspect
 from functools import partial, partialmethod
 from typing import Any, List, Optional, TYPE_CHECKING
 
+from asgiref.sync import sync_to_async
 from django.db import models
 from django.db.models.query_utils import DeferredAttribute
 
@@ -26,6 +27,10 @@ from .base import (
     TransitionDescriptor,
     TransitionMethod,
     TransitionNotAllowed,
+    acan_proceed as acan_proceed,
+    ahas_transition_perm as ahas_transition_perm,
+    can_proceed as can_proceed,
+    has_transition_perm as has_transition_perm,
 )
 from .typing import Condition, Permission
 from .signals import post_transition, pre_transition
@@ -94,6 +99,16 @@ class _FSMTransition(Transition):
         super().__init__(*args, **kwargs)
         self.on_error = on_error
 
+    async def ahas_perm(self, instance, user):
+        # Preserve object-only grants from backends without async support.
+        permission = self.permission
+        if (
+            isinstance(permission, partial)
+            and permission.func is _has_django_permission
+        ):
+            return await sync_to_async(permission)(instance, user)
+        return await super().ahas_perm(instance, user)
+
     @property
     def name(self):
         return self.func.__name__
@@ -143,9 +158,7 @@ class _FSMTransitionBoundMethod(TransitionBoundMethod):
                     self.abort(exception)
                 raise
 
-        def before_transition(self):
-            # Reading a deferred source state may already select its proxy.
-            self.initial_class = type(self.parent._instance)
+        def prepare_signal(self):
             self.signal_kwargs = {
                 "sender": self.initial_class,
                 "instance": self.parent._instance,
@@ -160,21 +173,48 @@ class _FSMTransitionBoundMethod(TransitionBoundMethod):
                 "method_args": self.caller_args,
                 "method_kwargs": self.caller_kwargs,
             }
+
+        def before_transition(self):
+            self.prepare_signal()
             pre_transition.send(**self.signal_kwargs)
             self.pre_sent = True
 
-        def abort(self, exception=None):
+        async def abefore_transition(self):
+            self.prepare_signal()
+            await pre_transition.asend(**self.signal_kwargs)
+
+        def restore(self):
+            super().restore()
             self.parent._instance.__class__ = self.initial_class
-            super().abort(exception)
+
+        def apply_error(self, exception):
+            self.parent._state.set(self.parent._instance, self.transition.on_error)
+            self.signal_kwargs.update(
+                target=self.transition.on_error, exception=exception
+            )
+
+        def abort(self, exception=None):
+            self.restore()
             if (
                 isinstance(exception, Exception)
                 and self.transition.on_error is not None
             ):
-                self.parent._state.set(self.parent._instance, self.transition.on_error)
-                self.signal_kwargs.update(
-                    target=self.transition.on_error, exception=exception
-                )
+                self.apply_error(exception)
                 post_transition.send(**self.signal_kwargs)
+
+        async def aon_error(self, exception):
+            if self.transition.on_error is not None:
+                self.apply_error(exception)
+                await post_transition.asend(**self.signal_kwargs)
+
+        def success_signal(self):
+            self.signal_kwargs["target"] = (
+                None if self.target_state is DEFAULT else self.target_state
+            )
+            return self.signal_kwargs
+
+        async def aafter_transition(self):
+            await post_transition.asend(**self.success_signal())
 
         def commit(self, result):
             try:
@@ -182,10 +222,7 @@ class _FSMTransitionBoundMethod(TransitionBoundMethod):
             except BaseException as exception:
                 self.abort(exception)
                 raise
-            self.signal_kwargs["target"] = (
-                None if self.target_state is DEFAULT else self.target_state
-            )
-            post_transition.send(**self.signal_kwargs)
+            post_transition.send(**self.success_signal())
 
 
 class _FSMTransitionDescriptor(TransitionDescriptor):
@@ -644,15 +681,3 @@ def transition(
     return _field_transition(
         field, source, target, label, conditions, permission, custom, on_error
     )
-
-
-def can_proceed(
-    bound_method: TransitionBoundMethod, check_conditions: bool = True
-) -> bool:
-    """Check the source state and, optionally, the transition's conditions."""
-    return bound_method.can_proceed(check_conditions=check_conditions)
-
-
-def has_transition_perm(bound_method: TransitionBoundMethod, user: Any) -> bool:
-    """Check the source state, conditions and the user's permission."""
-    return bound_method.can_proceed() and bound_method.has_perm(user)

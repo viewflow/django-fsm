@@ -1,0 +1,127 @@
+"""AC7. Exercise optional sync integrations with valid, writable submissions."""
+
+from importlib.util import find_spec
+from unittest import skipUnless
+from unittest.mock import patch
+
+from django.contrib.admin import AdminSite, ModelAdmin
+from django.contrib.auth.models import User
+from django.core.exceptions import PermissionDenied
+from django.forms.models import BaseModelForm
+from django.http import Http404
+from django.test import RequestFactory, TestCase
+
+from django_fsm import State
+from .test_fsm__model import Report
+
+
+class ReportFlow:
+    state = State(str, default="new")
+
+    def __init__(self, report):
+        self.report = report
+
+    @state.transition(source="new", target="done", permission=None)
+    def publish(self):
+        pass
+
+    @state.transition(source="new", target="done", permission=None)
+    async def submit(self):
+        pass
+
+
+class ReportActions:
+    flow_state = ReportFlow.state
+
+    def get_transition_fields(self, request, obj, slug):
+        return ["text"]
+
+
+class WriteAttempt(Exception):
+    pass
+
+
+class SyncIntegrationTests(TestCase):
+    def setUp(self):
+        self.report = Report.objects.create(text="original", stage="new")
+        self.request = RequestFactory().post("/", {"text": "edited"})
+        self.request.user = User(is_staff=True, is_superuser=True)
+        self.request._dont_enforce_csrf_checks = True
+
+    def check_rejection(self, invoke, writer, extra_errors=()):
+        with patch.object(writer, "save", side_effect=WriteAttempt) as save:
+            # Positive control. A bad URL, invalid form or denial would fail here.
+            with self.assertRaises(WriteAttempt):
+                invoke("publish")
+            save.reset_mock()
+            try:
+                response = invoke("submit")
+            except (PermissionDenied, Http404, *extra_errors):
+                pass
+            except (TypeError, RuntimeError, ValueError) as exc:
+                self.assertRegex(str(exc), "(?i)async|coroutine|await")
+            except WriteAttempt:
+                self.fail("Async transition reached save() in a synchronous view")
+            else:
+                self.assertTrue(400 <= response.status_code < 500)
+            save.assert_not_called()
+
+    @skipUnless(
+        find_spec("viewflow") and find_spec("viewflow.urls"), "requires django-viewflow"
+    )
+    def test_ac7_admin(self):
+        from django_fsm.admin import FlowAdminMixin
+
+        class Admin(ReportActions, FlowAdminMixin, ModelAdmin):
+            pass
+
+        admin = Admin(Report, AdminSite())
+        self.check_rejection(
+            lambda slug: admin.transition_view(self.request, str(self.report.pk), slug),
+            Report,
+        )
+
+    @skipUnless(
+        find_spec("viewflow") and find_spec("viewflow.urls"), "requires django-viewflow"
+    )
+    def test_ac7_viewflow(self):
+        from viewflow.urls import ModelViewset
+        from django_fsm.viewset import FlowViewsMixin
+
+        class Views(ReportActions, FlowViewsMixin, ModelViewset):
+            model = Report
+
+        view = Views.transition_view_class.as_view(model=Report, viewset=Views())
+        self.check_rejection(
+            lambda slug: view(self.request, pk=str(self.report.pk), slug=slug),
+            BaseModelForm,
+        )
+
+    @skipUnless(
+        find_spec("drf_spectacular") and find_spec("rest_framework"),
+        "requires rest extra",
+    )
+    def test_ac7_rest(self):
+        from rest_framework.exceptions import APIException
+        from rest_framework.serializers import ModelSerializer
+        from rest_framework.viewsets import ModelViewSet
+        from django_fsm.rest import FlowRESTMixin
+
+        class Serializer(ModelSerializer):
+            class Meta:
+                model = Report
+                fields = ["text"]
+
+        class Views(ReportActions, FlowRESTMixin, ModelViewSet):
+            queryset = Report.objects.all()
+            serializer_class = Serializer
+
+        def invoke(slug):
+            view = Views()
+            view.request = self.request
+            view.request.data = self.request.POST
+            view.format_kwarg = None
+            view.kwargs = {"pk": self.report.pk, "slug": slug}
+            return view.transition(self.request, **view.kwargs)
+
+        self.check_rejection(invoke, Serializer, (APIException,))

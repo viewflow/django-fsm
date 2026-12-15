@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from typing import Any, Dict, Mapping, Iterable, List, Optional, Tuple, Type, TypeVar
 from .this_object import ThisObject
@@ -24,6 +25,18 @@ from .typing import (
 #: Bound from the predicates passed to ``State.transition`` so typed
 #: conditions/permissions keep their parameter type at the registration site.
 T = TypeVar("T")
+
+
+async def _await_if_needed(value: Any) -> Any:
+    return await value if inspect.isawaitable(value) else value
+
+
+def _require_sync(value: Any, advice: str) -> Any:
+    if inspect.isawaitable(value):
+        if inspect.iscoroutine(value):
+            value.close()
+        raise TypeError(f"Unexpected awaitable. Use {advice}.")
+    return value
 
 
 class TransitionNotAllowed(Exception):
@@ -164,19 +177,27 @@ class Transition:
         Conditions are evaluated in declaration order and short-circuit on
         the first falsy result, same as :meth:`conditions_met`.
         """
-        conditions = [
-            (
-                condition.resolve(instance.__class__)
-                if isinstance(condition, ThisObject)
-                else condition
-            )
-            for condition in self.conditions
-        ]
-        for condition in conditions:
-            result = condition(instance)
+        for condition in self._conditions(instance):
+            result = _require_sync(condition(instance), "acan_proceed()")
             if not result:
                 return condition, result
         return None
+
+    async def aget_unmet_condition(
+        self, instance: object
+    ) -> Optional[Tuple[Condition, Any]]:
+        for condition in self._conditions(instance):
+            result = await _await_if_needed(condition(instance))
+            if not result:
+                return condition, result
+        return None
+
+    def _conditions(self, instance: object) -> Iterable[TransitionFunction]:
+        for condition in self.conditions:
+            if isinstance(condition, ThisObject):
+                yield condition.resolve(type(instance))
+            else:
+                yield condition
 
     def resolve_precall_target(
         self, instance: object, args: Any, kwargs: Any
@@ -191,7 +212,9 @@ class Transition:
         """
         target = self.target
         if isinstance(target, State.GET_STATE):
-            resolved = target.func(instance, *args, **kwargs)
+            resolved = _require_sync(
+                target.func(instance, *args, **kwargs), "an async transition"
+            )
             self._check_allowed(resolved, target.states)
             return resolved
         return target
@@ -226,6 +249,12 @@ class Transition:
 
     def has_perm(self, instance: object, user: UserModel) -> bool:
         """Checks if the given user has permission to perform this transition."""
+        return _require_sync(self._permission(instance, user), "ahas_transition_perm()")
+
+    async def ahas_perm(self, instance: object, user: UserModel) -> bool:
+        return await _await_if_needed(self._permission(instance, user))
+
+    def _permission(self, instance: object, user: UserModel) -> Any:
         if self.permission is DEFAULT:
             return False  # Protected by default
         if self.permission is None:
@@ -300,45 +329,102 @@ class TransitionBoundMethod:
             self.target_state: StateValue
             self.transition: Transition
 
-        def begin(self) -> None:
+        def lookup(self) -> None:
             self.initial_state = self.parent._state.get(self.parent._instance)
             transition = self.parent._descriptor.get_transition(self.initial_state)
 
             if transition is None:
                 raise NoTransition(self.parent.label, self.initial_state)
 
-            unmet = transition.get_unmet_condition(self.parent._instance)
+            self.transition = transition
+            self.initial_class = type(self.parent._instance)
+
+        def check(self, unmet: Optional[Tuple[Condition, Any]]) -> None:
             if unmet is not None:
                 failed_condition, result = unmet
-                unmet_message = getattr(result, "message", "")
                 raise TransitionConditionsUnmet(
-                    transition, failed_condition, unmet_message
+                    self.transition, failed_condition, getattr(result, "message", "")
                 )
 
-            self.transition = transition
+        def apply_target(self, target: StateValue) -> None:
+            self.target_state = target
+            if target is not DEFAULT:
+                self.parent._state.set(self.parent._instance, target)
+
+        def begin(self) -> None:
+            self.lookup()
+            self.check(self.transition.get_unmet_condition(self.parent._instance))
             self.before_transition()
-            if isinstance(transition.target, State.RETURN_VALUE):
+            if isinstance(self.transition.target, State.RETURN_VALUE):
                 self.target_state = DEFAULT
             else:
-                self.target_state = transition.resolve_precall_target(
-                    self.parent._instance, self.caller_args, self.caller_kwargs
+                self.apply_target(
+                    self.transition.resolve_precall_target(
+                        self.parent._instance, self.caller_args, self.caller_kwargs
+                    )
                 )
-                if self.target_state is not DEFAULT:
-                    self.parent._state.set(self.parent._instance, self.target_state)
+
+        async def arun(self) -> Any:
+            instance = self.parent._instance
+            self.lookup()
+            try:
+                self.check(await self.transition.aget_unmet_condition(instance))
+                await self.abefore_transition()
+            except asyncio.CancelledError:
+                self.restore()
+                raise
+
+            try:
+                target = self.transition.target
+                if isinstance(target, State.GET_STATE):
+                    resolved = await _await_if_needed(
+                        target.func(instance, *self.caller_args, **self.caller_kwargs)
+                    )
+                    self.transition._check_allowed(resolved, target.states)
+                    self.apply_target(resolved)
+                elif not isinstance(target, State.RETURN_VALUE):
+                    self.apply_target(target)
+
+                result = await self.parent.original(
+                    *self.caller_args, **self.caller_kwargs
+                )
+                await _await_if_needed(self.finish(result))
+            except BaseException as exception:
+                self.restore()
+                if isinstance(exception, Exception):
+                    await self.aon_error(exception)
+                raise
+
+            # Receivers observe a committed transition, even if dispatch fails.
+            await self.aafter_transition()
+            return result
+
+        async def abefore_transition(self) -> None:
+            """Dispatch pre-transition callbacks."""
+
+        async def aon_error(self, exception: Exception) -> None:
+            """Handle a failure after successful pre-transition dispatch."""
+
+        async def aafter_transition(self) -> None:
+            """Dispatch post-transition callbacks."""
 
         def before_transition(self) -> None:
             """Hook after validation, before resolving or applying the target."""
 
         def abort(self, exception: Optional[BaseException] = None) -> None:
+            self.restore()
+
+        def restore(self) -> None:
             self.parent._state.set(self.parent._instance, self.initial_state)
 
         def commit(self, result: Any) -> None:
-            if isinstance(self.transition.target, State.RETURN_VALUE):
-                self.target_state = self.transition.resolve_return_value_target(result)
-                if self.target_state is not DEFAULT:
-                    self.parent._state.set(self.parent._instance, self.target_state)
+            _require_sync(self.finish(result), "an async transition")
 
-            self.parent._state.transition_succeed(
+        def finish(self, result: Any) -> Any:
+            if isinstance(self.transition.target, State.RETURN_VALUE):
+                self.apply_target(self.transition.resolve_return_value_target(result))
+
+            return self.parent._state.transition_succeed(
                 self.parent._instance,
                 self.parent,
                 self.initial_state,
@@ -362,10 +448,12 @@ class TransitionBoundMethod:
         """Call the unwrapped class method."""
         return self._func(self._instance, *args, **kwargs)
 
+    def _current_transition(self) -> Optional[Transition]:
+        return self._descriptor.get_transition(self._state.get(self._instance))
+
     def can_proceed(self, check_conditions: bool = True) -> bool:
         """Check is transition available."""
-        current_state = self._state.get(self._instance)
-        transition = self._descriptor.get_transition(current_state)
+        transition = self._current_transition()
         if transition:
             return (
                 transition.conditions_met(self._instance) if check_conditions else True
@@ -373,8 +461,7 @@ class TransitionBoundMethod:
         return False
 
     def has_perm(self, user: UserModel) -> bool:
-        current_state = self._state.get(self._instance)
-        transition = self._descriptor.get_transition(current_state)
+        transition = self._current_transition()
         if transition:
             return transition.has_perm(self._instance, user)
         return False
@@ -382,8 +469,7 @@ class TransitionBoundMethod:
     @property
     def label(self) -> str:
         """Transition human-readable label."""
-        current_state = self._state.get(self._instance)
-        transition = self._descriptor.get_transition(current_state)
+        transition = self._current_transition()
         if transition:
             return transition.label
         else:
@@ -392,7 +478,34 @@ class TransitionBoundMethod:
             except AttributeError:
                 return self._func.__name__.title()
 
+    @property
+    def is_async(self) -> bool:
+        return inspect.iscoroutinefunction(self._func)
+
+    async def _acall(self, *args: Any, **kwargs: Any) -> Any:
+        # Identity matters even for equal model instances. Only the outermost
+        # call owns the entry, so nested calls cannot release it prematurely.
+        owners = self._state._owners
+        key = id(self._instance)
+        task = asyncio.current_task()
+        wrapper = self.Wrapper(self, args, kwargs)
+        if key in owners:
+            if owners[key] is not task:
+                raise RuntimeError("Another task is running a transition on this field")
+            return await wrapper.arun()
+
+        owners[key] = task
+        try:
+            return await wrapper.arun()
+        finally:
+            del owners[key]
+
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if self.is_async:
+            return self._acall(*args, **kwargs)
+        owner = self._state._owners.get(id(self._instance))
+        if owner is not None and owner is not asyncio.current_task():
+            raise RuntimeError("Another task is running a transition on this field")
         wrapper = self.Wrapper(self, args, kwargs)
         wrapper.begin()
         try:
@@ -537,6 +650,7 @@ class State:
     ANY = MARKER("ANY")
 
     def __init__(self, states: Any, default: StateValue = None):
+        self._owners: Dict[int, Optional[asyncio.Task]] = {}
         self._default = default
         self._setter = None
         self._getter = None
@@ -558,7 +672,7 @@ class State:
     def get(self, instance: object) -> Any:
         """Get the state from the underline class instance."""
         if self._getter:
-            value = self._getter(instance)
+            value = _require_sync(self._getter(instance), "a synchronous state getter")
             if self._default is not None:
                 return self._default if value is None or value == "" else value
             else:
@@ -568,7 +682,7 @@ class State:
     def set(self, instance: object, value: StateValue) -> None:
         """Get the state of the underline class instance."""
         if self._setter:
-            self._setter(instance, value)
+            _require_sync(self._setter(instance, value), "a synchronous state setter")
         else:
             setattr(instance, self.propname, value)
 
@@ -579,9 +693,10 @@ class State:
         source: State,
         target: State,
         **kwargs: Any,
-    ) -> None:
+    ) -> Any:
         if self._on_success:
-            self._on_success(instance, descriptor, source, target, **kwargs)
+            return self._on_success(instance, descriptor, source, target, **kwargs)
+        return None
 
     @property
     def propname(self) -> str:
@@ -731,3 +846,26 @@ def can_proceed(
 def has_transition_perm(bound_method: TransitionBoundMethod, user: Any) -> bool:
     """Check the source state, conditions and the user's permission."""
     return bound_method.can_proceed() and bound_method.has_perm(user)
+
+
+async def acan_proceed(
+    bound_method: TransitionBoundMethod, check_conditions: bool = True
+) -> bool:
+    """Check the source and optionally await conditions in declaration order."""
+    transition = bound_method._current_transition()
+    if transition is None:
+        return False
+    if not check_conditions:
+        return True
+    return await transition.aget_unmet_condition(bound_method._instance) is None
+
+
+async def ahas_transition_perm(bound_method: TransitionBoundMethod, user: Any) -> bool:
+    """Check the source, conditions and permission, awaiting async predicates."""
+    instance = bound_method._instance
+    transition = bound_method._current_transition()
+    if transition is None:
+        return False
+    if await transition.aget_unmet_condition(instance) is not None:
+        return False
+    return await transition.ahas_perm(instance, user)
