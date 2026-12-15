@@ -139,6 +139,65 @@ Only staff members can hide a published post through this view:
     post.save()
 
 
+Async transitions
+-----------------
+
+Use the same decorator on an ``async def`` method, either with a Django
+field or with standalone ``State.transition``. Calling the method creates a
+coroutine. Validation, signals and state changes start when you await it.
+
+.. code-block:: python
+
+    from django.core.exceptions import PermissionDenied
+    from django.db import models
+    from django_fsm import FSMField, ahas_transition_perm, transition
+
+    class Order(models.Model):
+        state = FSMField(default="new", protected=True)
+
+        @transition(field=state, source="new", target="paid",
+                    permission="shop.change_order")
+        async def pay(self, gateway):
+            receipt = await gateway.charge(
+                self.pk, idempotency_key=f"pay-{self.pk}"
+            )
+            await self.asave(update_fields=["state"])
+            return receipt
+
+    async def pay_order(pk, user, gateway):
+        order = await Order.objects.aget(pk=pk)
+        if not await ahas_transition_perm(order.pay, user):
+            raise PermissionDenied
+        return await order.pay(gateway)
+
+Load the state field eagerly. Accessing a deferred field can trigger a
+synchronous query. State getters and setters must stay synchronous.
+Transitions never save automatically. A fixed target or a validated
+``GET_STATE`` result is visible inside the method, so you can save there.
+With ``RETURN_VALUE``, save after awaiting the transition.
+
+Use ``await acan_proceed(order.pay)`` to check the source and conditions,
+or pass ``check_conditions=False`` for the source alone. Permissions remain
+an explicit check. Conditions, permission callbacks, ``GET_STATE`` and
+``on_success`` can be synchronous or asynchronous. Synchronous callbacks
+run inline, so avoid blocking I/O. Sync checks and listings raise
+``TypeError`` for awaitable predicates. Admin, REST and Viewflow transition
+views only support synchronous actions.
+
+Django waits for pre-transition receivers before resolving the target.
+After pre succeeds, an exception through the success hook restores the
+source or applies the configured ``on_error`` state. Cancellation before
+commit restores the source and proxy class and skips ``on_error``.
+Success post-transition receivers see the committed state. If a receiver
+fails or is cancelled at that point, the target remains in place.
+
+Rollback only affects the in-memory state and proxy class. It cannot undo
+a database write or an external charge. Use an idempotency key for retries.
+While a transition is running, another asyncio task trying a transition
+on the same instance and field gets ``RuntimeError``. Nested calls in the
+same task are allowed. Separate instances of the same row are independent.
+
+
 Conditions and Permissions
 --------------------------
 

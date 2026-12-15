@@ -141,6 +141,7 @@ class FlowAdminMixin(object):
                         for transition in state.get_outgoing_transitions(
                             state.get(flow)
                         )
+                        if not getattr(flow, transition.slug).is_async
                     ],
                 }
             )
@@ -160,7 +161,7 @@ class FlowAdminMixin(object):
         if not transition or not isinstance(transition, TransitionBoundMethod):
             raise DisallowedModelAdminLookup
 
-        if not transition.has_perm(request.user):
+        if transition.is_async or not transition.has_perm(request.user):
             raise PermissionDenied
 
         if not transition.can_proceed():

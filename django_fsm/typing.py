@@ -4,11 +4,11 @@
 # This work is licensed under AGPL defined in file 'LICENSE' with the
 # additional permissions of 'LICENSE_EXCEPTION', both part of this package.
 
-from typing import Callable, Any, List, Union, Mapping, TypeVar, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, List, Mapping, TypeVar, Union
 from .this_object import ThisObject
 
 if TYPE_CHECKING:
-    from .base import TransitionMethod, Transition  # NOQA
+    from .base import State, TransitionMethod, Transition  # NOQA
 
 #: The flow class a predicate is registered on. Left free so a typed
 #: predicate (e.g. ``Callable[[Publication], bool]``) flows through to
@@ -17,13 +17,10 @@ T = TypeVar("T")
 
 UserModel = Any
 StateValue = Any
-#: ``Callable[[T], bool]`` rather than ``[object]``: under PEP 484 parameter
-#: contravariance, ``[object]`` rejects narrower predicates at the registration
-#: site. A free ``TypeVar`` accepts any concrete-param predicate while still
-#: enforcing that all conditions in one list share a compatible instance type
-#: (which a bare ``Any`` would silently drop). Runtime behavior is unchanged --
-#: predicates are still invoked with the flow instance.
-Condition = Union[ThisObject, Callable[[T], bool]]
-Permission = Union[ThisObject, Callable[[T, Any], bool]]
+ConditionResult = Union[bool, "State.CONDITION"]
+Condition = Union[
+    ThisObject, Callable[[T], Union[ConditionResult, Awaitable[ConditionResult]]]
+]
+Permission = Union[ThisObject, Callable[[T, Any], Union[bool, Awaitable[bool]]]]
 StateTransitions = Mapping["TransitionMethod", List["Transition"]]
 TransitionFunction = Callable[..., Any]
