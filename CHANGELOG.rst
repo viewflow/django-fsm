@@ -1,6 +1,23 @@
 Changelog
 =========
 
+django-fsm 5.1.0 2026-12-16
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Define transitions with ``async def`` on plain Python classes and Django
+  models. Use the existing decorators and await the transition method.
+  Plain Python classes need no Django installation.
+- Use ``acan_proceed()`` and ``ahas_transition_perm()`` to check transitions
+  with async conditions and permissions. Synchronous checks raise
+  ``TypeError`` if a predicate returns an awaitable.
+- Async transitions await dynamic targets, success hooks and Django signal
+  receivers. Cancellation before success restores the original state in
+  memory. Database writes and other side effects remain explicit.
+- Reject competing transitions from another asyncio task on the same
+  instance and state field. Nested transitions in the same task are allowed.
+- Hide async transitions in synchronous admin, REST and Viewflow integrations
+  and reject direct requests for those actions before saving changes.
+
 django-fsm 5.0.2 2026-11-13
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
