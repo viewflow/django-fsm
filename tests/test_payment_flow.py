@@ -78,3 +78,44 @@ class ExampleTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         for label in ("before", "after"):
             self.assertIn(label, result.stdout)
+
+
+class WorkerBoundaries(PaymentDatabase):
+    def test_no_implicit_notification_retry(self):
+        from examples.payment_flow import worker
+
+        p = load(self.db)
+        p.request(1250)
+        p.charge(lambda *_: "receipt")
+
+        def lost(*args):
+            raise TimeoutError
+
+        with self.assertRaises(TimeoutError):
+            p.notify(lost)
+        calls = []
+        worker(load(self.db), self.fail, lambda *args: calls.append(args))
+        self.assertEqual(calls, [])
+        self.assertEqual(load(self.db).record, p.record)
+
+    def test_receipt_immutable_after_notification(self):
+        from examples.payment_flow import Payment
+
+        class Archive(Payment):
+            @Payment.state.transition(source="notified", target="archived")
+            def archive(self):
+                pass
+
+        p = Archive(
+            self.db,
+            *self.db.execute(
+                "SELECT id,record,amount,receipt FROM payments"
+            ).fetchone(),
+        )
+        p.request(1250)
+        p.charge(lambda *_: "receipt")
+        p.notify(lambda *_: None)
+        p.receipt = "replacement"
+        with self.assertRaises(Conflict):
+            p.archive()
+        self.assertEqual(load(self.db).receipt, "receipt")

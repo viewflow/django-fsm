@@ -152,5 +152,79 @@ class Readers(unittest.TestCase):
         self.assertEqual(payment.state, "paid")
 
 
+class VerifiedTargets(unittest.TestCase):
+    def test_pending_write_export(self):
+        import django_fsm
+
+        self.assertIn("PendingWrite", django_fsm.__all__)
+        self.assertIsInstance(
+            django_fsm.PendingWrite(StateData("new"), "go", "claim").previous, StateData
+        )
+
+    def test_get_state_uses_verified_target_without_recomputing(self):
+        from django_fsm import InvalidTargetState
+
+        calls = []
+        p = build(
+            State.GET_STATE(
+                lambda *_: calls.append(1) or "paid", states=["paid", "failed"]
+            )
+        )()
+        with self.assertRaises(TimeoutError):
+            p.charge(lost)
+        key = p.record.key
+        with self.assertRaisesRegex(RecoveryConflict, "GET_STATE"):
+            p.charge.reconcile(key)
+        with self.assertRaises(InvalidTargetState):
+            p.charge.reconcile(key, "bogus")
+        self.assertEqual(p.record.key, key)
+        p.charge.reconcile(key, "failed")
+        self.assertEqual(p.state, "failed")
+        p.charge.reconcile(key, "failed")
+        self.assertEqual(calls, [1])
+
+    def test_completed_argument_validation(self):
+        for target, args in [
+            ("paid", ("paid",)),
+            (State.RETURN_VALUE("paid"), ()),
+            (State.GET_STATE(lambda *_: "paid"), ()),
+        ]:
+            with self.subTest(target=target):
+                p = build(target)()
+                p.charge(succeeded)
+                with self.assertRaises(RecoveryConflict):
+                    p.charge.reconcile(p.record.completed_key, *args)
+                p.charge.retry(p.record.completed_key, self.fail)
+
+    def test_invalid_claim_never_published(self):
+        class Record(StateData):
+            def validate(self):
+                super().validate()
+                if self.key:
+                    raise ValueError("claim rejected")
+
+        p = build()()
+        original = p.record = Record("pending")
+        with self.assertRaisesRegex(ValueError, "claim rejected"):
+            p.charge(self.fail)
+        self.assertIs(p.record, original)
+
+    def test_foreign_writer_during_initial_getter(self):
+        p = build()()
+        entered, leave = threading.Event(), threading.Event()
+        p.block_next_read = entered, leave
+        worker = threading.Thread(target=p.charge, args=(succeeded,))
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            self.assertFalse(p.charge.can_proceed())
+            with self.assertRaisesRegex(RuntimeError, "Another thread"):
+                p.charge(self.fail)
+        finally:
+            leave.set()
+            worker.join(5)
+        self.assertEqual(p.state, "paid")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -125,3 +125,87 @@ class SyncIntegrationTests(TestCase):
             return view.transition(self.request, **view.kwargs)
 
         self.check_rejection(invoke, Serializer, (APIException,))
+
+
+class DurableReport:
+    state = State(str, default="new")
+
+    def __init__(self, report):
+        self.report = report
+
+    @state.persist()
+    def save(self, write):
+        raise AssertionError("A request cannot commit a claim")
+
+    def forbidden(self, *args):
+        raise AssertionError("Generic actions must skip durable predicates")
+
+    @state.transition(
+        source="new", target="done", conditions=[forbidden], permission=forbidden
+    )
+    def publish(self):
+        raise AssertionError("A request cannot execute this transition")
+
+
+class DurableActions(ReportActions):
+    flow_state = DurableReport.state
+
+
+class PersistentIntegrationTests(TestCase):
+    setUp = SyncIntegrationTests.setUp
+
+    @skipUnless(
+        find_spec("viewflow") and find_spec("viewflow.urls"), "requires django-viewflow"
+    )
+    def test_admin(self):
+        from django_fsm.admin import FlowAdminMixin
+
+        class Admin(DurableActions, FlowAdminMixin, ModelAdmin):
+            pass
+
+        admin = Admin(Report, AdminSite())
+        with self.assertRaises(PermissionDenied):
+            admin.transition_view(self.request, str(self.report.pk), "publish")
+        context = {}
+        with patch.object(ModelAdmin, "render_change_form"):
+            admin.render_change_form(
+                self.request, context, change=True, obj=self.report
+            )
+        self.assertEqual(context["transitions"], [])
+
+    @skipUnless(
+        find_spec("viewflow") and find_spec("viewflow.urls"), "requires django-viewflow"
+    )
+    def test_viewflow(self):
+        from viewflow.urls import ModelViewset
+        from django_fsm.viewset import FlowViewsMixin
+
+        class Views(DurableActions, FlowViewsMixin, ModelViewset):
+            model = Report
+
+        views = Views()
+        view = Views.transition_view_class.as_view(model=Report, viewset=views)
+        with self.assertRaises(PermissionDenied):
+            view(self.request, pk=str(self.report.pk), slug="publish")
+        with patch.object(ModelViewset, "get_detail_page_object_actions") as base:
+            views.get_detail_page_object_actions(self.request, self.report)
+        base.assert_called_once_with(self.request, self.report)
+
+    @skipUnless(
+        find_spec("drf_spectacular") and find_spec("rest_framework"),
+        "requires rest extra",
+    )
+    def test_rest(self):
+        from rest_framework.exceptions import PermissionDenied as Denied
+        from rest_framework.viewsets import ModelViewSet
+        from django_fsm.rest import FlowRESTMixin
+
+        class Views(DurableActions, FlowRESTMixin, ModelViewSet):
+            queryset = Report.objects.all()
+
+        view = Views()
+        view.request = self.request
+        view.kwargs = {"pk": self.report.pk, "slug": "publish"}
+        with self.assertRaises(Denied):
+            view.transition(self.request, **view.kwargs)
+        self.assertEqual(view.transitions(self.request).data["transitions"], [])

@@ -216,3 +216,33 @@ class Marketplace(unittest.TestCase):
         self.assertEqual(p.transfer_id, "local")
         p.refresh_from_db()
         self.assertEqual(p.transfer_id, saved)
+
+    def test_verify_capture_after_lost_response(self):
+        from django_fsm import RecoveryConflict
+
+        self.bank.lose_response = True
+        with self.assertRaises(TimeoutError):
+            self.order.capture(self.bank)
+        self.order.refresh_from_db()
+        self.order.verify(self.bank)
+        self.order.refresh_from_db()
+        self.assertEqual((self.order.state, self.order.charge_id), ("paid", "ch_pi_1"))
+        self.assertEqual(self.bank.calls(), 1)
+        with self.assertRaises(RecoveryConflict):
+            self.order.verify(self.bank)
+
+    def test_verify_checks_allocation_before_lookup(self):
+        from unittest.mock import Mock
+        from django_fsm import RecoveryConflict
+
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        p = self.order.payouts.first()
+        self.bank.lose_response = True
+        with self.assertRaises(TimeoutError):
+            p.transfer(self.bank)
+        p.amount += 1
+        stripe = Mock()
+        with self.assertRaises(RecoveryConflict):
+            p.verify(stripe)
+        stripe.transfer.lookup.assert_not_called()

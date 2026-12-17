@@ -196,3 +196,21 @@ class WorkerTests(PaymentDatabase):
             with self.assertRaises(Conflict):
                 b.charge.reconcile(key)
             self.assertEqual(load(second).receipt, "verified")
+
+    def test_worker_does_not_supersede_running_charge(self):
+        def send(key, amount):
+            before = self.load().record
+            worker(self.path, lambda *_: "competing")
+            self.assertEqual(self.load().record, before)
+            return "verified"
+
+        self.load().charge(send)
+        self.assertEqual(self.load().receipt, "verified")
+
+    def test_decline_does_not_save_unverified_receipt(self):
+        p = self.load()
+        with self.assertRaises(TimeoutError):
+            p.charge(lambda *_: (_ for _ in ()).throw(TimeoutError))
+        p.receipt = "unverified"
+        p.charge.reconcile(p.record.key, via=p.fail)
+        self.assertIsNone(self.load().receipt)
