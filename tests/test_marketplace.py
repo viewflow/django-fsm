@@ -276,3 +276,35 @@ class Marketplace(unittest.TestCase):
         with self.assertRaises(RecoveryConflict):
             p.verify(stripe)
         stripe.transfer.lookup.assert_not_called()
+
+    def test_claim_checks_parent_charge_even_outside_worker(self):
+        from django_fsm import ConcurrentTransition, RecoveryConflict
+
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        payout = self.order.payouts.first()
+        self.Order.objects.filter(pk=self.order.pk).update(charge_id="replaced")
+        with self.assertRaises(ConcurrentTransition):
+            payout.transfer(self.bank)
+        self.Order.objects.filter(pk=self.order.pk).update(charge_id="")
+        payout = self.Payout.objects.get(pk=payout.pk)
+        with self.assertRaises(RecoveryConflict):
+            payout.transfer(self.bank)
+        payout.refresh_from_db()
+        self.assertIsNone(payout.read().key)
+        self.assertEqual(self.bank.calls(), 1)
+
+    def test_worker_refreshes_parent_before_payout_scan(self):
+        from examples.marketplace.models import process_order
+
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        self.order.charge_id = "stale"
+        process_order(self.order, self.bank)
+        self.assertEqual(self.order.state, "settled")
+        for payout in self.order.payouts.all():
+            reference = self.bank.transfer.lookup(
+                payout.read().completed_key,
+                dict(seller=payout.seller, amount=payout.amount, charge_id="ch_pi_1"),
+            )
+            self.assertEqual(reference, payout.transfer_id)
