@@ -92,6 +92,10 @@ class Payment:
         self.receipt = provider(self.charge.key, self.amount)
         return self.receipt
 
+    @state.transition(source="pending", target="failed")
+    def fail(self):
+        """Record a definitive decline without contacting the provider."""
+
 
 def worker(database, provider):
     """Discover pending work on every start. The amount is immutable once pending."""

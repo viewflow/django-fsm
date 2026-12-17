@@ -129,6 +129,8 @@ If ``key = payment.record.key`` is set, a direct call raises
   ``payment.charge.reconcile(key, via=payment.fail)``. Its conditions and
   method run before a single write records the failure and clears the claim.
   The method must take no additional arguments and perform no external work.
+  It may call nested local transitions. They commit together and cannot
+  claim another key or reenter the interrupted operation.
   The save hook receives ``write.transition == 'fail'``. Only save a new
   receipt on successful payment.
 - If ``charge`` uses ``target=State.RETURN_VALUE('paid', 'failed')``, pass
@@ -138,10 +140,25 @@ If ``key = payment.record.key`` is set, a direct call raises
 - If the outcome is unclear, call ``payment.charge.defer(key)``. Save the
   ``review`` write so an operator can investigate before another attempt.
 
+Reconciliation must leave the original state. Use ``defer(key)`` to keep
+an uncertain payment pending. A conflicting outcome for a completed key
+raises ``RecoveryConflict``. Store ``completed_via`` with the rest of
+``StateData`` so a repeated decline can be recognized even if a nested
+transition changed the final state.
+
 A matching retry or reconciliation for the last completed key returns ``None`` without
 saving. Local assignments remain in memory. Reload the row to read the saved
 receipt, and discard stale instances after errors.
 
+Transition names identify saved operations. Before renaming or removing a
+method, stop new claims and resolve open ones, including deferred rows.
+Register ``@state.persist()`` once per shared ``State``. A subclass override
+does not replace the registered function. Registering again affects all
+classes sharing that state. For subclass-specific storage, have the hook
+call an ordinary overridable method on ``self``.
+
+Run ``PYTHONPATH=. python -S examples/payment_recovery.py`` to see how a
+confirmed decline survives a crash and a second worker scan.
 Run ``PYTHONPATH=. python -S examples/payment_flow.py`` from the checkout to
 see a worker resume after a crash. See the `SQLite store <examples/durable_payment.py>`_,
 `recovery decisions <examples/payment_recovery.py>`_,

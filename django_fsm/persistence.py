@@ -24,6 +24,7 @@ class StateData:
     requires_review: bool = False
     completed_key: str | None = None
     completed_transition: str | None = None
+    completed_via: str | None = None
 
     def validate(self) -> None:
         identities = (
@@ -31,6 +32,7 @@ class StateData:
             self.transition,
             self.completed_key,
             self.completed_transition,
+            self.completed_via,
         )
         if (
             type(self.version) is not int
@@ -42,6 +44,7 @@ class StateData:
             )
             or (self.key is None) != (self.transition is None)
             or (self.completed_key is None) != (self.completed_transition is None)
+            or (self.completed_via and not self.completed_key)
             or (self.key and self.completed_key)
             or (self.requires_review and not self.key)
         ):
@@ -87,7 +90,8 @@ class Persistence:
     def __init__(self, state: State, callback: Callable[..., Any]):
         self.state = state
         self.callback = callback
-        self.active: dict[int, Execution | None] = {}
+        # The owner thread ID reserves the instance during the initial getter.
+        self.active: dict[int, Execution | int] = {}
         self.lock = Lock()
 
     def current(self, obj: Any) -> Execution | None:
@@ -95,7 +99,7 @@ class Persistence:
             if id(obj) not in self.active:
                 return None
             execution = self.active[id(obj)]
-        if execution is None:
+        if isinstance(execution, int):
             raise RuntimeError("Cannot reenter a state getter")
         if execution.owner != get_ident():
             raise RuntimeError("Another thread is executing this state")
@@ -104,15 +108,21 @@ class Persistence:
     def inspect(self, obj: Any) -> tuple[Any, StateData | None]:
         """Only the owner sees the live target and may enter nested calls."""
         with self.lock:
-            if id(obj) in self.active:
-                execution = self.active[id(obj)]
-                if execution is None:
-                    raise RuntimeError("Cannot reenter a state getter")
-                if execution.owner != get_ident():
-                    return execution.record.value, execution.record
-                return execution.value, None
+            active = self.active.get(id(obj))
+            if isinstance(active, Execution):
+                if active.owner != get_ident():
+                    return active.record.value, active.record
+                return active.value, None
+            if active == get_ident():
+                raise RuntimeError("Cannot reenter a state getter")
+        # No snapshot yet. Read independently, outside the registry lock.
         record = self.read(obj)
-        return record.value, record if record.transition is not None else None
+        with self.lock:
+            current = self.active.get(id(obj))
+            if isinstance(current, Execution):
+                return current.record.value, current.record
+        busy = current is not None or record.transition is not None
+        return record.value, record if busy else None
 
     def read(self, obj: Any) -> StateData:
         from .base import _require_sync
@@ -176,46 +186,33 @@ class Persistence:
                 transition=run.transition,
                 completed_key=None,
                 completed_transition=None,
+                completed_via=None,
             )
             run.claimed = True
         assert run.record.key
         return run.record.key
 
-    def _reconcile(
-        self,
-        execution: Execution,
-        wrapper: TransitionBoundMethod.Wrapper,
-        attempt: Attempt,
-    ) -> TransitionBoundMethod.Wrapper:
-        from .base import RecoveryConflict, State, TransitionBoundMethod, _require_sync
+    def _validate_via(self, method: TransitionBoundMethod, attempt: Attempt) -> None:
+        from .base import RecoveryConflict, TransitionBoundMethod
+
+        via = attempt.via
+        if via is not None and (
+            attempt.target is not DEFAULT
+            or not isinstance(via, TransitionBoundMethod)
+            or via._instance is not method._instance
+            or via._state is not self.state
+            or via._descriptor is method._descriptor
+            or via.is_async
+        ):
+            raise RecoveryConflict(
+                "Expected a different local transition on the same state"
+            )
+
+    @staticmethod
+    def _reconcile(wrapper: TransitionBoundMethod.Wrapper, attempt: Attempt) -> None:
+        from .base import RecoveryConflict, State
 
         target = wrapper.transition.target
-        via = attempt.via
-        if via is not None:
-            parent = wrapper.parent
-            if (
-                attempt.target is not DEFAULT
-                or not isinstance(via, TransitionBoundMethod)
-                or via._instance is not parent._instance
-                or via._state is not self.state
-                or via._descriptor is parent._descriptor
-                or via.is_async
-            ):
-                raise RecoveryConflict(
-                    "Expected a different local transition on the same state"
-                )
-            # Keep the original claim until the alternative commits. Do not
-            # dispatch another outer call or leave an unclaimed source row.
-            execution.resolving = True
-            alternative = via.Wrapper(via, (), {})
-            alternative.begin()
-            result = _require_sync(via.original(), "a synchronous recovery transition")
-            alternative.resolve_result(result)
-            if execution.value == execution.record.value:
-                raise RecoveryConflict("Recovery must leave the original state")
-            execution.transition = via._func.__name__
-            return alternative
-
         if isinstance(target, State.RETURN_VALUE):
             if attempt.target is DEFAULT:
                 raise RecoveryConflict("A verified RETURN_VALUE target is required")
@@ -224,7 +221,6 @@ class Persistence:
             raise RecoveryConflict("Only RETURN_VALUE accepts an explicit target")
         else:
             wrapper.apply_target(target)
-        return wrapper
 
     def run(
         self,
@@ -249,7 +245,7 @@ class Persistence:
             with self.lock:
                 if id(obj) in self.active:
                     raise RuntimeError("Concurrent transition on the same instance")
-                self.active[id(obj)] = None
+                self.active[id(obj)] = get_ident()
             try:
                 execution = Execution(self.read(obj), method)
                 with self.lock:
@@ -261,19 +257,35 @@ class Persistence:
         elif not execution.depth or execution.writing or execution.failed:
             raise RuntimeError("Cannot nest a transition outside the active method")
 
+        if (
+            not outer
+            and execution.resolving
+            and method._descriptor is execution.descriptor
+        ):
+            raise RecoveryConflict("Cannot reenter the interrupted transition")
+
         source = execution.value
         mark = len(execution.notifications)
         record = execution.record
         try:
+            via_name = None
             if attempt:
+                self._validate_via(method, attempt)
+                if attempt.via is not None:
+                    via_name = attempt.via._func.__name__
                 if not attempt.key:
                     raise RecoveryConflict("Missing operation key")
                 if (record.completed_key, record.completed_transition) == (
                     attempt.key,
                     execution.transition,
                 ):
-                    if attempt.defer or (
-                        attempt.target is not DEFAULT and attempt.target != record.value
+                    if (
+                        attempt.defer
+                        or (attempt.reconcile and via_name != record.completed_via)
+                        or (
+                            attempt.target is not DEFAULT
+                            and attempt.target != record.value
+                        )
                     ):
                         raise RecoveryConflict("Already completed")
                     return None
@@ -295,10 +307,16 @@ class Persistence:
                     self.write(obj, execution, "review", requires_review=True)
                 return None
 
-            if attempt and attempt.reconcile:
-                wrapper = self._reconcile(execution, wrapper, attempt)
+            if attempt and attempt.reconcile and attempt.via is None:
+                self._reconcile(wrapper, attempt)
                 result = None
             else:
+                if attempt and attempt.via is not None:
+                    execution.resolving = True
+                    method = attempt.via
+                    execution.transition = method._func.__name__
+                    wrapper = method.Wrapper(method, (), {})
+                    wrapper.lookup()
                 wrapper.prepare()
                 execution.depth += 1
                 try:
@@ -307,11 +325,15 @@ class Persistence:
                     )
                 finally:
                     execution.depth -= 1
-                if attempt and not execution.claimed:
+                if attempt and not attempt.reconcile and not execution.claimed:
                     raise RecoveryConflict(
                         "Retry did not use the original operation key"
                     )
                 wrapper.resolve_result(result)
+            if attempt and attempt.reconcile:
+                if execution.value == source:
+                    raise RecoveryConflict("Recovery must leave the original state")
+                result = None
             execution.notifications.append(wrapper.notify_success)
             if outer:
                 key = execution.record.key
@@ -325,6 +347,7 @@ class Persistence:
                     requires_review=False,
                     completed_key=key,
                     completed_transition=execution.record.transition,
+                    completed_via=via_name,
                 )
         except BaseException:
             del execution.notifications[mark:]

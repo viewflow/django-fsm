@@ -37,9 +37,13 @@ def recover(payment, provider, *, dedup_valid, lookup):
         # absence AND that no attempt can still reach the receiver.
         payment.charge.defer(key)
         return None
-    amount, receipt = confirmed
+    amount, status, receipt = confirmed
     if amount != payment.amount:
         raise ValueError("Provider amount differs from the payment")
+    if status == "declined":
+        return payment.charge.reconcile(key, via=payment.fail)
+    if status != "paid" or not receipt:
+        return payment.charge.defer(key)
     payment.receipt = receipt
     payment.charge.reconcile(key)
     return receipt
@@ -67,11 +71,13 @@ def attempt(directory, mode, crash):
 
         def provider(idempotency_key, amount):
             with remote:
+                status = "declined" if mode == "declined" else "paid"
                 remote.execute(
-                    "INSERT INTO calls VALUES (?,?)", (idempotency_key, amount)
+                    "INSERT INTO calls VALUES (?,?,?)",
+                    (idempotency_key, amount, status),
                 )
                 # Only the retry scenario has receiver-side deduplication.
-                if (
+                if status == "paid" and (
                     mode != "retry"
                     or not remote.execute(
                         "SELECT 1 FROM charges WHERE reference=?", (idempotency_key,)
@@ -83,13 +89,17 @@ def attempt(directory, mode, crash):
                     )
             if crash:
                 os._exit(17)
+            assert status == "paid"
             return "receipt-1"
 
         def lookup(key):
             if mode == "unresolved":
                 return None
             return remote.execute(
-                "SELECT amount,receipt FROM charges WHERE reference=?", (key,)
+                """SELECT calls.amount, calls.status, charges.receipt
+                   FROM calls LEFT JOIN charges USING (reference)
+                   WHERE calls.reference=?""",
+                (key,),
             ).fetchone()
 
         for payment in discover(db):
@@ -113,7 +123,7 @@ def demo(directory, mode):
                 "INSERT INTO payments VALUES (1,?,0,'new',NULL,NULL,NULL)",
                 (json.dumps(asdict(StateData("new"))),),
             )
-        remote.executescript("""CREATE TABLE calls(reference, amount);
+        remote.executescript("""CREATE TABLE calls(reference, amount, status);
                                 CREATE TABLE charges(reference, amount, receipt);""")
         load(db).request(1250)
         for phase, expected in [("crash", 17), ("resume", 0), ("rescan", 0)]:
@@ -125,23 +135,25 @@ def demo(directory, mode):
                 key = load(db).record.key
                 assert key
         p = load(db)
-        calls = remote.execute("SELECT * FROM calls").fetchall()
+        calls = remote.execute("SELECT reference, amount FROM calls").fetchall()
         assert calls == [(key, 1250)] * (2 if mode == "retry" else 1)
-        assert remote.execute("SELECT * FROM charges").fetchall() == [
-            (key, 1250, "receipt-1")
-        ]
-        if mode == "unresolved":
+        charges = remote.execute("SELECT * FROM charges").fetchall()
+        assert charges == ([] if mode == "declined" else [(key, 1250, "receipt-1")])
+        if mode == "declined":
+            assert p.state == "failed" and p.receipt is None and not discover(db)
+            assert p.charge.reconcile(key, via=p.fail) is None
+        elif mode == "unresolved":
             assert p.state == "pending" and p.record.key == key and p.receipt is None
             assert p.record.requires_review and not discover(db)
         else:
             assert p.state == "paid" and p.receipt == "receipt-1"
             assert p.charge.retry(key, None) is None
-        print(f"{mode}: calls={len(calls)} charges=1 state={p.state}")
+        print(f"{mode}: calls={len(calls)} charges={len(charges)} state={p.state}")
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 1:
-        for scenario in ("retry", "reconciled", "unresolved"):
+        for scenario in ("retry", "reconciled", "declined", "unresolved"):
             with tempfile.TemporaryDirectory() as path:
                 demo(Path(path), scenario)
     else:
