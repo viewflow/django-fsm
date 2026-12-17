@@ -86,3 +86,25 @@ class SQLiteTests(unittest.TestCase):
         self.db.execute("DROP TRIGGER fail")
         worker(self.path, self.fail)
         self.assertEqual(self.load().receipt, "r1")
+
+    def test_discovery_without_review_flag(self):
+        self.load().request(1250)
+        with self.db:
+            self.db.execute(
+                "UPDATE payments SET record=json_remove(record,'$.requires_review')"
+            )
+        worker(self.path, lambda key, amount: "r1")
+        self.assertEqual(self.load().receipt, "r1")
+
+    def test_discovery_excludes_review(self):
+        self.load().request(1250)
+
+        def lost(key, amount):
+            raise TimeoutError
+
+        with self.assertRaises(TimeoutError):
+            self.load().charge(lost)
+        p = self.load()
+        p.charge.defer(p.record.key)
+        worker(self.path, lambda *args: self.fail())
+        self.assertEqual(self.load().record, p.record)

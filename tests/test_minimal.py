@@ -168,3 +168,41 @@ def checkpoints(record):
         for entry in record.journal.get("steps", [])
         if "result" in entry
     }
+
+
+class NestedReplayTests(unittest.TestCase):
+    def test_completed_nested_replay(self):
+        class Flow:
+            state = State(None, default="pending")
+            allowed = True
+
+            @state.persist()
+            def save(self, write):
+                self.events.append(write.phase)
+                self.key = write.previous.key
+
+            @state.on_success()
+            def success(self, *args):
+                self.events.append("success")
+
+            @state.transition(source="pending", target="running")
+            def run(self, provider, amount):
+                return self.state, self.inner(provider, amount)
+
+            @state.transition(
+                source="running", target="done", conditions=[lambda p: p.allowed]
+            )
+            def inner(self, provider, amount):
+                return self.state, self.inner.step("charge", provider, amount)
+
+        flow = Flow()
+        flow.events = []
+        expected = ("running", ("done", 10))
+        self.assertEqual(flow.run(lambda key, amount: amount, 10), expected)
+        flow.allowed = False
+        flow.events.clear()
+        self.assertEqual(flow.run.retry(flow.key, self.fail, 10), expected)
+        with self.assertRaises(RecoveryConflict):
+            flow.run.retry(flow.key, self.fail, 11)
+        self.assertEqual(flow.state, "done")
+        self.assertEqual(flow.events, [])
