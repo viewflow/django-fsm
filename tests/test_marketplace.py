@@ -154,3 +154,65 @@ class Marketplace(unittest.TestCase):
         p.refresh_from_db()
         self.assertEqual(p.transfer_id, "tr_" + p.read().completed_key)
         self.assertEqual(self.bank.calls(p.seller), 1)
+
+    def test_prepare_rejects_replaced_charge(self):
+        from django_fsm import ConcurrentTransition
+
+        self.order.capture(self.bank)
+        original = self.order.charge_id
+        self.order.charge_id = "unrelated"
+        with self.assertRaises(ConcurrentTransition):
+            self.order.prepare_payouts()
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.charge_id, original)
+        self.assertEqual(self.order.state, "paid")
+        self.assertFalse(self.order.payouts.exists())
+
+    def test_complete_rejects_replaced_charge(self):
+        from django_fsm import ConcurrentTransition
+
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        for payout in self.order.payouts.all():
+            payout.transfer(self.bank)
+        self.order.charge_id = "unrelated"
+        with self.assertRaises(ConcurrentTransition):
+            self.order.complete()
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.charge_id, "ch_pi_1")
+        self.assertEqual(self.order.state, "settling")
+
+    def test_verify_requires_active_transfer_before_lookup(self):
+        from unittest.mock import Mock
+        from django_fsm import RecoveryConflict
+
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        p = self.order.payouts.first()
+        stripe = Mock()
+        with self.assertRaises(RecoveryConflict):
+            p.verify(stripe)
+        stripe.transfer.lookup.assert_not_called()
+        p.operation = {"key": "wrong", "transition": "other"}
+        with self.assertRaises(RecoveryConflict):
+            p.verify(stripe)
+        stripe.transfer.lookup.assert_not_called()
+        p.refresh_from_db()
+        p.transfer(self.bank)
+        saved = p.transfer_id
+        with self.assertRaises(RecoveryConflict):
+            p.verify(stripe)
+        stripe.transfer.lookup.assert_not_called()
+        self.assertEqual(p.transfer_id, saved)
+
+    def test_repeated_reconciliation_leaves_local_edits_unsaved(self):
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        p = self.order.payouts.first()
+        p.transfer(self.bank)
+        saved = p.transfer_id
+        p.transfer_id = "local"
+        p.transfer.reconcile(p.read().completed_key)
+        self.assertEqual(p.transfer_id, "local")
+        p.refresh_from_db()
+        self.assertEqual(p.transfer_id, saved)

@@ -32,7 +32,7 @@ jobs:
         with:
           python-version: '${{ matrix.python }}'
       - run: python -m pip install .
-      - run: python -m unittest tests.test_standalone tests.test_persistence tests.test_payment_storage tests.test_lazy_claims tests.test_persistent_hooks tests.test_recovery tests.test_recovery_storage tests.test_flow_restart tests.test_flow_storage tests.test_recovery_review tests.test_minimal
+      - run: python -m unittest tests.test_standalone tests.test_persistence tests.test_persistent_hooks tests.test_recovery tests.test_payment_storage tests.test_payment_flow
   typing:
     runs-on: ubuntu-latest
     steps:

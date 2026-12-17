@@ -1,4 +1,4 @@
-"""StateData success, eligibility and ownership regressions (#310 v8)."""
+"""StateData success hooks, eligibility and thread ownership."""
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
@@ -80,7 +80,7 @@ class Flow:
 
 
 class PersistentHooks(unittest.TestCase):
-    def test_ac17_rejected_completion(self):
+    def test_rejected_completion(self):
         p = Flow()
         p.reject = True
         with self.assertRaises(LookupError):
@@ -88,7 +88,7 @@ class PersistentHooks(unittest.TestCase):
         self.assertEqual(p.events, ["claim", "complete"])
         self.assertEqual(p.record.transition, "run")
 
-    def test_ac17_return_value(self):
+    def test_return_value(self):
         p = Flow()
         with self.assertRaises(fsm.InvalidTargetState):
             p.run(result="bad")
@@ -99,7 +99,7 @@ class PersistentHooks(unittest.TestCase):
             ["complete", ("new", "done", "done", None, {"result": "done"})],
         )
 
-    def test_ac17_callback_error_does_not_revert(self):
+    def test_callback_error_does_not_revert(self):
         p = Flow()
         p.hook_error = True
         with self.assertRaisesRegex(ValueError, "after commit"):
@@ -109,7 +109,7 @@ class PersistentHooks(unittest.TestCase):
         )
         self.assertEqual(p.state, "done")
 
-    def test_ac17_nesting(self):
+    def test_nesting(self):
         p = Flow()
         with self.assertRaises(LookupError):
             p.outer(abort=True)
@@ -124,14 +124,14 @@ class PersistentHooks(unittest.TestCase):
             ],
         )
 
-    def test_ac17_discard_failed_subtree(self):
+    def test_discard_failed_subtree(self):
         p = Flow()
         p.outer(catch=True)
         self.assertEqual(
             p.events, ["complete", ("new", "middle", "middle", None, {"catch": True})]
         )
 
-    def test_ac18_inspection(self):
+    def test_inspection(self):
         p = Flow()
         with self.assertRaises(fsm.InvalidTargetState):
             p.run("bad")
@@ -143,7 +143,7 @@ class PersistentHooks(unittest.TestCase):
         self.assertFalse(asyncio.run(fsm.ahas_transition_perm(p.other, None)))
         self.assertFalse(p.events)
 
-    def test_ac18_available(self):
+    def test_available(self):
         p = Flow()
         with self.assertRaises(fsm.InvalidTargetState):
             p.run("bad")
@@ -152,7 +152,7 @@ class PersistentHooks(unittest.TestCase):
         self.assertEqual([t.slug for t in available], [])
         self.assertFalse(p.events)
 
-    def test_ac18_lookup_then_guard(self):
+    def test_lookup_then_guard(self):
         p = Flow()
         with self.assertRaises(fsm.InvalidTargetState):
             p.run("bad")
@@ -163,7 +163,7 @@ class PersistentHooks(unittest.TestCase):
             p.other()
         self.assertFalse(p.events)
 
-    def test_ac17_get_state(self):
+    def test_get_state(self):
         p = Flow()
         p.other()
         self.assertEqual(
@@ -177,7 +177,7 @@ class PersistentHooks(unittest.TestCase):
             ],
         )
 
-    def test_ac19_thread_ownership(self):
+    def test_thread_ownership(self):
         entered, release = Event(), Event()
 
         class Worker:

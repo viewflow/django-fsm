@@ -1,5 +1,6 @@
 """Integration tests for the example's conditional SQLite writes."""
 
+from contextlib import closing
 from dataclasses import asdict
 import json
 from pathlib import Path
@@ -7,11 +8,12 @@ import sqlite3
 import tempfile
 import unittest
 
-from django_fsm import StateData
+from django_fsm import RecoveryRequired, StateData
+from examples.payment_recovery import load
 from examples.durable_payment import Conflict, Payment, worker
 
 
-class SQLiteTests(unittest.TestCase):
+class PaymentDatabase(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -35,6 +37,8 @@ class SQLiteTests(unittest.TestCase):
             ).fetchone(),
         )
 
+
+class SQLiteTests(PaymentDatabase):
     def test_request_rollback(self):
         self.db.execute("""CREATE TRIGGER fail BEFORE UPDATE ON payments
             WHEN NEW.state='pending' BEGIN SELECT RAISE(ABORT,'fail'); END""")
@@ -129,3 +133,66 @@ class SQLiteTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             p.charge.reconcile(p.record.key)
         self.assertEqual(self.load().amount, 1250)
+
+    def test_entire_row_on_rejected_request(self):
+        old = self.db.execute("SELECT * FROM payments").fetchone()
+        self.db.execute("""CREATE TRIGGER fail BEFORE UPDATE ON payments
+            WHEN NEW.state='pending' BEGIN SELECT RAISE(ABORT,'fail'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.load().request(1250)
+        self.assertEqual(self.db.execute("SELECT * FROM payments").fetchone(), old)
+
+    def test_stale_retry(self):
+        self.load().request(1250)
+
+        def lost(*args, **kwargs):
+            raise TimeoutError
+
+        with self.assertRaises(TimeoutError):
+            self.load().charge(lost)
+        a, b = self.load(), self.load()
+        key = a.record.key
+        with self.assertRaises(TimeoutError):
+            a.charge.retry(key, lost)
+        self.assertEqual(a.record.key, key)
+        self.assertEqual(a.record.version, b.record.version + 1)
+        with self.assertRaises(Conflict):
+            b.charge.retry(key, lost)
+
+
+class WorkerTests(PaymentDatabase):
+    def setUp(self):
+        super().setUp()
+        load(self.db).request(1250)
+
+    def test_new_reader_and_stale_reader_during_provider_call(self):
+        with closing(sqlite3.connect(self.path)) as second:
+            stale = load(second)
+
+            def provider(idempotency_key, amount):
+                fresh = load(second)
+                self.assertEqual(fresh.record.key, idempotency_key)
+                with self.assertRaises(RecoveryRequired):
+                    fresh.charge(self.fail)
+                with self.assertRaises(Conflict):
+                    stale.charge(lambda *args: self.fail())
+                return "receipt"
+
+            load(self.db).charge(provider)
+            self.assertEqual(load(second).receipt, "receipt")
+
+    def test_two_reconcilers(self):
+        def lost(*args, **kwargs):
+            raise TimeoutError
+
+        with self.assertRaises(TimeoutError):
+            load(self.db).charge(lost)
+        with closing(sqlite3.connect(self.path)) as second:
+            a, b = load(self.db), load(second)
+            key = a.record.key
+            a.receipt = "verified"
+            a.charge.reconcile(key)
+            b.receipt = "conflicting"
+            with self.assertRaises(Conflict):
+                b.charge.reconcile(key)
+            self.assertEqual(load(second).receipt, "verified")

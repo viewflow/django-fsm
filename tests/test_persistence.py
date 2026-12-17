@@ -1,4 +1,4 @@
-"""Public acceptance checks for #310 v6, runnable without Django."""
+"""Record storage, conditional claims and local transitions."""
 
 import asyncio
 from dataclasses import dataclass
@@ -23,7 +23,6 @@ class PersistenceTests(unittest.TestCase):
         self.flow = make_flow()
 
     def test_claim_complete(self):
-        # AC4–6, AC9–10, AC13
         p = self.flow()
         self.assertTrue(p.run.can_proceed())
         key = p.run()
@@ -42,7 +41,6 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(len(p.writes), 2)
 
     def test_reload_resume_and_clear(self):
-        # AC4, AC11, AC13–14
         first = self.flow()
         with self.assertRaises(ValueError):
             first.run(fail=True)
@@ -61,7 +59,6 @@ class PersistenceTests(unittest.TestCase):
         self.assertNotEqual(retry.run(), first.record.key)
 
     def test_conflict_at_each_boundary(self):
-        # AC1–2, AC10–11
         for version in (1, 2):
             with self.subTest(version=version):
                 p = self.flow()
@@ -84,7 +81,6 @@ class PersistenceTests(unittest.TestCase):
             self.assertIsNone(p.record.key)
 
     def test_validation_and_access(self):
-        # AC13–14
         p = self.flow()
         with self.assertRaises(fsm.TransitionConditionsUnmet):
             p.blocked()
@@ -96,7 +92,6 @@ class PersistenceTests(unittest.TestCase):
         self.assertFalse(p.writes)
 
     def test_in_memory_and_subclass(self):
-        # AC7–8
         class Record(fsm.StateData):
             pass
 
@@ -128,7 +123,6 @@ class PersistenceTests(unittest.TestCase):
 
 class IntegrationTests(unittest.TestCase):
     def test_scalar_compatibility(self):
-        # AC5, AC7
         @dataclass(frozen=True)
         class Value:
             name: str
@@ -153,7 +147,6 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(job.slot, Value("done"))
 
     def test_restart_example(self):
-        # AC1–3
         root = Path(__file__).resolve().parents[1]
         self.assertTrue(
             (root / "examples/durable_payment.py").is_file(), "AC3: missing example"
@@ -231,3 +224,120 @@ def make_flow():
             raise AssertionError
 
     return Job
+
+
+class Job:
+    state = fsm.State(None, default=0)
+
+    def __init__(self, record=None):
+        self.record = record
+        self.saved = []
+        self.effects = []
+
+    @state.getter()
+    def load(self):
+        return self.record
+
+    @state.setter()
+    def store(self, value):
+        self.record = value
+
+    @state.persist()
+    def persist(self, write):
+        self.saved.append(self.record)
+
+    @state.transition(source=0)
+    def simple(self, fail=False):
+        if fail:
+            raise ValueError
+        return len(self.saved)
+
+    @state.transition(source=0, target=1)
+    def keyed(self):
+        count = len(self.saved)
+        key = self.keyed.key
+        return count, key, self.record.key, len(self.saved)
+
+    @state.transition(source=0, target=1)
+    def outer(self):
+        self.inner()
+
+    @state.transition(source=1, target=2)
+    def inner(self):
+        self.effects.append(self.inner.key)
+
+
+class ObservedJob(Job):
+    state = fsm.State(None, default=0)
+
+    @state.getter()
+    def load(self):
+        return self.record
+
+    @state.setter()
+    def store(self, value):
+        self.record = value
+
+    @state.persist()
+    def persist(self, write):
+        self.saved.append((write.phase, write.transition, write.previous, self.record))
+
+    @state.transition(source=0, target=1)
+    def work(self):
+        return self.work.key
+
+
+class LazyClaimTests(unittest.TestCase):
+    def test_pure_success_and_failure(self):
+        p = Job()
+        with self.assertRaises(ValueError):
+            p.simple(fail=True)
+        self.assertEqual(p.saved, [])
+        self.assertEqual(p.simple(), 0)
+        self.assertEqual(p.saved, [fsm.StateData(0, version=1)])
+
+    def test_first_access_only(self):
+        p = Job()
+        before, first, second, after = p.keyed()
+        self.assertEqual((before, after, len(p.saved)), (0, 1, 2))
+        self.assertTrue(first)
+        self.assertEqual(first, second)
+
+    def test_retry_claim_before_effect(self):
+        p = Job()
+        p.keyed()
+        claim = p.saved[0]
+        fresh = Job(claim)
+        self.assertEqual(fresh.keyed.retry(claim.key), (0, claim.key, claim.key, 1))
+        self.assertEqual([r.version for r in fresh.saved], [2, 3])
+
+    def test_nested_key_is_rejected_before_effect(self):
+        p = Job()
+        with self.assertRaises(fsm.TransitionNotAllowed):
+            p.outer()
+        self.assertEqual(p.effects, [])
+        self.assertEqual(p.saved, [])
+
+    def test_previous_and_phase(self):
+        p = ObservedJob(fsm.StateData(0))
+        p.work()
+        self.assertEqual([w[0] for w in p.saved], ["claim", "complete"])
+        prior = fsm.StateData(0)
+        for phase, name, previous, record in p.saved:
+            self.assertEqual(name, "work")
+            self.assertEqual(previous, prior)
+            self.assertEqual(record.version - 1, previous.version)
+            prior = record
+        self.assertTrue(p.saved[-1][2].key)
+        self.assertIsNone(p.record.key)
+
+    def test_key_cannot_be_read_from_a_different_method(self):
+        class Flow(Job):
+            @Job.state.transition(source=0, target=1)
+            def wrong(self):
+                return self.keyed.key
+
+        p = Flow()
+        with self.assertRaises(RuntimeError):
+            p.wrong()
+        self.assertFalse(p.saved)
