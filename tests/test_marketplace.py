@@ -22,20 +22,19 @@ class Marketplace(unittest.TestCase):
         initialize(cls.path)
 
     def setUp(self):
-        from examples.marketplace.models import Order, Payout, Batch
+        from examples.marketplace.models import Order, Payout
 
-        self.Order, self.Payout, self.Batch = Order, Payout, Batch
+        self.Order, self.Payout = Order, Payout
         Payout.objects.all().delete()
         Order.objects.all().delete()
-        Batch.objects.all().delete()
         self.bank = Receiver(self.path)
         self.bank.reset()
         self.shares = {f"acct_{i}": 100 * i for i in range(1, 6)}
         self.order = Order.objects.create(intent="pi_1", shares=self.shares)
 
-    def crash(self, mode):
+    def crash(self):
         result = subprocess.run(
-            [sys.executable, "-m", "examples.marketplace.demo", str(self.path), mode],
+            [sys.executable, "-m", "examples.marketplace.demo", str(self.path)],
             cwd=Path(__file__).resolve().parents[1],
             env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
             timeout=20,
@@ -45,9 +44,9 @@ class Marketplace(unittest.TestCase):
     def test_reconcile_after_crash(self):
         from examples.marketplace.models import process_order
 
-        self.crash("rows")
+        self.crash()
         p = self.order.payouts.get(seller="acct_3")
-        self.assertTrue(p.started_at)
+        self.assertTrue(p.read().key)
         self.assertEqual(self.order.payouts.filter(state="transferred").count(), 2)
         self.order.refresh_from_db()
         self.assertEqual(self.order.state, "settling")
@@ -56,7 +55,7 @@ class Marketplace(unittest.TestCase):
         self.assertEqual(self.bank.calls("acct_3"), 1)
         self.assertEqual(self.order.state, "settling")
         self.assertEqual(self.order.payouts.filter(state="transferred").count(), 4)
-        p.transfer(self.bank, recover=True)
+        p.verify(self.bank)
         process_order(self.order, self.bank)
         self.order.refresh_from_db()
         self.assertEqual(self.order.state, "settled")
@@ -64,31 +63,19 @@ class Marketplace(unittest.TestCase):
         self.assertEqual(self.bank.effects(), 6)
         self.assertEqual(self.order.payouts.count(), 5)
 
-    def test_retry_both(self):
+    def test_authorized_retry(self):
         from examples.marketplace.models import process_order
 
-        for mode in ("rows", "batch"):
-            with self.subTest(mode=mode):
-                self.bank.reset()
-                if mode == "batch":
-                    batch = self.Batch.objects.create(
-                        shares=self.shares, charge_id="ch_pi_1"
-                    )
-                self.crash(mode)
-                if mode == "rows":
-                    self.order.refresh_from_db()
-                    p = self.order.payouts.get(seller="acct_3")
-                    p.transfer(self.bank, retry=True)
-                    process_order(self.order, self.bank)
-                    self.assertEqual(self.order.state, "settled")
-                else:
-                    batch.refresh_from_db()
-                    batch.settle.retry(batch.read().key, self.bank)
-                    self.assertEqual(batch.state, "settled")
-                self.assertEqual(self.bank.calls("acct_3"), 2)
-                self.assertEqual(self.bank.calls("acct_1"), 1)
-                self.assertEqual(self.bank.effects(), 6 if mode == "rows" else 5)
-                self.assertEqual(self.bank.calls(), self.bank.effects() + 1)
+        self.crash()
+        self.order.refresh_from_db()
+        p = self.order.payouts.get(seller="acct_3")
+        p.transfer.retry(p.read().key, self.bank)
+        process_order(self.order, self.bank)
+        self.assertEqual(self.order.state, "settled")
+        self.assertEqual(self.bank.calls("acct_3"), 2)
+        self.assertEqual(self.bank.calls("acct_1"), 1)
+        self.assertEqual(self.bank.effects(), 6)
+        self.assertEqual(self.bank.calls(), 7)
 
     def test_stale_and_drift(self):
         from django_fsm import ConcurrentTransition, RecoveryConflict, RecoveryRequired
@@ -108,11 +95,11 @@ class Marketplace(unittest.TestCase):
             p.transfer(self.bank)
         self.bank.unknown = True
         with self.assertRaises(RecoveryRequired):
-            p.transfer(self.bank, recover=True)
+            p.verify(self.bank)
         self.Payout.objects.filter(pk=p.pk).update(amount=99)
         p.refresh_from_db()
         with self.assertRaises(RecoveryConflict):
-            p.transfer(self.bank, retry=True)
+            p.transfer.retry(p.read().key, self.bank)
         self.assertEqual(self.bank.calls(), 2)
 
     def test_atomic_prepare(self):
@@ -159,11 +146,11 @@ class Marketplace(unittest.TestCase):
             def transfer(inner, key, **params):
                 bank.transfer(key, **params)
                 fresh = self.Payout.objects.get(pk=p.pk)
-                fresh.transfer(bank, recover=True)
+                fresh.verify(bank)
                 return "stale"
 
         with self.assertRaises(ConcurrentTransition):
             p.transfer(Competing())
         p.refresh_from_db()
-        self.assertEqual(p.transfer_id, "tr_" + str(p.key))
+        self.assertEqual(p.transfer_id, "tr_" + p.read().completed_key)
         self.assertEqual(self.bank.calls(p.seller), 1)

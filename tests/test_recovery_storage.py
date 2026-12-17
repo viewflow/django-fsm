@@ -43,21 +43,17 @@ class WorkerTests(unittest.TestCase):
         with closing(sqlite3.connect(self.fixture.path)) as second:
             a, b = load(self.fixture.db), load(second)
             key = a.record.key
-            a.charge.reconcile(key, "charge", "verified")
-            a.charge.retry(key, self.fail)
+            a.receipt = "verified"
+            a.charge.reconcile(key)
+            b.receipt = "conflicting"
             with self.assertRaises(Conflict):
-                b.charge.reconcile(key, "charge", "conflicting")
+                b.charge.reconcile(key)
             self.assertEqual(load(second).receipt, "verified")
 
-    def test_invalid_declarations(self):
-        for fields, result in [
-            (("amount",), None),
-            (("amount",), "amount"),
-            ((), "receipt"),
-            (("amount", "amount"), "receipt"),
-        ]:
-            state = fsm.State(None, default="pending")
-            with self.assertRaises((TypeError, ValueError)):
-                state.transition(
-                    source="pending", target="paid", payload=fields, result=result
-                )(lambda obj: None)
+    def test_no_extra_declarations(self):
+        state = fsm.State(None, default="pending")
+        for name in ("payload", "result", "revision", "steps"):
+            with self.assertRaises(TypeError):
+                state.transition(source="pending", target="paid", **{name: 1})(
+                    lambda obj: None
+                )

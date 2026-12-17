@@ -6,7 +6,7 @@ import subprocess
 import sys
 import unittest
 from dataclasses import asdict
-from decimal import Decimal
+from copy import deepcopy
 from pathlib import Path
 
 import django_fsm as fsm
@@ -62,7 +62,7 @@ def payment_type():
         )
         def charge(self, provider):
             self.events.append("body")
-            self.receipt = self.charge.step("charge", provider, self.amount)
+            self.receipt = provider(self.charge.key, deepcopy(self.amount))
             return self.receipt
 
         @state.transition(source="paid", target="pending")
@@ -100,7 +100,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.calls, [(1250, k)] * 2)
         self.assertEqual(
             p.events,
-            ["body", "predicate", "claim", "checkpoint", "complete", ("success", "r1")],
+            ["predicate", "body", "claim", "complete", ("success", "r1")],
         )
         self.assertEqual((p.state, p.receipt, p.record.key), ("paid", "r1", None))
         p.reset()
@@ -116,14 +116,15 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(p.record.key, k)
         self.assertEqual(p.events, [])
 
-    def test_ac4_reject_non_json(self):
-        for amount in (Decimal("1"), (1, 2), {2: 1}, float("nan")):
-            with self.subTest(amount=amount):
-                p = self.Payment()
-                p.amount = amount
-                with self.assertRaises((TypeError, ValueError)):
-                    p.charge(self.fail)
-                self.assertEqual(p.record.version, 0)
+    def test_domain_objects_need_no_library_codec(self):
+        p = self.Payment()
+        p.amount = (1, 2)
+        receipt = object()
+        self.assertIs(p.charge(lambda key, amount: receipt), receipt)
+        self.assertNotIn("amount", asdict(p.record))
+        self.assertNotIn("receipt", asdict(p.record))
+        self.assertIsNone(p.charge.retry(p.record.completed_key, self.fail))
+        self.assertIs(p.receipt, receipt)
 
     def test_ac4_snapshot(self):
         self.p.amount = {"parts": [1, 2], "country": "KZ"}
@@ -139,27 +140,22 @@ class RecoveryTests(unittest.TestCase):
         self.p.charge.retry(self.p.record.key, self.provider)
         self.assertEqual(self.calls[0][0]["parts"], [1, 2])
 
-    def test_ac6_wrong_identity_and_payload(self):
+    def test_ac6_wrong_identity(self):
         p, k = self.interrupt()
-        for key, amount in [("wrong", 1250), (k, 1300)]:
-            p.amount = amount
+        for call in [
+            lambda: p.charge.retry("wrong", self.fail),
+            lambda: p.charge.reconcile("wrong"),
+            lambda: p.reset.retry(k),
+        ]:
             with self.assertRaises(fsm.RecoveryConflict):
-                p.charge.retry(key, self.fail)
-        self.assertEqual(p.events, ["body"])
-        with self.assertRaises(fsm.RecoveryConflict):
-            p.charge.reconcile("wrong", "charge", "r1")
-        p.charge.reconcile(k, "charge", "r1")
-        with self.assertRaises(fsm.RecoveryConflict):
-            p.charge.retry(k, self.fail)
-        self.assertEqual(p.state, "pending")
+                call()
+        self.assertEqual(p.events, [])
 
     def test_ac7_verified_receipt(self):
         p, k = self.interrupt()
-        p.charge.reconcile(k, "charge", "verified")
-        self.assertEqual(p.charge.retry(k, self.fail), "verified")
-        self.assertEqual(
-            p.events, ["checkpoint", "body", "complete", ("success", "verified")]
-        )
+        p.receipt = "verified"
+        p.charge.reconcile(k)
+        self.assertEqual(p.events, ["complete", ("success", "verified")])
         self.assertEqual(p.state, "paid")
         self.assertEqual(len(self.calls), 1)
 
@@ -167,7 +163,7 @@ class RecoveryTests(unittest.TestCase):
         p, k = self.interrupt()
         p.reject = True
         with self.assertRaises(Conflict):
-            p.charge.reconcile(k, "charge", "verified")
+            p.charge.reconcile(k)
         self.assertEqual((p.record.key, p.state), (k, "pending"))
         self.assertEqual(p.events, [])
 
@@ -176,16 +172,13 @@ class RecoveryTests(unittest.TestCase):
         k = self.calls[0][1]
         p = self.Payment(fsm.StateData(**json.loads(json.dumps(asdict(self.p.record)))))
         p.receipt = self.p.receipt
-        self.assertEqual(p.record.journal["key"], k)
-        self.assertEqual(p.charge.retry(k, self.fail), "r1")
+        self.assertEqual(p.record.completed_key, k)
+        self.assertIsNone(p.charge.retry(k, self.fail))
+        self.assertIsNone(p.charge.reconcile(k))
         with self.assertRaises(fsm.NoTransition):
             p.charge(self.fail)
-        with self.assertRaises(fsm.RecoveryConflict):
-            p.charge.reconcile(k, "charge", "wrong")
-        p.amount += 1
-        with self.assertRaises(fsm.RecoveryConflict):
-            p.charge.retry(k, self.fail)
-        self.assertEqual(p.events, ["body", "body"])
+        self.assertEqual(p.events, [])
+        self.assertEqual(p.receipt, "r1")
 
 
 class RecoveryExample(unittest.TestCase):

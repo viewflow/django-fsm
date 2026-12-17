@@ -6,7 +6,6 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from tests.test_minimal import checkpoints
 
 from django_fsm import StateData
 from examples.durable_payment import Conflict, Payment, worker
@@ -73,7 +72,7 @@ class SQLiteTests(unittest.TestCase):
         worker(self.path, provider)
         self.assertEqual(self.load().receipt, "winner")
 
-    def test_failed_completion_keeps_checkpoint(self):
+    def test_failed_completion_requires_verification(self):
         self.load().request(1250)
         self.db.execute("""CREATE TRIGGER fail BEFORE UPDATE ON payments
             WHEN NEW.state='paid' BEGIN SELECT RAISE(ABORT,'fail'); END""")
@@ -82,8 +81,10 @@ class SQLiteTests(unittest.TestCase):
         pending = self.load()
         self.assertEqual(pending.state, "pending")
         self.assertIsNone(pending.receipt)
-        self.assertEqual(checkpoints(pending.record), {"charge": "r1"})
+        self.assertTrue(pending.record.key)
         self.db.execute("DROP TRIGGER fail")
+        pending.receipt = "r1"
+        pending.charge.reconcile(pending.record.key)
         worker(self.path, self.fail)
         self.assertEqual(self.load().receipt, "r1")
 
@@ -108,3 +109,23 @@ class SQLiteTests(unittest.TestCase):
         p.charge.defer(p.record.key)
         worker(self.path, lambda *args: self.fail())
         self.assertEqual(self.load().record, p.record)
+
+    def test_amount_checked_on_claim_retry_and_completion(self):
+        self.load().request(1250)
+        p = self.load()
+        p.amount = 1
+        with self.assertRaises(Conflict):
+            p.charge(self.fail)
+
+        def lost(*args):
+            raise TimeoutError
+
+        p = self.load()
+        with self.assertRaises(TimeoutError):
+            p.charge(lost)
+        p.amount = 1
+        with self.assertRaises(Conflict):
+            p.charge.retry(p.record.key, self.fail)
+        with self.assertRaises(Conflict):
+            p.charge.reconcile(p.record.key)
+        self.assertEqual(self.load().amount, 1250)
