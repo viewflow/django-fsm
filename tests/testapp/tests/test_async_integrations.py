@@ -177,19 +177,19 @@ class PersistentIntegrationTests(TestCase):
         find_spec("viewflow") and find_spec("viewflow.urls"), "requires django-viewflow"
     )
     def test_viewflow(self):
-        from viewflow.urls import ModelViewset
+        from viewflow.urls import DetailViewMixin, ModelViewset
         from django_fsm.viewset import FlowViewsMixin
 
-        class Views(DurableActions, FlowViewsMixin, ModelViewset):
+        class Views(DurableActions, FlowViewsMixin, DetailViewMixin, ModelViewset):
             model = Report
 
         views = Views()
         view = Views.transition_view_class.as_view(model=Report, viewset=views)
         with self.assertRaises(PermissionDenied):
             view(self.request, pk=str(self.report.pk), slug="publish")
-        with patch.object(ModelViewset, "get_detail_page_object_actions") as base:
-            views.get_detail_page_object_actions(self.request, self.report)
-        base.assert_called_once_with(self.request, self.report)
+        self.assertEqual(
+            views.get_detail_page_object_actions(self.request, self.report), ()
+        )
 
     @skipUnless(
         find_spec("drf_spectacular") and find_spec("rest_framework"),
