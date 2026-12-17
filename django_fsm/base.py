@@ -512,6 +512,16 @@ class TransitionBoundMethod:
             raise TypeError("reconcile requires a payload and result declaration")
         return persistence.run(self, (), {}, Attempt(key, result))
 
+    def reconcile_step(self, key: str, name: str, result: Any) -> None:
+        """Checkpoint verified evidence for one outstanding planned effect."""
+        persistence = self._state._persistence
+        recovery = self._descriptor.recovery
+        if not persistence or not recovery or not recovery.steps:
+            raise TypeError("reconcile_step requires declared steps")
+        if not isinstance(name, str) or not name:
+            raise ValueError("A step needs a nonempty name")
+        persistence.run(self, (), {}, Attempt(key, result, name))
+
     def step(self, name: str, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
         """Return an existing named result or execute and checkpoint the call."""
         persistence, execution = self._execution()
@@ -816,8 +826,24 @@ class State:
         *,
         payload: tuple[str, ...] | None = None,
         result: str | None = None,
+        steps: tuple[str, ...] | None = None,
+        revision: int | None = None,
     ) -> Any:
-        """Decorator to mark a method as a state transition."""
+        """Declare a transition. Bump revision when planned effects or schemas change."""
+        if steps is not None or revision is not None:
+            if (
+                not isinstance(steps, tuple)
+                or not steps
+                or any(not isinstance(step, str) or not step for step in steps)
+                or len(set(steps)) != len(steps)
+                or type(revision) is not int
+                or revision < 1
+                or payload is None
+                or result is None
+            ):
+                raise ValueError(
+                    "Planned steps need unique names, a positive revision, payload and result"
+                )
         if target is None:
             raise ValueError(
                 "target=None is ambiguous with 'no target'. Omit the target"
@@ -858,7 +884,7 @@ class State:
                     or len(set(payload)) != len(payload)
                 ):
                     raise ValueError("Expected distinct payload and result fields")
-                descriptor.recovery = Recovery(payload, result)
+                descriptor.recovery = Recovery(payload, result, steps or (), revision)
 
             source_list = source
             if not isinstance(source, (list, tuple, set)):

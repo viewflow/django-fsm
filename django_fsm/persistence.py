@@ -28,6 +28,7 @@ class StateData:
     fingerprint: str | None = None
     completed_key: str | None = None
     completed_transition: str | None = None
+    step_log: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def allows_resume(self, method: str) -> bool:
         """Guarded calls require explicit retry or reconciliation."""
@@ -55,6 +56,7 @@ _MISSING = object()
 class Attempt:
     key: str
     result: Any = _MISSING
+    step_name: str | None = None
 
 
 def _check_json(value: Any) -> None:
@@ -70,15 +72,25 @@ def _check_json(value: Any) -> None:
         raise TypeError("Payload values must be JSON data")
 
 
+def _encode(value: Any) -> str:
+    _check_json(value)
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _digest(encoded: str) -> str:
+    return sha256(encoded.encode()).hexdigest()
+
+
 @dataclass(frozen=True)
 class Recovery:
     fields: tuple[str, ...]
     result: str
+    steps: tuple[str, ...] = ()
+    revision: int | None = None
 
     def snapshot(self, obj: Any) -> str:
         data = {name: getattr(obj, name) for name in self.fields}
-        _check_json(data)
-        return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return _encode(data)
 
 
 class Execution:
@@ -90,6 +102,7 @@ class Execution:
         self.transition = transition
         self.pending: PendingWrite | None = None
         self.steps: set[str] = set()
+        self.plan: tuple[str, ...] = ()
         self.owner = get_ident()
         self.value = record.value
         self.record = record
@@ -115,9 +128,54 @@ class Execution:
             if not key or key != attempt.key or name != self.transition:
                 raise RecoveryConflict("Unknown execution key or transition")
         self.snapshot = recovery.snapshot(obj)
-        self.fingerprint = sha256(self.snapshot.encode()).hexdigest()
+        self.plan = recovery.steps
+        identity = self.snapshot
+        if self.plan:
+            identity = _encode(
+                [identity, list(self.plan), recovery.revision, recovery.result]
+            )
+        self.fingerprint = _digest(identity)
         if attempt is not None and record.fingerprint != self.fingerprint:
-            raise RecoveryConflict("Input differs from the original request")
+            raise RecoveryConflict(
+                "Input or step definition differs from the original request"
+            )
+        if self.plan:
+            self.validate_log()
+
+    def validate_log(self) -> None:
+        """Only a completed prefix and at most one unresolved effect are valid."""
+        from .base import RecoveryConflict
+
+        completed = self.record.checkpoints
+        log = self.record.step_log
+        if (
+            set(completed) != set(self.plan[: len(completed)])
+            or set(log) != set(self.plan[: len(log)])
+            or len(log) not in (len(completed), len(completed) + 1)
+        ):
+            raise RecoveryConflict("Inconsistent step history")
+        for name, entry in log.items():
+            if (
+                not isinstance(entry, dict)
+                or not entry.get("input")
+                or entry.get("key") != self.effect_key(name)
+            ):
+                raise RecoveryConflict("Incompatible step identity")
+            if name in completed:
+                if entry.get("output") != _digest(_encode(completed[name])):
+                    raise RecoveryConflict("Checkpoint result changed")
+            elif "output" in entry:
+                raise RecoveryConflict("Missing checkpoint result")
+
+    def effect_key(self, name: str) -> str:
+        key = self.record.key
+        if not key:
+            from .base import RecoveryConflict
+
+            raise RecoveryConflict("No active execution key")
+        if name == self.plan[0]:
+            return key
+        return _digest(_encode([key, name]))
 
 
 class Persistence:
@@ -165,7 +223,8 @@ class Persistence:
             raise TypeError("State getter must return the configured StateData type")
         if (
             (record.transition is None) != (record.key is None)
-            or (record.checkpoints and record.key is None)
+            or ((record.checkpoints or record.step_log) and record.key is None)
+            or (record.step_log and not record.fingerprint)
             or record.key == ""
         ):
             raise ValueError("Incomplete StateData execution identity")
@@ -248,6 +307,18 @@ class Persistence:
         try:
             if attempt is not None and recovery:
                 execution.bind(obj, recovery, attempt)
+                if recovery.steps and attempt.result is not _MISSING:
+                    name = attempt.step_name
+                    if (
+                        not name
+                        or name not in execution.record.step_log
+                        or name in execution.record.checkpoints
+                    ):
+                        raise RecoveryConflict(
+                            "Expected the outstanding step and verified result"
+                        )
+                    self.checkpoint(obj, execution, name, attempt.result)
+                    return None
             if attempt is not None and recovery and execution.record.key is None:
                 saved = getattr(obj, recovery.result)
                 if attempt.result is not _MISSING and attempt.result != saved:
@@ -278,6 +349,11 @@ class Persistence:
                     result = _require_sync(result, "a synchronous provider")
                     if recovery.snapshot(obj) != execution.snapshot:
                         raise RecoveryConflict("Input changed during execution")
+                    if recovery.steps and (
+                        len(execution.steps) != len(recovery.steps)
+                        or len(execution.record.checkpoints) != len(recovery.steps)
+                    ):
+                        raise RecoveryConflict("Incomplete step sequence")
                     setattr(obj, recovery.result, result)
                 wrapper.resolve_result(result)
                 execution.notifications.append(wrapper.notify_success)
@@ -292,6 +368,7 @@ class Persistence:
                     transition=None,
                     key=None,
                     checkpoints={},
+                    step_log={},
                     fingerprint=execution.fingerprint,
                     completed_key=execution.record.key if recovery else None,
                     completed_transition=execution.transition if recovery else None,
@@ -322,8 +399,20 @@ class Persistence:
         *args: Any,
         **kwargs: Any,
     ) -> Any:
-        from .base import _require_sync
+        from .base import RecoveryConflict, _require_sync
 
+        if execution.plan:
+            index = len(execution.steps)
+            # Even if user code catches an error, never advance past an
+            # unverified effect or complete from an incompatible replay.
+            try:
+                if index >= len(execution.plan) or execution.plan[index] != name:
+                    raise RecoveryConflict(f"Unexpected step: {name!r}")
+                execution.steps.add(name)
+                return self.planned_step(obj, execution, name, fn, args, kwargs)
+            except BaseException:
+                execution.failed = True
+                raise
         if not isinstance(name, str) or not name:
             raise ValueError("A step needs a nonempty name")
         if name in execution.steps:
@@ -342,3 +431,51 @@ class Persistence:
             checkpoints={**execution.record.checkpoints, name: result},
         )
         return result
+
+    def planned_step(
+        self,
+        obj: Any,
+        execution: Execution,
+        name: str,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        from .base import RecoveryConflict, _require_sync
+
+        if "idempotency_key" in kwargs:
+            raise TypeError("Planned effects supply their own idempotency_key")
+        encoded = _encode([list(args), kwargs])
+        digest = _digest(encoded)
+        record = execution.record
+        key = execution.effect_key(name)
+        if name in record.step_log:
+            if record.step_log[name]["input"] != digest:
+                raise RecoveryConflict(f"Input changed for step {name!r}")
+            if name in record.checkpoints:
+                return json.loads(_encode(record.checkpoints[name]))
+        else:
+            if len(record.step_log) != len(record.checkpoints):
+                raise RecoveryConflict("Previous step has not completed")
+            # The worker may disappear after the provider accepts the call.
+            # Save its identity and exact input digest before crossing that boundary.
+            log = {**record.step_log, name: {"input": digest, "key": key}}
+            self.write(obj, execution, "step", step_log=log)
+        positional, named = json.loads(encoded)
+        result = _require_sync(
+            fn(*positional, **named, idempotency_key=key), "a synchronous step"
+        )
+        return self.checkpoint(obj, execution, name, result)
+
+    def checkpoint(self, obj: Any, execution: Execution, name: str, result: Any) -> Any:
+        encoded = _encode(result)
+        record = execution.record
+        entry = {**record.step_log[name], "output": _digest(encoded)}
+        self.write(
+            obj,
+            execution,
+            "checkpoint",
+            step_log={**record.step_log, name: entry},
+            checkpoints={**record.checkpoints, name: json.loads(encoded)},
+        )
+        return json.loads(encoded)
