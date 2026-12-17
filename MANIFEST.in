@@ -3,3 +3,4 @@ include pyproject.toml tox.ini requirements.txt
 include django_fsm/py.typed
 recursive-include tests *.py *.json *.ini
 recursive-include django_fsm/tests *.py
+recursive-include examples *.py

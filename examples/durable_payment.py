@@ -12,6 +12,7 @@ Reload after failures. Only the FSM record is restored automatically.
 
 from dataclasses import asdict
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -20,6 +21,12 @@ import sys
 import tempfile
 
 from django_fsm import State, StateData
+
+logger = logging.getLogger(__name__)
+
+
+class ProviderError(Exception):
+    """Isolate adapter errors from storage and concurrency failures."""
 
 
 class Conflict(Exception):
@@ -88,6 +95,13 @@ class Payment:
 
 def worker(database, provider):
     """Discover pending work on every start. The amount is immutable once pending."""
+
+    def send(key, amount):
+        try:
+            return provider(key, amount)
+        except Exception as exc:
+            raise ProviderError from exc
+
     db = sqlite3.connect(database)
     try:
         rows = db.execute(
@@ -98,9 +112,11 @@ def worker(database, provider):
             payment = Payment(db, *row)
             try:
                 if payment.record.key:
-                    payment.charge.retry(payment.record.key, provider)
+                    payment.charge.retry(payment.record.key, send)
                 else:
-                    payment.charge(provider)
+                    payment.charge(send)
+            except ProviderError:
+                logger.exception("Provider error for payment %s", payment.pk)
             except Conflict:
                 # Another writer won. Never retry blindly inside this attempt.
                 continue

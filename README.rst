@@ -109,7 +109,8 @@ as a conditional update. Match the row ID, immutable amount and the
 Save ``self.record`` on every write. When ``write.phase`` is ``claim``,
 commit before returning to the transition. On ``complete``,
 save the receipt and final state in the same transaction. Keep network calls
-outside transactions. The live ``self.state`` can already show the target.
+outside transactions. During execution the calling thread can already see
+the target in ``self.state``. Other threads see the last committed state.
 
 After a restart, reload pending rows, excluding those marked
 ``requires_review``. Call ``payment.charge(provider)`` for a fresh row.
@@ -123,10 +124,21 @@ If ``key = payment.record.key`` is set, a direct call raises
   and recipient. Assign ``payment.receipt`` and call
   ``payment.charge.reconcile(key)``. This commits a fixed target without
   running the body or rechecking admission conditions.
+- For a definitive decline, declare a local transition on the same state
+  from ``pending`` to ``failed``, then call
+  ``payment.charge.reconcile(key, via=payment.fail)``. Its conditions and
+  method run before a single write records the failure and clears the claim.
+  The method must take no additional arguments and perform no external work.
+  The save hook receives ``write.transition == 'fail'``. Only save a new
+  receipt on successful payment.
+- If ``charge`` uses ``target=State.RETURN_VALUE('paid', 'failed')``, pass
+  the verified outcome directly, for example
+  ``payment.charge.reconcile(key, 'failed')``. The usual target validation
+  applies. A fixed target cannot be overridden this way.
 - If the outcome is unclear, call ``payment.charge.defer(key)``. Save the
   ``review`` write so an operator can investigate before another attempt.
 
-A retry or reconciliation for the last completed key returns ``None`` without
+A matching retry or reconciliation for the last completed key returns ``None`` without
 saving. Local assignments remain in memory. Reload the row to read the saved
 receipt, and discard stale instances after errors.
 

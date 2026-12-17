@@ -1,6 +1,15 @@
 Changelog
 =========
 
+Unreleased
+~~~~~~~~~~
+
+- Opt into durable synchronous transitions with ``StateData`` and
+  ``@state.persist()``. Use a stable operation key for a provider request.
+  Retry, reconcile or defer interrupted operations after checking the outcome.
+- Include runnable SQLite and Django marketplace examples in the source
+  distribution.
+
 django-fsm 5.1.0 2026-12-16
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -93,14 +102,14 @@ django-fsm 2.8.1 2022-08-15
 
 
 django-fsm 2.8.0 2021-11-05
-~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - Fix get_available_FIELD_transition on django>=3.2
 - Fix refresh_from_db for ConcurrentTransitionMixin
 
 
 django-fsm 2.7.1 2020-10-13
-~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - Fix warnings on Django 3.1+
 

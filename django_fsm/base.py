@@ -562,9 +562,15 @@ class _PersistentMethod(TransitionBoundMethod):
         """Repeat an authorized request, or return None if already completed."""
         return self._run(Attempt(key), args, kwargs)
 
-    def reconcile(self, key: str) -> None:
-        """Commit a verified fixed target after assigning the business fields."""
-        self._run(Attempt(key, reconcile=True))
+    def reconcile(
+        self,
+        key: str,
+        target: StateValue = DEFAULT,
+        *,
+        via: TransitionBoundMethod | None = None,
+    ) -> None:
+        """Commit a verified outcome or run a local alternative transition."""
+        self._run(Attempt(key, reconcile=True, target=target, via=via))
 
     def defer(self, key: str) -> None:
         """Park an unresolved attempt for manual review."""
