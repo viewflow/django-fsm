@@ -308,3 +308,38 @@ class Marketplace(unittest.TestCase):
                 dict(seller=payout.seller, amount=payout.amount, charge_id="ch_pi_1"),
             )
             self.assertEqual(reference, payout.transfer_id)
+
+    def test_payout_claim_compares_and_sets_on_its_own_row(self):
+        """Fifth external review of #313 (6385dc0).
+
+        A filter across the order relation makes Django rewrite the update as
+        WHERE id IN (SELECT ...). PostgreSQL then evaluates version and key in
+        the subquery snapshot and doesn't recheck them after waiting for the
+        row lock, so two workers can both claim one payout and send two
+        transfers with different keys. MySQL preselects the ids instead.
+        SQLite serializes writers, so check the SQL shape here.
+        """
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        payout = self.order.payouts.order_by("seller").first()
+
+        class Stop(Exception):
+            pass
+
+        def transfer(key, **params):
+            raise Stop
+
+        with CaptureQueriesContext(connection) as queries:
+            with self.assertRaises(Stop):
+                payout.transfer(type("Stripe", (), {"transfer": staticmethod(transfer)}))
+        claims = [
+            q["sql"]
+            for q in queries.captured_queries
+            if q["sql"].startswith('UPDATE "marketplace_payout"')
+        ]
+        self.assertEqual(len(claims), 1)
+        self.assertNotIn("IN (SELECT", claims[0])
+        self.assertIn('"marketplace_payout"."version" = 0', claims[0])
