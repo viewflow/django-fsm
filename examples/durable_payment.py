@@ -5,7 +5,11 @@ multiple messages must survive later updates to the same payment. The provider
 in this demo guarantees deduplication and a stable response for the same key.
 Do not replay an uncertain call without that guarantee. Reconcile it first.
 A competing worker can still enter the provider with a newly loaded version.
-Keep code before the first key or step free of external effects. Only a
+Code outside steps must be deterministic and safe to replay,
+including on a completed retry. The first adapter argument is the step key.
+An adapter can set a request header or call client.charge(amount, request_id=key).
+Only the recorded prefix can be compared. Bump revision before changing the
+workflow, including pending effects that have no stored step yet. Only a
 successful request writes to SQLite. Charge records its key before I/O.
 """
 
@@ -26,7 +30,7 @@ class Conflict(Exception):
 
 
 class Payment:
-    state = State(StateData, default="new")
+    state = State(None, default="new")
 
     def __init__(self, db, pk, record, amount, receipt):
         self.db, self.pk = db, pk
@@ -42,11 +46,10 @@ class Payment:
         self.record = record
 
     @state.persist()
-    def save(self):
+    def save(self, write):
         # No DB transaction spans a network call. Only final writes publish
         # the business fields. The live self.state may already be the target.
         r = self.record
-        write = type(self).state.pending_write(self)
         complete = write.phase == "complete"
         with self.db:
             updated = self.db.execute(
@@ -64,7 +67,7 @@ class Payment:
                     complete,
                     self.receipt,
                     self.pk,
-                    r.expected_version,
+                    write.previous.version,
                     write.previous.value,
                     write.previous.key,
                 ),
@@ -76,11 +79,10 @@ class Payment:
     def request(self, amount):
         self.amount = amount
 
-    @state.transition(source="pending", target="paid")
+    @state.transition(source="pending", target="paid", revision=1)
     def charge(self, provider):
-        self.receipt = self.charge.step(
-            "charge", provider, self.amount, idempotency_key=self.charge.key
-        )
+        self.receipt = self.charge.step("charge", provider, self.amount)
+        return self.receipt
 
 
 def worker(database, provider):
@@ -88,12 +90,15 @@ def worker(database, provider):
     db = sqlite3.connect(database)
     try:
         rows = db.execute(
-            "SELECT id, record, amount, receipt FROM payments WHERE state='pending'"
+            "SELECT id, record, amount, receipt FROM payments WHERE state='pending' AND NOT json_extract(record, '$.requires_review')"
         ).fetchall()
         for row in rows:
             payment = Payment(db, *row)
             try:
-                payment.charge(provider)
+                if payment.record.key:
+                    payment.charge.retry(payment.record.key, provider)
+                else:
+                    payment.charge(provider)
             except Conflict:
                 # Another writer won. Never retry blindly inside this attempt.
                 continue
@@ -102,7 +107,7 @@ def worker(database, provider):
 
 
 def fake_provider(database, crash):
-    def charge(amount, idempotency_key):
+    def charge(idempotency_key, amount):
         db = sqlite3.connect(database)
         try:
             with db:

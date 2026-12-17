@@ -13,11 +13,7 @@ import inspect
 from dataclasses import replace
 from typing import Any, Dict, Mapping, Iterable, List, Optional, Tuple, Type, TypeVar
 from .persistence import (
-    Execution,
-    PendingWrite,
     Persistence,
-    StateData,
-    Recovery,
     Attempt,
 )
 from .this_object import ThisObject
@@ -372,8 +368,9 @@ class TransitionBoundMethod:
             self.lookup()
             self.prepare()
 
-        def prepare(self) -> None:
-            self.check(self.transition.get_unmet_condition(self.parent._instance))
+        def prepare(self, *, check_conditions: bool = True) -> None:
+            if check_conditions:
+                self.check(self.transition.get_unmet_condition(self.parent._instance))
             self.before_transition()
             if isinstance(self.transition.target, State.RETURN_VALUE):
                 self.target_state = DEFAULT
@@ -473,74 +470,11 @@ class TransitionBoundMethod:
         """Call the unwrapped class method."""
         return self._func(self._instance, *args, **kwargs)
 
-    def _execution(self) -> tuple[Persistence, Execution]:
-        persistence = self._state._persistence
-        if persistence:
-            execution = persistence.current(self._instance)
-            if (
-                execution
-                and self._descriptor in execution.methods
-                and not execution.writing
-                and not execution.failed
-            ):
-                return persistence, execution
-        raise RuntimeError("No active persistent transition for this method")
-
-    @property
-    def key(self) -> str:
-        """Idempotency key of the current outer invocation."""
-        persistence, execution = self._execution()
-        return execution.record.key or persistence.claim(self._instance, execution)
-
-    @property
-    def payload(self) -> dict[str, Any]:
-        """Return an isolated copy of the inputs bound to this execution."""
-        _, execution = self._execution()
-        return execution.payload()
-
-    def retry(self, key: str, /, *args: Any, **kwargs: Any) -> Any:
-        """Retry only after confirming safe deduplication or definite absence."""
-        persistence = self._state._persistence
-        if not persistence or not self._descriptor.recovery:
-            raise TypeError("retry requires a payload and result declaration")
-        return persistence.run(self, args, kwargs, Attempt(key))
-
-    def defer(self, key: str) -> None:
-        """Mark an unresolved call for manual review without releasing its key."""
-        persistence = self._state._persistence
-        if not persistence or not self._descriptor.recovery:
-            raise TypeError("defer requires a payload and result declaration")
-        persistence.run(self, (), {}, Attempt(key, defer=True))
-
-    def reconcile(self, key: str, result: Any) -> Any:
-        """Finish with a verified result without calling the transition body."""
-        persistence = self._state._persistence
-        if not persistence or not self._descriptor.recovery:
-            raise TypeError("reconcile requires a payload and result declaration")
-        return persistence.run(self, (), {}, Attempt(key, result))
-
-    def reconcile_step(self, key: str, name: str, result: Any) -> None:
-        """Checkpoint verified evidence for one outstanding planned effect."""
-        persistence = self._state._persistence
-        recovery = self._descriptor.recovery
-        if not persistence or not recovery or not recovery.steps:
-            raise TypeError("reconcile_step requires declared steps")
-        if not isinstance(name, str) or not name:
-            raise ValueError("A step needs a nonempty name")
-        persistence.run(self, (), {}, Attempt(key, result, name))
-
-    def step(self, name: str, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
-        """Return an existing named result or execute and checkpoint the call."""
-        persistence, execution = self._execution()
-        return persistence.step(self._instance, execution, name, fn, *args, **kwargs)
-
     def _current_transition(self) -> Optional[Transition]:
         persistence = self._state._persistence
         if persistence:
             value, unfinished = persistence.inspect(self._instance)
-            if unfinished is not None and not unfinished.allows_resume(
-                self._func.__name__
-            ):
+            if unfinished is not None:
                 return None
             return self._descriptor.get_transition(value)
         return self._descriptor.get_transition(self._state.get(self._instance))
@@ -619,6 +553,33 @@ class TransitionBoundMethod:
         return self._descriptor.get_transitions()
 
 
+class _PersistentMethod(TransitionBoundMethod):
+    """Only bound methods on a persistent state expose effect operations."""
+
+    def _run(self, attempt: Attempt, args: Any = (), kwargs: Any = None) -> Any:
+        persistence = self._state._persistence
+        assert persistence is not None
+        return persistence.run(self, args, kwargs or {}, attempt)
+
+    def retry(self, key: str, /, *args: Any, **kwargs: Any) -> Any:
+        """Authorize replay after checking receiver guarantees."""
+        return self._run(Attempt(key), args, kwargs)
+
+    def reconcile(self, key: str, name: str, result: Any) -> None:
+        """Checkpoint verified evidence. Retry to continue through the body."""
+        self._run(Attempt(key, result, name))
+
+    def defer(self, key: str) -> None:
+        """Park an unresolved attempt for manual review."""
+        self._run(Attempt(key, defer=True))
+
+    def step(self, name: str, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        """Call fn(key, *args, **kwargs) or replay its JSON result."""
+        persistence = self._state._persistence
+        assert persistence is not None
+        return persistence.step(self, name, fn, args, kwargs)
+
+
 class TransitionDescriptor:
     """Base transition definition descriptor."""
 
@@ -627,14 +588,17 @@ class TransitionDescriptor:
     def __init__(self, state: StateValue, func: TransitionFunction):  # noqa D102
         self._state = state
         self._func = func
-        self.recovery: Recovery | None = None
+        self.revision = 1
         self._transitions: Dict[StateValue, Transition] = {}
 
     def __get__(
         self, instance: object, owner: Optional[Type[object]] = None
     ) -> TransitionMethod | TransitionBoundMethod:
         if instance is not None:
-            return TransitionBoundMethod(self._state, self._func, self, instance)
+            bound = (
+                _PersistentMethod if self._state._persistence else TransitionBoundMethod
+            )
+            return bound(self._state, self._func, self, instance)
         else:
             assert owner is not None  # make mypy happy
             return TransitionMethod(self._state, self._func, self, owner)
@@ -668,7 +632,10 @@ class SuperTransitionDescriptor:
         self, instance: object, owner: Optional[Type[object]] = None
     ) -> TransitionBoundMethod | TransitionMethod:
         if instance is not None:
-            return TransitionBoundMethod(
+            bound = (
+                _PersistentMethod if self._state._persistence else TransitionBoundMethod
+            )
+            return bound(
                 self._state,
                 self._func,
                 self.get_descriptor(instance.__class__),
@@ -741,7 +708,7 @@ class StateDescriptor:
         return [
             transition
             for transition in self.get_outgoing_transitions(state)
-            if unfinished is None or unfinished.allows_resume(transition.slug)
+            if unfinished is None
             if transition.conditions_met(flow)
             if transition.has_perm(flow, user)
         ]
@@ -754,11 +721,7 @@ class State:
 
     def __init__(self, states: Any, default: StateValue = None):
         self._owners: Dict[int, Optional[asyncio.Task]] = {}
-        self._persistence = (
-            Persistence(self, states)
-            if isinstance(states, type) and issubclass(states, StateData)
-            else None
-        )
+        self._persistence: Persistence | None = None
         self._default = default
         self._setter = None
         self._getter = None
@@ -831,26 +794,11 @@ class State:
         permission: Optional[Permission[T]] = DEFAULT,
         custom: Optional[Dict] = None,
         *,
-        payload: tuple[str, ...] | None = None,
-        result: str | None = None,
-        steps: tuple[str, ...] | None = None,
-        revision: int | None = None,
+        revision: int = 1,
     ) -> Any:
-        """Declare a transition. Bump revision when planned effects or schemas change."""
-        if steps is not None or revision is not None:
-            if (
-                not isinstance(steps, tuple)
-                or not steps
-                or any(not isinstance(step, str) or not step for step in steps)
-                or len(set(steps)) != len(steps)
-                or type(revision) is not int
-                or revision < 1
-                or payload is None
-                or result is None
-            ):
-                raise ValueError(
-                    "Planned steps need unique names, a positive revision, payload and result"
-                )
+        """Bump revision when changing effects, order or schemas."""
+        if type(revision) is not int or revision < 1:
+            raise ValueError("Expected a positive revision")
         if target is None:
             raise ValueError(
                 "target=None is ambiguous with 'no target'. Omit the target"
@@ -863,36 +811,9 @@ class State:
             else:
                 descriptor = TransitionDescriptor(self, func)
 
-            if descriptor.recovery:
-                raise TypeError("Recovery requires a single transition declaration")
-            if payload is not None or result is not None:
-                if (
-                    not self._persistence
-                    or descriptor._transitions
-                    or target is DEFAULT
-                    or isinstance(target, (State.GET_STATE, State.RETURN_VALUE))
-                    or inspect.iscoroutinefunction(descriptor._func)
-                ):
-                    raise TypeError(
-                        "Recovery requires one synchronous StateData transition with a fixed target"
-                    )
-                if (
-                    not isinstance(payload, tuple)
-                    or not payload
-                    or not isinstance(result, str)
-                ):
-                    raise TypeError("Declare a nonempty payload tuple and result field")
-                if (
-                    any(
-                        not isinstance(name, str) or not name.isidentifier()
-                        for name in (*payload, result)
-                    )
-                    or result in payload
-                    or len(set(payload)) != len(payload)
-                ):
-                    raise ValueError("Expected distinct payload and result fields")
-                descriptor.recovery = Recovery(payload, result, steps or (), revision)
-
+            if descriptor._transitions and descriptor.revision != revision:
+                raise ValueError("Use one revision per method")
+            descriptor.revision = revision
             source_list = source
             if not isinstance(source, (list, tuple, set)):
                 source_list = [source]
@@ -919,22 +840,11 @@ class State:
 
         return _wrapper
 
-    def pending_write(self, instance: object) -> PendingWrite:
-        """Return the prior record, outer method name and phase inside persist()."""
-        if self._persistence:
-            execution = self._persistence.current(instance)
-            if execution and execution.pending is not None:
-                return execution.pending
-        raise RuntimeError("No pending write outside the persist callback")
-
     def persist(self) -> Any:
-        """Register a synchronous conditional save for StateData writes."""
-        persistence = self._persistence
-        if persistence is None:
-            raise TypeError("persist requires State(StateData, ...)")
+        """Opt into StateData. The callback receives the previous record and phase."""
 
         def register(func: Any) -> Any:
-            persistence.callback = func
+            self._persistence = Persistence(self, func)
             return func
 
         return register

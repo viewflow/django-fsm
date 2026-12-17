@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
+import inspect
 import json
 from threading import Lock, get_ident
 from typing import Any, Callable, TYPE_CHECKING
@@ -15,68 +16,38 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class StateData:
-    """The durable state and the unfinished invocation, if any.
-
-    Treat checkpoint values as immutable. Each write replaces the record.
-    """
+    """Serialize the whole record. The journal retains the last execution only."""
 
     value: Any
     version: int = 0
-    transition: str | None = None
-    key: str | None = None
-    checkpoints: dict[str, Any] = field(default_factory=dict)
-    fingerprint: str | None = None
-    completed_key: str | None = None
-    completed_transition: str | None = None
-    step_log: dict[str, dict[str, str]] = field(default_factory=dict)
+    journal: dict[str, Any] = field(default_factory=dict)
     requires_review: bool = False
 
-    def validate(self) -> None:
-        """Reject ambiguous identities before choosing a recovery path."""
-        identities = (
-            self.key,
-            self.transition,
-            self.completed_key,
-            self.completed_transition,
-        )
-        if any(
-            item is not None and (not isinstance(item, str) or not item.strip())
-            for item in identities
-        ):
-            raise ValueError("Invalid StateData execution identity")
-        active = self.key is not None
-        completed = self.completed_key is not None
-        if (
-            active != (self.transition is not None)
-            or completed != (self.completed_transition is not None)
-            or (active and completed)
-            or (
-                not active
-                and (self.checkpoints or self.step_log or self.requires_review)
-            )
-            or (not active and not completed and self.fingerprint is not None)
-            or (
-                (completed or self.step_log or self.requires_review)
-                and not self.fingerprint
-            )
-            or type(self.requires_review) is not bool
-        ):
-            raise ValueError("Inconsistent StateData execution identity")
-        if self.fingerprint is not None and (
-            not isinstance(self.fingerprint, str)
-            or len(self.fingerprint) != 64
-            or any(c not in "0123456789abcdef" for c in self.fingerprint)
-        ):
-            raise ValueError("Invalid StateData fingerprint")
-
-    def allows_resume(self, method: str) -> bool:
-        """Guarded calls require explicit retry or reconciliation."""
-        return self.transition == method and self.fingerprint is None
+    @property
+    def key(self) -> str | None:
+        return None if self.journal.get("done") else self.journal.get("key")
 
     @property
-    def expected_version(self) -> int:
-        """Version to match when persisting this proposed write."""
-        return self.version - 1
+    def transition(self) -> str | None:
+        return self.journal.get("method") if self.key else None
+
+    def validate(self) -> None:
+        from .base import RecoveryConflict
+
+        data = self.journal
+        if (
+            type(self.version) is not int
+            or self.version < 0
+            or type(self.requires_review) is not bool
+            or not isinstance(data, dict)
+        ):
+            raise ValueError("Invalid state record")
+        if data:
+            body = {k: v for k, v in data.items() if k != "digest"}
+            if data.get("digest") != _digest(_encode(body)):
+                raise RecoveryConflict("Invalid execution journal")
+        if self.requires_review and not self.key:
+            raise ValueError("Review requires an unfinished execution")
 
 
 @dataclass(frozen=True)
@@ -121,110 +92,55 @@ def _digest(encoded: str) -> str:
     return sha256(encoded.encode()).hexdigest()
 
 
-@dataclass(frozen=True)
-class Recovery:
-    fields: tuple[str, ...]
-    result: str
-    steps: tuple[str, ...] = ()
-    revision: int | None = None
-
-    def snapshot(self, obj: Any) -> str:
-        data = {name: getattr(obj, name) for name in self.fields}
-        return _encode(data)
+def _restore_bindings(obj: Any, before: dict[str, Any]) -> None:
+    current = vars(obj)
+    for name in current.keys() - before.keys():
+        del current[name]
+    current.update(before)
 
 
 class Execution:
-    """One outer call. Nested methods change the live value, not the record."""
+    """Nested calls share the outer journal and success notifications."""
 
-    def __init__(self, record: StateData, transition: str):
-        self.snapshot: str | None = None
-        self.fingerprint: str | None = None
-        self.transition = transition
-        self.pending: PendingWrite | None = None
-        self.steps: set[str] = set()
-        self.plan: tuple[str, ...] = ()
+    def __init__(self, record: StateData, method: TransitionBoundMethod, replay: bool):
+        self.transition = method._func.__name__
+        self.revision = method._descriptor.revision
         self.owner = get_ident()
         self.value = record.value
         self.record = record
         self.methods: list[Any] = []
         self.notifications: list[Callable[[], Any]] = []
-        self.writing = False
-        self.failed = False
+        self.writing = self.failed = False
+        self.guard: Callable[[], None] | None = None
+        self.completed = replay and not record.key
+        self.entries: list[dict[str, Any]] = (
+            json.loads(_encode(record.journal.get("steps", []))) if replay else []
+        )
+        self.seen: set[str] = set()
 
-    def payload(self) -> dict[str, Any]:
-        if self.snapshot is None:
-            raise RuntimeError("No payload declared")
-        return json.loads(self.snapshot)
-
-    def bind(self, obj: Any, recovery: Recovery, attempt: Attempt | None) -> None:
-        from .base import RecoveryConflict, RecoveryRequired
-
-        record = self.record
-        if attempt is None and record.transition is not None:
-            raise RecoveryRequired("Confirm the outcome before retrying or reconciling")
-        if attempt is not None:
-            key = record.key or record.completed_key
-            name = record.transition or record.completed_transition
-            if not key or key != attempt.key or name != self.transition:
-                raise RecoveryConflict("Unknown execution key or transition")
-        self.snapshot = recovery.snapshot(obj)
-        self.plan = recovery.steps
-        identity = self.snapshot
-        if self.plan:
-            identity = _encode(
-                [identity, list(self.plan), recovery.revision, recovery.result]
-            )
-        self.fingerprint = _digest(identity)
-        if attempt is not None and record.fingerprint != self.fingerprint:
-            raise RecoveryConflict(
-                "Input or step definition differs from the original request"
-            )
-        if self.plan:
-            self.validate_log()
-
-    def validate_log(self) -> None:
-        """Only a completed prefix and at most one unresolved effect are valid."""
-        from .base import RecoveryConflict
-
-        completed = self.record.checkpoints
-        log = self.record.step_log
-        if (
-            set(completed) != set(self.plan[: len(completed)])
-            or set(log) != set(self.plan[: len(log)])
-            or len(log) not in (len(completed), len(completed) + 1)
-        ):
-            raise RecoveryConflict("Inconsistent step history")
-        for name, entry in log.items():
-            if (
-                not isinstance(entry, dict)
-                or not entry.get("input")
-                or entry.get("key") != self.effect_key(name)
-            ):
-                raise RecoveryConflict("Incompatible step identity")
-            if name in completed:
-                if entry.get("output") != _digest(_encode(completed[name])):
-                    raise RecoveryConflict("Checkpoint result changed")
-            elif "output" in entry:
-                raise RecoveryConflict("Missing checkpoint result")
-
-    def effect_key(self, name: str) -> str:
-        key = self.record.key
-        if not key:
-            from .base import RecoveryConflict
-
-            raise RecoveryConflict("No active execution key")
-        if name == self.plan[0]:
-            return key
-        return _digest(_encode([key, name]))
+    def journal(
+        self, entries: list[dict[str, Any]], done: bool = False
+    ) -> dict[str, Any]:
+        if not entries:
+            return {}
+        body = dict(
+            method=self.transition,
+            revision=self.revision,
+            key=entries[0]["key"],
+            steps=entries,
+            done=done,
+        )
+        encoded = _encode(body)
+        # Stored snapshots must not alias the live replay cursor.
+        return dict(json.loads(encoded), digest=_digest(encoded))
 
 
 class Persistence:
     """Coordinate the record exposed by the ordinary State getter and setter."""
 
-    def __init__(self, state: State, record_type: type[StateData]):
+    def __init__(self, state: State, callback: Callable[..., Any]):
         self.state = state
-        self.record_type = record_type
-        self.callback: Callable[..., Any] | None = None
+        self.callback = callback
         self.active: dict[int, Execution | None] = {}
         self.lock = Lock()
 
@@ -258,8 +174,8 @@ class Persistence:
             else getattr(obj, self.state.propname, None)
         )
         if record is None:
-            return self.record_type(value=self.state._default)
-        if not isinstance(record, self.record_type):
+            return StateData(value=self.state._default)
+        if not isinstance(record, StateData):
             raise TypeError("State getter must return the configured StateData type")
         record.validate()
         return record
@@ -270,16 +186,13 @@ class Persistence:
         if execution.failed or execution.writing:
             raise RuntimeError("Cannot persist after a failed or reentrant write")
         previous = execution.record
+        previous.validate()
         proposed = replace(previous, version=previous.version + 1, **changes)
         execution.writing = True
         try:
             self.state._store(obj, proposed)
-            if self.callback:
-                execution.pending = PendingWrite(previous, execution.transition, phase)
-                try:
-                    _require_sync(self.callback(obj), "a synchronous persist hook")
-                finally:
-                    execution.pending = None
+            write = PendingWrite(previous, execution.transition, phase)
+            _require_sync(self.callback(obj, write), "a synchronous persist hook")
         except BaseException:
             execution.failed = True
             self.state._store(obj, previous)
@@ -288,21 +201,6 @@ class Persistence:
             execution.writing = False
         execution.record = proposed
 
-    def claim(self, obj: Any, execution: Execution) -> str:
-        """Claim a fresh execution at the first effect, or renew a loaded key."""
-        key = execution.record.key or uuid4().hex
-        self.write(
-            obj,
-            execution,
-            "claim",
-            transition=execution.transition,
-            key=key,
-            fingerprint=execution.fingerprint,
-            completed_key=None,
-            completed_transition=None,
-        )
-        return key
-
     def run(
         self,
         method: TransitionBoundMethod,
@@ -310,23 +208,25 @@ class Persistence:
         kwargs: Any,
         attempt: Attempt | None = None,
     ) -> Any:
-        from .base import RecoveryConflict, TransitionNotAllowed, _require_sync
+        from .base import (
+            RecoveryConflict,
+            RecoveryRequired,
+            TransitionNotAllowed,
+            _require_sync,
+        )
 
         obj = method._instance
         execution = self.current(obj)
         outer = execution is None
-        recovery = method._descriptor.recovery
-        if not outer and recovery:
-            raise TransitionNotAllowed(
-                "A guarded provider call must be an outer transition"
-            )
+        if not outer and attempt:
+            raise TransitionNotAllowed("Only outer transitions can recover")
         if execution is None:
             with self.lock:
                 if id(obj) in self.active:
                     raise RuntimeError("Concurrent transition on the same instance")
                 self.active[id(obj)] = None
             try:
-                execution = Execution(self.read(obj), method._func.__name__)
+                execution = Execution(self.read(obj), method, attempt is not None)
                 with self.lock:
                     self.active[id(obj)] = execution
             except BaseException:
@@ -338,79 +238,60 @@ class Persistence:
 
         source = execution.value
         mark = len(execution.notifications)
-        previous_result = _MISSING
-        assigned = False
+        record = execution.record
+        # Restore ordinary attribute assignments on failed effects or a read-only
+        # replay. In-place mutations and external effects cannot be undone.
+        before = None
         try:
-            if attempt is not None and recovery:
-                execution.bind(obj, recovery, attempt)
-                if execution.record.key is None:
-                    if (
-                        attempt.defer
-                        or attempt.step_name
-                        or (recovery.steps and attempt.result is not _MISSING)
-                    ):
-                        raise RecoveryConflict("Already completed")
-                    saved = getattr(obj, recovery.result)
-                    if attempt.result is not _MISSING and _encode(
-                        attempt.result
-                    ) != _encode(saved):
-                        raise RecoveryConflict("Conflicting completed result")
-                    return saved
+            if outer and hasattr(obj, "__dict__"):
+                before = vars(obj).copy()
+            if attempt:
+                journal = record.journal
+                if (
+                    not attempt.key
+                    or journal.get("key") != attempt.key
+                    or journal.get("method") != execution.transition
+                    or journal.get("revision") != execution.revision
+                ):
+                    raise RecoveryConflict("Unknown execution or revision")
             wrapper = method.Wrapper(method, args, kwargs)
-            wrapper.lookup()
-            unfinished = execution.record.transition if outer else None
-            if unfinished is not None and unfinished != execution.transition:
-                raise TransitionNotAllowed(f"Unfinished transition: {unfinished}")
-            if recovery and attempt is None:
-                execution.bind(obj, recovery, attempt)
-            elif not recovery and unfinished and execution.record.fingerprint:
-                raise RecoveryConflict("Recovery declaration changed")
-
-            if attempt is not None and attempt.defer:
-                if not execution.record.requires_review:
+            if not execution.completed or not outer:
+                wrapper.lookup()
+            if outer and record.transition and not attempt:
+                if record.transition != execution.transition:
+                    raise TransitionNotAllowed(
+                        f"Unfinished transition: {record.transition}"
+                    )
+                raise RecoveryRequired("Verify the outcome before retrying")
+            if attempt and attempt.defer:
+                if execution.completed:
+                    raise RecoveryConflict("Already completed")
+                if not record.requires_review:
                     self.write(obj, execution, "review", requires_review=True)
                 return None
-
-            verified = attempt.result if attempt is not None else _MISSING
-            if verified is _MISSING:
-                wrapper.prepare()
-                if unfinished is not None or recovery:
-                    self.claim(obj, execution)
-            elif recovery and recovery.steps:
-                name = attempt.step_name if attempt else None
-                if (
-                    not name
-                    or name not in execution.record.step_log
-                    or name in execution.record.checkpoints
-                ):
-                    raise RecoveryConflict(
-                        "Expected the outstanding step and verified result"
-                    )
-                self.checkpoint(obj, execution, name, verified)
+            if attempt and attempt.result is not _MISSING:
+                self.confirm(obj, execution, attempt.step_name, attempt.result)
                 return None
-            else:
-                # Guarded transitions have fixed targets. Execution conditions
-                # can expire after the receiver has already acted.
-                wrapper.apply_target(wrapper.transition.target)
+
+            if not execution.completed or not outer:
+                if attempt:
+                    # A confirmed prefix is a fact. Gate only the first fresh call.
+                    def guard() -> None:
+                        wrapper.check(wrapper.transition.get_unmet_condition(obj))
+
+                    execution.guard = guard
+                wrapper.prepare(check_conditions=attempt is None)
             execution.methods.append(method._descriptor)
             try:
-                result = (
-                    method.original(*args, **kwargs)
-                    if verified is _MISSING
-                    else verified
+                result = _require_sync(
+                    method.original(*args, **kwargs), "a synchronous transition"
                 )
-                if recovery:
-                    result = _require_sync(result, "a synchronous provider")
-                    if recovery.snapshot(obj) != execution.snapshot:
-                        raise RecoveryConflict("Input changed during execution")
-                    if recovery.steps and (
-                        len(execution.steps) != len(recovery.steps)
-                        or len(execution.record.checkpoints) != len(recovery.steps)
-                    ):
-                        raise RecoveryConflict("Incomplete step sequence")
-                    previous_result = getattr(obj, recovery.result, _MISSING)
-                    setattr(obj, recovery.result, result)
-                    assigned = True
+                if outer and (
+                    execution.failed or len(execution.seen) != len(execution.entries)
+                ):
+                    raise RecoveryConflict("Incomplete step replay")
+                if outer and execution.completed:
+                    return result
                 wrapper.resolve_result(result)
                 execution.notifications.append(wrapper.notify_success)
             finally:
@@ -421,83 +302,52 @@ class Persistence:
                     execution,
                     "complete",
                     value=execution.value,
-                    transition=None,
-                    key=None,
-                    checkpoints={},
-                    step_log={},
+                    journal=execution.journal(execution.entries, done=True),
                     requires_review=False,
-                    fingerprint=execution.fingerprint,
-                    completed_key=execution.record.key if recovery else None,
-                    completed_transition=execution.transition if recovery else None,
                 )
         except BaseException:
             del execution.notifications[mark:]
             execution.value = source
-            if assigned and recovery:
-                if previous_result is _MISSING:
-                    delattr(obj, recovery.result)
-                else:
-                    setattr(obj, recovery.result, previous_result)
+            if before is not None and execution.entries and not execution.completed:
+                _restore_bindings(obj, before)
+                if execution.record is not record:
+                    self.state._store(obj, execution.record)
             raise
         finally:
             if outer:
+                if execution.completed and before is not None:
+                    _restore_bindings(obj, before)
                 with self.lock:
                     del self.active[id(obj)]
-
-        # The write is committed. Hooks observe the finished record and
-        # cannot roll it back, even if a notification raises.
         if outer:
             for notify in execution.notifications:
                 _require_sync(notify(), "a synchronous success hook")
         return result
 
+    def confirm(
+        self, obj: Any, execution: Execution, name: str | None, result: Any
+    ) -> Any:
+        from .base import RecoveryConflict
+
+        encoded = _encode(result)
+        entries = execution.entries
+        for entry in entries:
+            if entry["name"] == name:
+                if "result" in entry:
+                    if _encode(entry["result"]) != encoded:
+                        raise RecoveryConflict("Different verified result")
+                    return json.loads(encoded)
+                updated = [*entries[:-1], dict(entry, result=json.loads(encoded))]
+                self.write(
+                    obj, execution, "checkpoint", journal=execution.journal(updated)
+                )
+                execution.entries = updated
+                return json.loads(encoded)
+        raise RecoveryConflict("Unknown step")
+
     def step(
         self,
-        obj: Any,
-        execution: Execution,
-        name: str,
-        fn: Callable[..., Any],
-        /,
-        *args: Any,
-        **kwargs: Any,
-    ) -> Any:
-        from .base import RecoveryConflict, _require_sync
-
-        if execution.plan:
-            index = len(execution.steps)
-            # Even if user code catches an error, never advance past an
-            # unverified effect or complete from an incompatible replay.
-            try:
-                if index >= len(execution.plan) or execution.plan[index] != name:
-                    raise RecoveryConflict(f"Unexpected step: {name!r}")
-                execution.steps.add(name)
-                return self.planned_step(obj, execution, name, fn, args, kwargs)
-            except BaseException:
-                execution.failed = True
-                raise
-        if not isinstance(name, str) or not name:
-            raise ValueError("A step needs a nonempty name")
-        if name in execution.steps:
-            raise ValueError(f"Duplicate step name in this invocation: {name!r}")
-        execution.steps.add(name)
-        if execution.record.key is None:
-            self.claim(obj, execution)
-        saved = execution.record.checkpoints
-        if name in saved:
-            return saved[name]
-        result = _require_sync(fn(*args, **kwargs), "a synchronous step")
-        self.write(
-            obj,
-            execution,
-            "checkpoint",
-            checkpoints={**execution.record.checkpoints, name: result},
-        )
-        return result
-
-    def planned_step(
-        self,
-        obj: Any,
-        execution: Execution,
+        method: TransitionBoundMethod,
         name: str,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
@@ -505,39 +355,58 @@ class Persistence:
     ) -> Any:
         from .base import RecoveryConflict, _require_sync
 
-        if "idempotency_key" in kwargs:
-            raise TypeError("Planned effects supply their own idempotency_key")
-        encoded = _encode([list(args), kwargs])
-        digest = _digest(encoded)
-        record = execution.record
-        key = execution.effect_key(name)
-        if name in record.step_log:
-            if record.step_log[name]["input"] != digest:
-                raise RecoveryConflict(f"Input changed for step {name!r}")
-            if name in record.checkpoints:
-                return json.loads(_encode(record.checkpoints[name]))
-        else:
-            if len(record.step_log) != len(record.checkpoints):
-                raise RecoveryConflict("Previous step has not completed")
-            # The worker may disappear after the provider accepts the call.
-            # Save its identity and exact input digest before crossing that boundary.
-            log = {**record.step_log, name: {"input": digest, "key": key}}
-            self.write(obj, execution, "step", step_log=log)
-        positional, named = json.loads(encoded)
-        result = _require_sync(
-            fn(*positional, **named, idempotency_key=key), "a synchronous step"
-        )
-        return self.checkpoint(obj, execution, name, result)
-
-    def checkpoint(self, obj: Any, execution: Execution, name: str, result: Any) -> Any:
-        encoded = _encode(result)
-        record = execution.record
-        entry = {**record.step_log[name], "output": _digest(encoded)}
-        self.write(
-            obj,
-            execution,
-            "checkpoint",
-            step_log={**record.step_log, name: entry},
-            checkpoints={**record.checkpoints, name: json.loads(encoded)},
-        )
-        return json.loads(encoded)
+        obj = method._instance
+        run = self.current(obj)
+        if (
+            not run
+            or method._descriptor not in run.methods
+            or run.writing
+            or run.failed
+        ):
+            raise RuntimeError("No active persistent transition for this method")
+        try:
+            if not isinstance(name, str) or not name.strip() or name in run.seen:
+                raise ValueError("Expected a unique nonempty step name")
+            index = len(run.seen)
+            run.seen.add(name)
+            encoded = _encode([list(args), kwargs])
+            identity = _digest(encoded)
+            entries = run.entries
+            if index < len(entries):
+                entry = entries[index]
+                if entry["name"] != name or entry["input"] != identity:
+                    raise RecoveryConflict("Step name, order or input changed")
+                if "result" in entry:
+                    return json.loads(_encode(entry["result"]))
+                key = entry["key"]
+            else:
+                if entries and "result" not in entries[-1]:
+                    raise RecoveryConflict("Previous step is still running")
+                if run.completed:
+                    raise RecoveryConflict("Unexpected step on completed replay")
+                key = (
+                    uuid4().hex
+                    if not entries
+                    else _digest(_encode([entries[0]["key"], name]))
+                )
+                entries = [*entries, dict(name=name, key=key, input=identity)]
+            if run.guard:
+                live, run.value = run.value, run.record.value
+                try:
+                    run.guard()
+                finally:
+                    run.value = live
+                run.guard = None
+            positional, named = json.loads(encoded)
+            inspect.signature(fn).bind(key, *positional, **named)
+            if inspect.iscoroutinefunction(fn):
+                raise TypeError("Expected a synchronous step")
+            self.write(
+                obj, run, "claim", journal=run.journal(entries), requires_review=False
+            )
+            run.entries = entries
+            result = _require_sync(fn(key, *positional, **named), "a synchronous step")
+            return self.confirm(obj, run, name, result)
+        except BaseException:
+            run.failed = True
+            raise

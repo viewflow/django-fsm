@@ -7,9 +7,9 @@ a change of effect semantics, provider or result schema, even with the same name
 
 A process can die before the receipt is saved. Both demo providers deduplicate
 concurrent calls by key and return the original result. If this guarantee expires,
-look up the outstanding reference in payment.record.step_log[name]["key"].
+look up the outstanding reference in payment.record.journal["steps"][-1]["key"].
 After verifying the effect and its inputs, call
-payment.charge.reconcile_step(payment.record.key, name, verified_result).
+payment.charge.reconcile(payment.record.key, name, verified_result).
 Leave uncertain outcomes pending. Never infer failure from a missing response.
 """
 
@@ -28,18 +28,11 @@ from examples.durable_payment import Payment as StoredPayment
 
 
 class Payment(StoredPayment):
-    @StoredPayment.state.transition(
-        source="pending",
-        target="paid",
-        payload=("amount",),
-        result="receipt",
-        steps=("charge", "notify"),
-        revision=1,
-    )
+    @StoredPayment.state.transition(source="pending", target="paid", revision=1)
     def charge(self, provider, notify):
-        receipt = self.charge.step("charge", provider, self.charge.payload["amount"])
-        self.charge.step("notify", notify, receipt)
-        return receipt
+        self.receipt = self.charge.step("charge", provider, self.amount)
+        self.charge.step("notify", notify, self.receipt)
+        return self.receipt
 
 
 def load(db):
@@ -73,13 +66,13 @@ def attempt(directory, phase):
                 if original != (name, value):
                     raise ValueError("Effect key reused with different inputs")
 
-        def provider(amount, idempotency_key):
+        def provider(idempotency_key, amount):
             effect("charge", amount, idempotency_key)
             if phase == "before":
                 os._exit(17)
             return "receipt-1"
 
-        def notify(receipt, idempotency_key):
+        def notify(idempotency_key, receipt):
             effect("notify", receipt, idempotency_key)
 
         payment = load(db)
@@ -87,9 +80,9 @@ def attempt(directory, phase):
             # Run this in a separate process. The hook exits only after SQLite
             # commits the receipt and before the next effect is attempted.
             @Payment.state.persist()
-            def stop_after_receipt(obj):
-                obj.save()
-                if "charge" in obj.record.checkpoints:
+            def stop_after_receipt(obj, write):
+                obj.save(write)
+                if write.phase == "checkpoint":
                     os._exit(17)
 
         worker(payment, provider, notify)
@@ -119,8 +112,8 @@ def demo(directory, phase):
                 p = load(db)
                 assert p.state == "pending" and p.receipt is None
                 key = p.record.key
-                assert key and p.record.step_log["charge"]["key"] == key
-                assert ("charge" in p.record.checkpoints) == (phase == "after")
+                assert key and p.record.journal["steps"][0]["key"] == key
+                assert ("result" in p.record.journal["steps"][0]) == (phase == "after")
         paid = load(db)
         assert paid.state == "paid" and paid.receipt == "receipt-1"
         assert paid.charge.retry(key, None, None) == "receipt-1"

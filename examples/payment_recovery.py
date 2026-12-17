@@ -5,7 +5,7 @@ verifies the provider's guarantees for this particular request. A timeout,
 an expired key or an inconclusive lookup never establishes absence.
 
 The worker excludes deferred rows. An authorized operator can load one by ID,
-verify the provider reference and amount, then call charge.reconcile(key, receipt).
+verify the provider reference and amount, then call charge.reconcile(key, "charge", receipt).
 This records an existing fact even if permission to initiate a new charge has
 expired. The application is responsible for authorizing that action.
 """
@@ -21,15 +21,7 @@ import sys
 import tempfile
 
 from django_fsm import RecoveryRequired, StateData
-from examples.durable_payment import Payment as StoredPayment
-
-
-class Payment(StoredPayment):
-    @StoredPayment.state.transition(
-        source="pending", target="paid", payload=("amount",), result="receipt"
-    )
-    def charge(self, provider):
-        return provider(self.charge.payload["amount"], idempotency_key=self.charge.key)
+from examples.durable_payment import Payment
 
 
 def recover(payment, provider, *, dedup_valid, lookup):
@@ -48,7 +40,8 @@ def recover(payment, provider, *, dedup_valid, lookup):
     amount, receipt = confirmed
     if amount != payment.amount:
         raise ValueError("Provider amount differs from the payment")
-    return payment.charge.reconcile(key, receipt)
+    payment.charge.reconcile(key, "charge", receipt)
+    return payment.charge.retry(key, provider)
 
 
 def load(db):
@@ -71,7 +64,7 @@ def attempt(directory, mode, crash):
         closing(sqlite3.connect(directory / "provider")) as remote,
     ):
 
-        def provider(amount, idempotency_key):
+        def provider(idempotency_key, amount):
             with remote:
                 remote.execute(
                     "INSERT INTO calls VALUES (?,?)", (idempotency_key, amount)
