@@ -111,7 +111,8 @@ class VerifiedOutcomes(unittest.TestCase):
         payment.events.clear()
         payment.charge.reconcile(key, via=payment.fail)
         payment.charge.reconcile(key, via=payment.fail)
-        payment.charge.retry(key, self.fail)
+        with self.assertRaises(RecoveryConflict):  # fourth review of #313
+            payment.charge.retry(key, self.fail)
         self.assertEqual(
             payment.events,
             [

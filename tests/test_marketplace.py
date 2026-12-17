@@ -155,6 +155,36 @@ class Marketplace(unittest.TestCase):
         self.assertEqual(p.transfer_id, "tr_" + p.read().completed_key)
         self.assertEqual(self.bank.calls(p.seller), 1)
 
+    def test_stale_order_never_sends_transfer_without_charge(self):
+        """Fourth external review of #313 (dddd782).
+
+        A worker loads the order while another worker holds the capture claim.
+        The other worker captures and creates the payouts. The related manager
+        hands the new payouts the stale cached order with charge_id=''.
+        """
+        from types import SimpleNamespace
+
+        from examples.marketplace.models import process_order
+
+        bank, stale, sent = self.bank, [], []
+
+        def capture(key, **params):
+            stale.append(self.Order.objects.get(pk=self.order.pk))
+            return bank.capture(key, **params)
+
+        def transfer(key, **params):
+            sent.append(params["charge_id"])
+            return bank.transfer(key, **params)
+
+        self.order.capture(SimpleNamespace(capture=capture))
+        self.order.prepare_payouts()
+        self.assertEqual(stale[0].charge_id, "")
+        try:
+            process_order(stale[0], SimpleNamespace(capture=None, transfer=transfer))
+        except Exception:
+            pass  # refusing the stale worker is fine, sending is not
+        self.assertNotIn("", sent)
+
     def test_prepare_rejects_replaced_charge(self):
         from django_fsm import ConcurrentTransition
 

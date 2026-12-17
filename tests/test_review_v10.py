@@ -290,5 +290,31 @@ class SelfLoopRecovery(unittest.TestCase):
         self.assertEqual(invoice.record.key, key)
 
 
+class RetryAfterRecordedDecline(unittest.TestCase):
+    """Fourth external review of #313 (dddd782).
+
+    A completed key that was closed through via records an alternative
+    outcome. retry() promises to repeat the request or report that it already
+    succeeded, so returning None here reads as a successful charge.
+    """
+
+    def test_retry_of_declined_key_conflicts(self):
+        payment = build()()
+        with self.assertRaises(Declined):
+            payment.charge(declined)
+        key = payment.record.key
+        payment.charge.reconcile(key, via=payment.fail)
+        calls = []
+        with self.assertRaises(RecoveryConflict):
+            payment.charge.retry(key, calls.append)
+        self.assertEqual(calls, [])
+        self.assertEqual(payment.state, "failed")
+
+    def test_retry_of_succeeded_key_stays_idempotent(self):
+        payment = build()()
+        payment.charge(succeeded)
+        self.assertIsNone(payment.charge.retry(payment.record.completed_key, lost))
+
+
 if __name__ == "__main__":
     unittest.main()
