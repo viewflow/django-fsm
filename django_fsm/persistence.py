@@ -30,10 +30,22 @@ class StateData:
         return self.version - 1
 
 
+@dataclass(frozen=True)
+class PendingWrite:
+    """Transient comparison data for the application's conditional write."""
+
+    previous: StateData
+    transition: str
+    phase: str
+
+
 class Execution:
     """One outer call. Nested methods change the live value, not the record."""
 
-    def __init__(self, record: StateData):
+    def __init__(self, record: StateData, transition: str):
+        self.transition = transition
+        self.pending: PendingWrite | None = None
+        self.steps: set[str] = set()
         self.owner = get_ident()
         self.value = record.value
         self.record = record
@@ -84,7 +96,7 @@ class Persistence:
             raise ValueError("Incomplete StateData execution identity")
         return record
 
-    def write(self, obj: Any, execution: Execution, **changes: Any) -> None:
+    def write(self, obj: Any, execution: Execution, phase: str, **changes: Any) -> None:
         from .base import _require_sync
 
         if execution.failed or execution.writing:
@@ -95,7 +107,11 @@ class Persistence:
         try:
             self.state._store(obj, proposed)
             if self.callback:
-                _require_sync(self.callback(obj), "a synchronous persist hook")
+                execution.pending = PendingWrite(previous, execution.transition, phase)
+                try:
+                    _require_sync(self.callback(obj), "a synchronous persist hook")
+                finally:
+                    execution.pending = None
         except BaseException:
             execution.failed = True
             self.state._store(obj, previous)
@@ -103,6 +119,12 @@ class Persistence:
         finally:
             execution.writing = False
         execution.record = proposed
+
+    def claim(self, obj: Any, execution: Execution) -> str:
+        """Claim a fresh execution at the first effect, or renew a loaded key."""
+        key = execution.record.key or uuid4().hex
+        self.write(obj, execution, "claim", transition=execution.transition, key=key)
+        return key
 
     def run(self, method: TransitionBoundMethod, args: Any, kwargs: Any) -> Any:
         from .base import TransitionNotAllowed
@@ -116,7 +138,7 @@ class Persistence:
                     raise RuntimeError("Concurrent transition on the same instance")
                 self.active[id(obj)] = None
             try:
-                execution = Execution(self.read(obj))
+                execution = Execution(self.read(obj), method._func.__name__)
                 self.active[id(obj)] = execution
             except BaseException:
                 del self.active[id(obj)]
@@ -130,14 +152,17 @@ class Persistence:
             wrapper.begin()
             if outer:
                 record = execution.record
-                name = method._func.__name__
-                if record.transition is not None and record.transition != name:
+                if (
+                    record.transition is not None
+                    and record.transition != execution.transition
+                ):
                     raise TransitionNotAllowed(
                         f"Unfinished transition: {record.transition}"
                     )
-                self.write(
-                    obj, execution, transition=name, key=record.key or uuid4().hex
-                )
+                if record.transition is not None:
+                    # Resume only after a new conditional write. A fresh call
+                    # can finish in one write if it performs no durable effects.
+                    self.claim(obj, execution)
             execution.methods.append(method._descriptor)
             try:
                 result = method.original(*args, **kwargs)
@@ -148,6 +173,7 @@ class Persistence:
                 self.write(
                     obj,
                     execution,
+                    "complete",
                     value=execution.value,
                     transition=None,
                     key=None,
@@ -175,11 +201,19 @@ class Persistence:
 
         if not isinstance(name, str) or not name:
             raise ValueError("A step needs a nonempty name")
+        if name in execution.steps:
+            raise ValueError(f"Duplicate step name in this invocation: {name!r}")
+        execution.steps.add(name)
+        if execution.record.key is None:
+            self.claim(obj, execution)
         saved = execution.record.checkpoints
         if name in saved:
             return saved[name]
         result = _require_sync(fn(*args, **kwargs), "a synchronous step")
         self.write(
-            obj, execution, checkpoints={**execution.record.checkpoints, name: result}
+            obj,
+            execution,
+            "checkpoint",
+            checkpoints={**execution.record.checkpoints, name: result},
         )
         return result

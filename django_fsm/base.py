@@ -12,7 +12,7 @@ import asyncio
 import inspect
 from dataclasses import replace
 from typing import Any, Dict, Mapping, Iterable, List, Optional, Tuple, Type, TypeVar
-from .persistence import Execution, Persistence, StateData
+from .persistence import Execution, PendingWrite, Persistence, StateData
 from .this_object import ThisObject
 from .utils import DEFAULT, MARKER
 from .typing import (
@@ -466,9 +466,8 @@ class TransitionBoundMethod:
     @property
     def key(self) -> str:
         """Idempotency key of the current outer invocation."""
-        _, execution = self._execution()
-        assert execution.record.key is not None
-        return execution.record.key
+        persistence, execution = self._execution()
+        return execution.record.key or persistence.claim(self._instance, execution)
 
     def step(self, name: str, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
         """Return an existing named result or execute and checkpoint the call."""
@@ -800,6 +799,14 @@ class State:
             return SuperTransitionDescriptor(self, func)
 
         return _wrapper
+
+    def pending_write(self, instance: object) -> PendingWrite:
+        """Return the prior record, outer method name and phase inside persist()."""
+        if self._persistence:
+            execution = self._persistence.current(instance)
+            if execution and execution.pending is not None:
+                return execution.pending
+        raise RuntimeError("No pending write outside the persist callback")
 
     def persist(self) -> Any:
         """Register a synchronous conditional save for StateData writes."""

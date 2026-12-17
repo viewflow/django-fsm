@@ -4,6 +4,9 @@ The pending payment is its own work record. A separate outbox is useful if
 multiple messages must survive later updates to the same payment. The provider
 in this demo guarantees deduplication and a stable response for the same key.
 Do not replay an uncertain call without that guarantee. Reconcile it first.
+A competing worker can still enter the provider with a newly loaded version.
+Keep code before the first key or step free of external effects. Only a
+successful request writes to SQLite. Charge records its key before I/O.
 """
 
 from dataclasses import asdict
@@ -27,7 +30,7 @@ class Payment:
 
     def __init__(self, db, pk, record, amount, receipt):
         self.db, self.pk = db, pk
-        self.record = self.previous = StateData(**json.loads(record))
+        self.record = StateData(**json.loads(record))
         self.amount, self.receipt = amount, receipt
 
     @state.getter()
@@ -43,7 +46,8 @@ class Payment:
         # No DB transaction spans a network call. Only final writes publish
         # the business fields. The live self.state may already be the target.
         r = self.record
-        complete = r.transition is None
+        write = type(self).state.pending_write(self)
+        complete = write.phase == "complete"
         with self.db:
             updated = self.db.execute(
                 """UPDATE payments SET record=?, version=?, state=?, active_key=?,
@@ -61,13 +65,12 @@ class Payment:
                     self.receipt,
                     self.pk,
                     r.expected_version,
-                    self.previous.value,
-                    self.previous.key,
+                    write.previous.value,
+                    write.previous.key,
                 ),
             )
             if updated.rowcount != 1:
                 raise Conflict
-        self.previous = r
 
     @state.transition(source="new", target="pending")
     def request(self, amount):
