@@ -305,9 +305,7 @@ class Persistence:
                     attempt.key,
                     execution.transition,
                 ):
-                    if attempt.defer or (
-                        attempt.reconcile and via_name != record.completed_via
-                    ):
+                    if attempt.defer or via_name != record.completed_via:
                         raise RecoveryConflict("Already completed")
                     if attempt.reconcile and via_name is None:
                         self._check_replay(method, attempt, record)

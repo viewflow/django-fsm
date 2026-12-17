@@ -167,8 +167,19 @@ raises ``RecoveryConflict``. Store ``completed_via`` with the rest of
 ``StateData`` so a repeated decline can be recognized even if a nested
 transition changed the final state.
 
-A matching retry or reconciliation for the last completed key returns ``None`` without
-saving. Use separate method names for fixed and dynamic targets. If one
+A retry of a directly completed key returns ``None`` without calling the
+provider. This includes dynamic outcomes such as ``'failed'``. Reload the
+payment and check its state and receipt before shipping. If a local
+alternative closed the key through ``via``, retry raises ``RecoveryConflict``.
+Repeating the same reconciliation still returns ``None`` without saving.
+
+The next claim or successful local transition clears the previous completion.
+A late recovery job for that key raises ``RecoveryConflict``. Keep a separate
+operation history if you need longer replay protection. Catch
+``RecoveryRequired`` and ``RecoveryConflict`` before their base class
+``TransitionNotAllowed`` so workers can flag incidents for review.
+
+Use separate method names for fixed and dynamic targets. If one
 method declares both, completed reconciliation raises ``RecoveryConflict``
 because the original source is no longer stored. Local assignments remain in memory. Reload the row to read the saved
 receipt, and discard stale instances after errors.

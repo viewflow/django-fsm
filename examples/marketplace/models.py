@@ -132,9 +132,17 @@ class Payout(Operation):
         ]
 
     def inputs(self):
+        if not self.order.charge_id:
+            raise RecoveryConflict("A payout requires a captured charge")
         if self.order.shares.get(self.seller) != self.amount:
             raise RecoveryConflict("Payout differs from the authorized allocation")
-        return dict(order_id=self.order_id, seller=self.seller, amount=self.amount)
+        # Match the parent reference in the conditional write before transfer.
+        return dict(
+            order_id=self.order_id,
+            order__charge_id=self.order.charge_id,
+            seller=self.seller,
+            amount=self.amount,
+        )
 
     @Operation.fsm.transition(source="pending", target="transferred")
     def transfer(self, stripe):
@@ -170,6 +178,11 @@ def process_order(order, stripe):
         order.capture(stripe)
     if order.prepare_payouts.can_proceed():
         order.prepare_payouts()
+    # The related manager gives each payout this cached order. Another worker
+    # may have captured and created the payouts since we loaded it.
+    order.refresh_from_db()
+    if order.state != "settling":
+        return
     for payout in order.payouts.filter(
         state="pending", operation__key__isnull=True
     ).order_by("seller"):
