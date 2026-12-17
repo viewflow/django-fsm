@@ -7,7 +7,6 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
-from tests.test_minimal import checkpoints
 from uuid import UUID
 
 import django_fsm as fsm
@@ -23,26 +22,24 @@ class PersistenceTests(unittest.TestCase):
         self.assertTrue(hasattr(fsm.State, "persist"), "AC9: missing State.persist")
         self.flow = make_flow()
 
-    def test_claim_checkpoint_complete(self):
+    def test_claim_complete(self):
         # AC4–6, AC9–10, AC13
         p = self.flow()
         self.assertTrue(p.run.can_proceed())
         key = p.run()
         UUID(key)
-        self.assertEqual([r.version for _, r in p.writes], [1, 2, 3])
-        self.assertEqual([w.previous.version for w in p.context], [0, 1, 2])
-        claim, step, end = [r for _, r in p.writes]
+        self.assertEqual([r.version for _, r in p.writes], [1, 2])
+        self.assertEqual([w.previous.version for w in p.context], [0, 1])
+        claim, end = [r for _, r in p.writes]
         self.assertEqual(
             (claim.value, claim.transition, claim.key), ("idle", "run", key)
         )
-        self.assertEqual((p.writes[1][0], step.value), ("running", "idle"))
-        self.assertEqual(checkpoints(claim), {})
-        self.assertEqual(checkpoints(step), {"effect": None})
-        self.assertEqual((end.value, end.version, end.key), ("running", 3, None))
+        self.assertEqual((p.writes[0][0], claim.value), ("running", "idle"))
+        self.assertEqual((end.value, end.version, end.key), ("running", 2, None))
         self.assertEqual(p.state, "running")
         with self.assertRaises(fsm.NoTransition):
             p.run()
-        self.assertEqual(len(p.writes), 3)
+        self.assertEqual(len(p.writes), 2)
 
     def test_reload_resume_and_clear(self):
         # AC4, AC11, AC13–14
@@ -57,7 +54,7 @@ class PersistenceTests(unittest.TestCase):
         self.assertFalse(retry.writes)
         self.assertEqual(retry.run.retry(first.record.key), first.record.key)
         self.assertEqual(first.effects, [first.record.key])
-        self.assertFalse(retry.effects)
+        self.assertEqual(retry.effects, [first.record.key])
         retry.reset()
         with self.assertRaises(fsm.RecoveryConflict):
             retry.run.retry(first.record.key)
@@ -65,7 +62,7 @@ class PersistenceTests(unittest.TestCase):
 
     def test_conflict_at_each_boundary(self):
         # AC1–2, AC10–11
-        for version in (1, 2, 3):
+        for version in (1, 2):
             with self.subTest(version=version):
                 p = self.flow()
                 p.reject = version
@@ -74,20 +71,17 @@ class PersistenceTests(unittest.TestCase):
                 self.assertEqual(p.state, "idle")
                 self.assertEqual(p.record.version, version - 1)
                 self.assertEqual(len(p.effects), int(version > 1))
-                self.assertEqual(bool(checkpoints(p.record)), version == 3)
+                self.assertEqual(bool(p.record.key), version == 2)
                 with self.assertRaises(RuntimeError):
-                    p.run.step("no", self.fail)
+                    _ = p.run.key
 
-    def test_nested(self):
-        # AC12
+    def test_nested_local_transitions(self):
         for fail in (True, False):
             p = self.flow()
-            key = p.run(nested=True, fail_inner=fail)
-            self.assertEqual(p.inner_key, key)
+            p.run(nested=True, fail_inner=fail)
             self.assertEqual(p.state, "running" if fail else "inside")
-            self.assertEqual(len(p.writes), 3)
-            self.assertEqual(p.writes[1][1].value, "idle")
-            self.assertEqual(p.writes[1][0], "inside")
+            self.assertEqual(len(p.writes), 1)
+            self.assertIsNone(p.record.key)
 
     def test_validation_and_access(self):
         # AC13–14
@@ -95,9 +89,8 @@ class PersistenceTests(unittest.TestCase):
         with self.assertRaises(fsm.TransitionConditionsUnmet):
             p.blocked()
         with self.assertRaises(RuntimeError):
-            p.run.step("no", self.fail)
-        with self.assertRaises(RuntimeError):
-            p.run.step("bad", lambda: self.fail())
+            _ = p.run.key
+        self.assertFalse(hasattr(p.run, "step"))
         with self.assertRaises(TypeError):
             asyncio.run(p.async_call())
         self.assertFalse(p.writes)
@@ -124,7 +117,7 @@ class PersistenceTests(unittest.TestCase):
 
             @state.transition(source=0, target=1)
             def start(self):
-                return self.start.step("start", lambda key: key)
+                return self.start.key
 
         a, b = Job(), Job()
         key = a.start()
@@ -211,15 +204,13 @@ def make_flow():
                 except ValueError:
                     pass
             else:
-                self.run.step("effect", self.effects.append)
+                self.effects.append(self.run.key)
             if fail:
                 raise ValueError
             return self.record.key
 
         @state.transition(source="running", target="inside")
         def inner(self, fail):
-            self.inner.step("effect", self.effects.append)
-            self.inner_key = self.record.key
             if fail:
                 raise ValueError
 

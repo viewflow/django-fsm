@@ -2,7 +2,6 @@
 
 import sqlite3
 import unittest
-from tests.test_minimal import checkpoints
 
 import django_fsm as fsm
 from tests import test_payment_storage
@@ -38,23 +37,16 @@ class Job:
     @state.transition(source=0, target=1)
     def keyed(self):
         count = len(self.saved)
-        key = self.keyed.step("key", lambda key: key)
+        key = self.keyed.key
         return count, key, self.record.key, len(self.saved)
 
     @state.transition(source=0, target=1)
-    def outer(self, duplicate=False, fail=False):
-        try:
-            self.inner(duplicate)
-        except LookupError:
-            self.outer.step("x", lambda key, value: self.effects.append(value), "wrong")
-        if fail:
-            raise ValueError
+    def outer(self):
+        self.inner()
 
     @state.transition(source=1, target=2)
-    def inner(self, fail):
-        self.inner.step("x", lambda key, value: self.effects.append(value), "inner")
-        if fail:
-            raise LookupError
+    def inner(self):
+        self.effects.append(self.inner.key)
 
 
 class ObservedJob(Job):
@@ -74,7 +66,7 @@ class ObservedJob(Job):
 
     @state.transition(source=0, target=1)
     def work(self):
-        self.work.step("one", lambda key: 42)
+        return self.work.key
 
 
 class LazyClaimTests(unittest.TestCase):
@@ -89,7 +81,7 @@ class LazyClaimTests(unittest.TestCase):
     def test_ac2_first_access_only(self):
         p = Job()
         before, first, second, after = p.keyed()
-        self.assertEqual((before, after, len(p.saved)), (0, 2, 3))
+        self.assertEqual((before, after, len(p.saved)), (0, 1, 2))
         self.assertTrue(first)
         self.assertEqual(first, second)
 
@@ -98,20 +90,20 @@ class LazyClaimTests(unittest.TestCase):
         p.keyed()
         claim = p.saved[0]
         fresh = Job(claim)
-        self.assertEqual(fresh.keyed.retry(claim.key), (0, claim.key, claim.key, 2))
-        self.assertEqual([r.version for r in fresh.saved], [2, 3, 4])
+        self.assertEqual(fresh.keyed.retry(claim.key), (0, claim.key, claim.key, 1))
+        self.assertEqual([r.version for r in fresh.saved], [2, 3])
 
-    def test_ac14_nested_duplicate(self):
+    def test_nested_key_is_rejected_before_effect(self):
         p = Job()
-        with self.assertRaises(ValueError):
-            p.outer(duplicate=True)
-        self.assertEqual(p.effects, ["inner"])
-        self.assertIn("x", checkpoints(p.record))
+        with self.assertRaises(fsm.TransitionNotAllowed):
+            p.outer()
+        self.assertEqual(p.effects, [])
+        self.assertEqual(p.saved, [])
 
     def test_ac15_previous_and_phase(self):
         p = ObservedJob(fsm.StateData(0))
         p.work()
-        self.assertEqual([w[0] for w in p.saved], ["claim", "checkpoint", "complete"])
+        self.assertEqual([w[0] for w in p.saved], ["claim", "complete"])
         prior = fsm.StateData(0)
         for phase, name, previous, record in p.saved:
             self.assertEqual(name, "work")
@@ -121,16 +113,16 @@ class LazyClaimTests(unittest.TestCase):
         self.assertTrue(p.saved[-1][2].key)
         self.assertIsNone(p.record.key)
 
-    def test_ac16_nested_first_step_and_retry(self):
-        p = Job()
-        with self.assertRaises(ValueError):
-            p.outer(fail=True)
-        self.assertEqual(p.record.transition, "outer")
-        self.assertEqual(p.record.value, 0)
-        retry = Job(p.record)
-        retry.outer.retry(p.record.key)
-        self.assertFalse(retry.effects)
-        self.assertEqual(retry.state, 2)
+    def test_key_cannot_be_read_from_a_different_method(self):
+        class Flow(Job):
+            @Job.state.transition(source=0, target=1)
+            def wrong(self):
+                return self.keyed.key
+
+        p = Flow()
+        with self.assertRaises(RuntimeError):
+            p.wrong()
+        self.assertFalse(p.saved)
 
 
 class LazyStorageTests(unittest.TestCase):

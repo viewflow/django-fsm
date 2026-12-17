@@ -39,7 +39,7 @@ class Flow:
 
     @state.transition(source="new", target=fsm.RETURN_VALUE("done"), permission=None)
     def run(self, result="done"):
-        self.run.step("x", lambda key: None)
+        _ = self.run.key
         return result
 
     def condition(self):
@@ -85,14 +85,14 @@ class PersistentHooks(unittest.TestCase):
         p.reject = True
         with self.assertRaises(LookupError):
             p.run()
-        self.assertEqual(p.events, ["claim", "checkpoint", "complete"])
+        self.assertEqual(p.events, ["claim", "complete"])
         self.assertEqual(p.record.transition, "run")
 
     def test_ac17_return_value(self):
         p = Flow()
         with self.assertRaises(fsm.InvalidTargetState):
             p.run(result="bad")
-        self.assertEqual(p.events, ["claim", "checkpoint"])
+        self.assertEqual(p.events, ["claim"])
         p.run.retry(p.record.key, result="done")
         self.assertEqual(
             p.events[2:],
@@ -105,7 +105,7 @@ class PersistentHooks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "after commit"):
             p.run()
         self.assertEqual(
-            (p.record.value, p.record.version, p.record.key), ("done", 3, None)
+            (p.record.value, p.record.version, p.record.key), ("done", 2, None)
         )
         self.assertEqual(p.state, "done")
 
@@ -193,7 +193,7 @@ class PersistentHooks(unittest.TestCase):
                     entered.set()
                     if not release.wait(5):
                         raise TimeoutError
-                return self.work.step("id", lambda key: key)
+                return self.work.key
 
         one, two = Worker(), Worker()
         with ThreadPoolExecutor(2) as pool:
