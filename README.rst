@@ -162,27 +162,17 @@ date in the same write so the worker can distinguish the next delivery.
 
 An outcome selected through ``via``, ``RETURN_VALUE`` or ``GET_STATE`` must
 leave the original state. Use ``defer(key)`` for an uncertain outcome.
-A conflicting outcome for a completed key
-raises ``RecoveryConflict``. Store ``completed_via`` with the rest of
-``StateData`` so a repeated decline can be recognized even if a nested
-transition changed the final state.
 
-A retry of a directly completed key returns ``None`` without calling the
-provider. This includes dynamic outcomes such as ``'failed'``. Reload the
-payment and check its state and receipt before shipping. If a local
-alternative closed the key through ``via``, retry raises ``RecoveryConflict``.
-Repeating the same reconciliation still returns ``None`` without saving.
+Only an active operation can be recovered. Completion clears the key,
+transition name and review flag. Calling ``retry``, ``reconcile`` or ``defer``
+with a closed or unknown key raises ``RecoveryConflict``, even when the
+reported outcome matches. Reload the row and check its state and receipt
+before deciding what to do. Local assignments survive a failed write.
 
-The next claim or successful local transition clears the previous completion.
-A late recovery job for that key raises ``RecoveryConflict``. Keep a separate
-operation history if you need longer replay protection. Catch
-``RecoveryRequired`` and ``RecoveryConflict`` before their base class
+If you need an audit trail or duplicate job detection, save the key from
+``write.previous.key`` alongside the outcome in the completion transaction.
+Catch ``RecoveryRequired`` and ``RecoveryConflict`` before their base class
 ``TransitionNotAllowed`` so workers can flag incidents for review.
-
-Use separate method names for fixed and dynamic targets. If one
-method declares both, completed reconciliation raises ``RecoveryConflict``
-because the original source is no longer stored. Local assignments remain in memory. Reload the row to read the saved
-receipt, and discard stale instances after errors.
 
 Transition names identify saved operations. Before renaming or removing a
 method, stop new claims and resolve open ones, including deferred rows.

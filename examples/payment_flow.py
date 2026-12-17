@@ -118,7 +118,10 @@ def demo(directory, phase):
                     key = p.record.key
                 else:
                     assert p.state == "paid" and p.receipt == "receipt-1"
-                    key = p.record.completed_key
+                    assert p.record.key is None
+                    (key,) = remote.execute(
+                        "SELECT key FROM calls WHERE name='charge'"
+                    ).fetchone()
                 assert key
         paid = load(db)
         assert paid.state == "notified" and paid.receipt == "receipt-1"

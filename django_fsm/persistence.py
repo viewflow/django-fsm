@@ -15,37 +15,24 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class StateData:
-    """Durable state with at most one active or last completed invocation."""
+    """Durable state with at most one active invocation."""
 
     value: Any
     version: int = 0
     key: str | None = None
     transition: str | None = None
     requires_review: bool = False
-    completed_key: str | None = None
-    completed_transition: str | None = None
-    completed_via: str | None = None
 
     def validate(self) -> None:
-        identities = (
-            self.key,
-            self.transition,
-            self.completed_key,
-            self.completed_transition,
-            self.completed_via,
-        )
         if (
             type(self.version) is not int
             or self.version < 0
             or type(self.requires_review) is not bool
             or any(
                 item is not None and (not isinstance(item, str) or not item.strip())
-                for item in identities
+                for item in (self.key, self.transition)
             )
             or (self.key is None) != (self.transition is None)
-            or (self.completed_key is None) != (self.completed_transition is None)
-            or (self.completed_via and not self.completed_key)
-            or (self.key and self.completed_key)
             or (self.requires_review and not self.key)
         ):
             raise ValueError("Inconsistent StateData identity")
@@ -187,9 +174,6 @@ class Persistence:
                 "claim",
                 key=run.record.key or uuid4().hex,
                 transition=run.transition,
-                completed_key=None,
-                completed_transition=None,
-                completed_via=None,
             )
             run.claimed = True
         assert run.record.key
@@ -229,24 +213,6 @@ class Persistence:
             raise RecoveryConflict("A fixed target cannot be overridden")
         else:
             wrapper.apply_target(target)
-
-    @staticmethod
-    def _check_replay(
-        method: TransitionBoundMethod, attempt: Attempt, record: StateData
-    ) -> None:
-        from .base import RecoveryConflict, State
-
-        # The original source has been replaced. Never run a resolver or guess
-        # the signature of a method with mixed fixed and dynamic declarations.
-        explicit = attempt.target is not DEFAULT
-        for transition in method.get_transitions():
-            dynamic = isinstance(
-                transition.target, (State.GET_STATE, State.RETURN_VALUE)
-            )
-            if explicit != dynamic:
-                raise RecoveryConflict("Incompatible completed recovery arguments")
-        if explicit and attempt.target != record.value:
-            raise RecoveryConflict("Already completed with a different target")
 
     def run(
         self,
@@ -294,27 +260,15 @@ class Persistence:
         mark = len(execution.notifications)
         record = execution.record
         try:
-            via_name = None
             if attempt:
-                self._validate_via(method, attempt)
-                if attempt.via is not None:
-                    via_name = attempt.via._func.__name__
                 if not attempt.key:
                     raise RecoveryConflict("Missing operation key")
-                if (record.completed_key, record.completed_transition) == (
-                    attempt.key,
-                    execution.transition,
-                ):
-                    if attempt.defer or via_name != record.completed_via:
-                        raise RecoveryConflict("Already completed")
-                    if attempt.reconcile and via_name is None:
-                        self._check_replay(method, attempt, record)
-                    return None
                 if (record.key, record.transition) != (
                     attempt.key,
                     execution.transition,
                 ):
                     raise RecoveryConflict("Unknown operation or transition")
+                self._validate_via(method, attempt)
             wrapper = method.Wrapper(method, args, kwargs)
             wrapper.lookup()
             if outer and record.transition and not attempt:
@@ -359,7 +313,6 @@ class Persistence:
                 result = None
             execution.notifications.append(wrapper.notify_success)
             if outer:
-                key = execution.record.key
                 self.write(
                     obj,
                     execution,
@@ -368,9 +321,6 @@ class Persistence:
                     key=None,
                     transition=None,
                     requires_review=False,
-                    completed_key=key,
-                    completed_transition=execution.record.transition,
-                    completed_via=via_name,
                 )
         except BaseException:
             del execution.notifications[mark:]

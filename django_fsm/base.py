@@ -564,11 +564,7 @@ class _PersistentMethod(TransitionBoundMethod):
         return persistence.run(self, args, kwargs or {}, attempt)
 
     def retry(self, key: str, /, *args: Any, **kwargs: Any) -> Any:
-        """Repeat an authorized request. Direct completion returns None on replay.
-
-        A key resolved through via raises RecoveryConflict. Check the stored
-        business outcome before acting on a completed request.
-        """
+        """Repeat an authorized request using its active key."""
         return self._run(Attempt(key), args, kwargs)
 
     def reconcile(

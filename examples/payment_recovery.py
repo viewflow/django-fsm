@@ -143,13 +143,13 @@ def demo(directory, mode):
         assert charges == ([] if mode == "declined" else [(key, 1250, "receipt-1")])
         if mode == "declined":
             assert p.state == "failed" and p.receipt is None and not discover(db)
-            assert p.charge.reconcile(key, via=p.fail) is None
+            assert p.record.key is None
         elif mode == "unresolved":
             assert p.state == "pending" and p.record.key == key and p.receipt is None
             assert p.record.requires_review and not discover(db)
         else:
             assert p.state == "paid" and p.receipt == "receipt-1"
-            assert p.charge.retry(key, None) is None
+            assert p.record.key is None
         print(f"{mode}: calls={len(calls)} charges={len(charges)} state={p.state}")
 
 
