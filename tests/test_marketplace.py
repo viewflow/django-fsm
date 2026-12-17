@@ -1,5 +1,7 @@
 """Run with python -m unittest tests.test_marketplace in a Django environment."""
 
+from contextlib import closing
+import sqlite3
 import os
 from pathlib import Path
 import subprocess
@@ -31,6 +33,14 @@ class Marketplace(unittest.TestCase):
         self.bank.reset()
         self.shares = {f"acct_{i}": 100 * i for i in range(1, 6)}
         self.order = Order.objects.create(intent="pi_1", shares=self.shares)
+
+    def transfer_key(self, payout):
+        with closing(sqlite3.connect(self.bank.path)) as db:
+            rows = db.execute(
+                "SELECT key FROM calls WHERE seller=?", (payout.seller,)
+            ).fetchall()
+        self.assertEqual(len(rows), 1)
+        return rows[0][0]
 
     def crash(self):
         result = subprocess.run(
@@ -152,7 +162,7 @@ class Marketplace(unittest.TestCase):
         with self.assertRaises(ConcurrentTransition):
             p.transfer(Competing())
         p.refresh_from_db()
-        self.assertEqual(p.transfer_id, "tr_" + p.read().completed_key)
+        self.assertEqual(p.transfer_id, "tr_" + self.transfer_key(p))
         self.assertEqual(self.bank.calls(p.seller), 1)
 
     def test_stale_order_never_sends_transfer_without_charge(self):
@@ -236,13 +246,18 @@ class Marketplace(unittest.TestCase):
         self.assertEqual(p.transfer_id, saved)
 
     def test_repeated_reconciliation_leaves_local_edits_unsaved(self):
+        from django_fsm import RecoveryConflict
+
         self.order.capture(self.bank)
         self.order.prepare_payouts()
         p = self.order.payouts.first()
         p.transfer(self.bank)
         saved = p.transfer_id
         p.transfer_id = "local"
-        p.transfer.reconcile(p.read().completed_key)
+
+        key = self.transfer_key(p)
+        with self.assertRaises(RecoveryConflict):
+            p.transfer.reconcile(key)
         self.assertEqual(p.transfer_id, "local")
         p.refresh_from_db()
         self.assertEqual(p.transfer_id, saved)
@@ -304,7 +319,7 @@ class Marketplace(unittest.TestCase):
         self.assertEqual(self.order.state, "settled")
         for payout in self.order.payouts.all():
             reference = self.bank.transfer.lookup(
-                payout.read().completed_key,
+                self.transfer_key(payout),
                 dict(seller=payout.seller, amount=payout.amount, charge_id="ch_pi_1"),
             )
             self.assertEqual(reference, payout.transfer_id)
@@ -334,7 +349,9 @@ class Marketplace(unittest.TestCase):
 
         with CaptureQueriesContext(connection) as queries:
             with self.assertRaises(Stop):
-                payout.transfer(type("Stripe", (), {"transfer": staticmethod(transfer)}))
+                payout.transfer(
+                    type("Stripe", (), {"transfer": staticmethod(transfer)})
+                )
         claims = [
             q["sql"]
             for q in queries.captured_queries

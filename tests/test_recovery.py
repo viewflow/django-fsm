@@ -122,10 +122,14 @@ class RecoveryTests(unittest.TestCase):
         p = self.Payment()
         p.amount = (1, 2)
         receipt = object()
-        self.assertIs(p.charge(lambda key, amount: receipt), receipt)
+        sent = []
+        self.assertIs(
+            p.charge(lambda key, amount: sent.append(key) or receipt), receipt
+        )
         self.assertNotIn("amount", asdict(p.record))
         self.assertNotIn("receipt", asdict(p.record))
-        self.assertIsNone(p.charge.retry(p.record.completed_key, self.fail))
+        with self.assertRaises(fsm.RecoveryConflict):
+            p.charge.retry(sent[0], self.fail)
         self.assertIs(p.receipt, receipt)
 
     def test_snapshot(self):
@@ -174,9 +178,22 @@ class RecoveryTests(unittest.TestCase):
         k = self.calls[0][1]
         p = self.Payment(fsm.StateData(**json.loads(json.dumps(asdict(self.p.record)))))
         p.receipt = self.p.receipt
-        self.assertEqual(p.record.completed_key, k)
-        self.assertIsNone(p.charge.retry(k, self.fail))
-        self.assertIsNone(p.charge.reconcile(k))
+        self.assertEqual(
+            asdict(p.record),
+            dict(
+                value="paid",
+                version=2,
+                key=None,
+                transition=None,
+                requires_review=False,
+            ),
+        )
+        with self.assertRaises(fsm.RecoveryConflict):
+            p.charge.retry(k, self.fail)
+        with self.assertRaises(fsm.RecoveryConflict):
+            p.charge.reconcile(k)
+        with self.assertRaises(fsm.RecoveryConflict):
+            p.charge.defer(k)
         with self.assertRaises(fsm.NoTransition):
             p.charge(self.fail)
         self.assertEqual(p.events, [])
@@ -266,7 +283,8 @@ class PersistentAPITests(unittest.TestCase):
         p.charge.reconcile(key)
         self.assertEqual(p.state, Status.PAID)
         self.assertEqual(len(p.writes), 2)
-        p.charge.retry(key, self.fail)
+        with self.assertRaises(fsm.RecoveryConflict):
+            p.charge.retry(key, self.fail)
         self.assertEqual(len(p.writes), 2)
 
     def test_stale_identity_on_new_cycle(self):
@@ -359,7 +377,7 @@ class ReconciliationTests(unittest.TestCase):
             dict(transition=""),
             dict(key=" "),
             dict(key=2),
-            dict(completed_key="another"),
+            dict(transition=None),
             dict(version=-1),
             dict(requires_review=1),
         ]:

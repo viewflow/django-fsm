@@ -65,4 +65,7 @@ class ConcurrentPayoutTests(TransactionTestCase):
         self.assertCountEqual(results, ["sent", "conflict"])
         payout = Payout.objects.get(pk=pk)
         self.assertEqual(payout.state, "transferred")
-        self.assertEqual(sent.get_nowait(), (payout.read().completed_key, "ch_1"))
+        key, charge_id = sent.get_nowait()
+        self.assertEqual(charge_id, "ch_1")
+        self.assertEqual(payout.transfer_id, "tr_" + key)
+        self.assertEqual(payout.operation, {})

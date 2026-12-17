@@ -110,7 +110,8 @@ class VerifiedOutcomes(unittest.TestCase):
             payment.fail()  # blocked while the claim is active, as intended
         payment.events.clear()
         payment.charge.reconcile(key, via=payment.fail)
-        payment.charge.reconcile(key, via=payment.fail)
+        with self.assertRaises(RecoveryConflict):
+            payment.charge.reconcile(key, via=payment.fail)
         with self.assertRaises(RecoveryConflict):  # fourth review of #313
             payment.charge.retry(key, self.fail)
         self.assertEqual(
@@ -287,8 +288,10 @@ class FixedFindings(unittest.TestCase):
         """Review item 10: completed replay must not depend on the value type."""
         payment = build()(Status.PENDING)
         payment.charge(lambda key, amount: "r1")
-        key = payment.record.completed_key
-        self.assertIsNone(payment.charge.retry(key, lost))
+        key = payment.events[0][-1]
+        self.assertTrue(key)
+        with self.assertRaises(RecoveryConflict):
+            payment.charge.retry(key, lost)
         self.assertEqual(payment.state, "paid")
 
 

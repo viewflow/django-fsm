@@ -72,6 +72,13 @@ def lost(key):
     raise TimeoutError
 
 
+def finish_charge(payment):
+    sent = []
+    payment.charge(sent.append)
+    (key,) = sent
+    return key
+
+
 class CompletedOutcome(unittest.TestCase):
     def test_success_after_recorded_failure_conflicts(self):
         payment = build()()
@@ -82,26 +89,27 @@ class CompletedOutcome(unittest.TestCase):
         with self.assertRaises(RecoveryConflict):
             payment.charge.reconcile(key)  # the operator verified a success
         self.assertEqual(payment.state, "failed")
-        self.assertEqual(payment.record.completed_key, key)
+        self.assertIsNone(payment.record.key)
 
     def test_failure_after_recorded_success_conflicts(self):
         payment = build()()
-        payment.charge(succeeded)
-        key = payment.record.completed_key
+        key = finish_charge(payment)
         with self.assertRaises(RecoveryConflict):
             payment.charge.reconcile(key, via=payment.fail)
         self.assertEqual(payment.state, "paid")
 
-    def test_matching_outcomes_stay_idempotent(self):
+    def test_matching_outcomes_require_an_active_key(self):
         failed = build()()
         with self.assertRaises(Declined):
             failed.charge(declined)
         key = failed.record.key
         failed.charge.reconcile(key, via=failed.fail)
-        self.assertIsNone(failed.charge.reconcile(key, via=failed.fail))
+        with self.assertRaises(RecoveryConflict):
+            failed.charge.reconcile(key, via=failed.fail)
         paid = build()()
-        paid.charge(succeeded)
-        self.assertIsNone(paid.charge.reconcile(paid.record.completed_key))
+        key = finish_charge(paid)
+        with self.assertRaises(RecoveryConflict):
+            paid.charge.reconcile(key)
 
 
 class Recovery(unittest.TestCase):
@@ -180,7 +188,8 @@ class VerifiedTargets(unittest.TestCase):
         self.assertEqual(p.record.key, key)
         p.charge.reconcile(key, "failed")
         self.assertEqual(p.state, "failed")
-        p.charge.reconcile(key, "failed")
+        with self.assertRaises(RecoveryConflict):
+            p.charge.reconcile(key, "failed")
         self.assertEqual(calls, [1])
 
     def test_completed_argument_validation(self):
@@ -191,10 +200,11 @@ class VerifiedTargets(unittest.TestCase):
         ]:
             with self.subTest(target=target):
                 p = build(target)()
-                p.charge(succeeded)
+                key = finish_charge(p)
                 with self.assertRaises(RecoveryConflict):
-                    p.charge.reconcile(p.record.completed_key, *args)
-                p.charge.retry(p.record.completed_key, self.fail)
+                    p.charge.reconcile(key, *args)
+                with self.assertRaises(RecoveryConflict):
+                    p.charge.retry(key, self.fail)
 
     def test_invalid_claim_never_published(self):
         class Record(StateData):
@@ -275,8 +285,8 @@ class SelfLoopRecovery(unittest.TestCase):
         invoice.remind.reconcile(key)  # the mail provider confirmed delivery
         self.assertEqual(invoice.state, "awaiting")
         self.assertIsNone(invoice.record.key)
-        self.assertEqual(invoice.record.completed_key, key)
-        self.assertIsNone(invoice.remind.reconcile(key))
+        with self.assertRaises(RecoveryConflict):
+            invoice.remind.reconcile(key)
         invoice.pay()
         self.assertEqual(invoice.state, "paid")
 
@@ -291,13 +301,6 @@ class SelfLoopRecovery(unittest.TestCase):
 
 
 class RetryAfterRecordedDecline(unittest.TestCase):
-    """Fourth external review of #313 (dddd782).
-
-    A completed key that was closed through via records an alternative
-    outcome. retry() promises to repeat the request or report that it already
-    succeeded, so returning None here reads as a successful charge.
-    """
-
     def test_retry_of_declined_key_conflicts(self):
         payment = build()()
         with self.assertRaises(Declined):
@@ -310,10 +313,29 @@ class RetryAfterRecordedDecline(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(payment.state, "failed")
 
-    def test_retry_of_succeeded_key_stays_idempotent(self):
+    def test_retry_of_succeeded_key_conflicts(self):
         payment = build()()
-        payment.charge(succeeded)
-        self.assertIsNone(payment.charge.retry(payment.record.completed_key, lost))
+        key = finish_charge(payment)
+        with self.assertRaises(RecoveryConflict):
+            payment.charge.retry(key, self.fail)
+
+    def test_previous_key_cannot_change_a_new_claim(self):
+        invoice = build_invoice()
+        keys = []
+        invoice.remind(keys.append)
+        with self.assertRaises(TimeoutError):
+            invoice.remind(lost)
+        active = invoice.record
+        self.assertTrue(active.key)
+        self.assertNotEqual(active.key, keys[0])
+        for action in (
+            invoice.remind.retry,
+            invoice.remind.reconcile,
+            invoice.remind.defer,
+        ):
+            with self.assertRaises(RecoveryConflict):
+                action(keys[0])
+            self.assertEqual(invoice.record, active)
 
 
 if __name__ == "__main__":
