@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from hashlib import sha256
 import inspect
 import json
@@ -130,9 +131,32 @@ class Execution:
             steps=entries,
             done=done,
         )
+        if done:
+            # Re-enter the original source during read-only replay. Enum
+            # members are resolved from the declaration, never imported.
+            if isinstance(self.record.value, Enum):
+                body["enum"] = self.record.value.name
+            elif type(self.record.value) in (str, int, float, bool, type(None)):
+                body["source"] = self.record.value
         encoded = _encode(body)
         # Stored snapshots must not alias the live replay cursor.
         return dict(json.loads(encoded), digest=_digest(encoded))
+
+
+def _replay_source(method: TransitionBoundMethod, journal: dict[str, Any]) -> Any:
+    from .base import RecoveryConflict, State
+
+    if "source" in journal:
+        return journal["source"]
+    # A single declared source also works for older journals and custom values.
+    sources = [t.source for t in method._descriptor.get_transitions()]
+    if "enum" in journal:
+        sources = [
+            s for s in sources if isinstance(s, Enum) and s.name == journal["enum"]
+        ]
+    if len(sources) != 1 or sources[0] is State.ANY:
+        raise RecoveryConflict("Cannot reconstruct the original transition source")
+    return sources[0]
 
 
 class Persistence:
@@ -273,14 +297,18 @@ class Persistence:
                 self.confirm(obj, execution, attempt.step_name, attempt.result)
                 return None
 
-            if not execution.completed or not outer:
-                if attempt:
-                    # A confirmed prefix is a fact. Gate only the first fresh call.
-                    def guard() -> None:
-                        wrapper.check(wrapper.transition.get_unmet_condition(obj))
+            if outer and execution.completed:
+                execution.value = _replay_source(method, record.journal)
+                wrapper.lookup()
+            elif attempt:
+                # A confirmed prefix is a fact. Gate only the first fresh call.
+                def guard() -> None:
+                    wrapper.check(wrapper.transition.get_unmet_condition(obj))
 
-                    execution.guard = guard
-                wrapper.prepare(check_conditions=attempt is None)
+                execution.guard = guard
+            wrapper.prepare(
+                check_conditions=not execution.completed and attempt is None
+            )
             execution.methods.append(method._descriptor)
             try:
                 result = _require_sync(
@@ -290,9 +318,9 @@ class Persistence:
                     execution.failed or len(execution.seen) != len(execution.entries)
                 ):
                     raise RecoveryConflict("Incomplete step replay")
-                if outer and execution.completed:
-                    return result
                 wrapper.resolve_result(result)
+                if execution.completed:
+                    return result
                 execution.notifications.append(wrapper.notify_success)
             finally:
                 execution.methods.pop()

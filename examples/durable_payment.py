@@ -90,7 +90,8 @@ def worker(database, provider):
     db = sqlite3.connect(database)
     try:
         rows = db.execute(
-            "SELECT id, record, amount, receipt FROM payments WHERE state='pending' AND NOT json_extract(record, '$.requires_review')"
+            """SELECT id, record, amount, receipt FROM payments
+               WHERE state='pending' AND COALESCE(json_extract(record, '$.requires_review'), 0)=0"""
         ).fetchall()
         for row in rows:
             payment = Payment(db, *row)
