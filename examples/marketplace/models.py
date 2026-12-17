@@ -45,8 +45,12 @@ class Operation(models.Model):
         else:
             rows = rows.filter(operation__key__isnull=True)
         changes = dict(state=self.state, version=self.version, operation=self.operation)
-        if write.phase == "complete":
-            changes[self.result_field] = getattr(self, self.result_field)
+        result = {self.result_field: getattr(self, self.result_field)}
+        if write.transition != self.result_transition:
+            # Later transitions depend on the original provider reference.
+            rows = rows.filter(**result)
+        elif write.phase == "complete":
+            changes.update(result)
 
         # Commit the claim before returning the key. Never span a provider call.
         with transaction.atomic(durable=True):
@@ -64,6 +68,7 @@ class Order(Operation):
     intent = models.CharField(max_length=100, unique=True)
     shares = models.JSONField()
     charge_id = models.CharField(max_length=100, default="")
+    result_transition = "capture"
     result_field = "charge_id"
 
     def inputs(self):
@@ -105,6 +110,7 @@ class Payout(Operation):
     seller = models.CharField(max_length=100)
     amount = models.PositiveIntegerField()
     transfer_id = models.CharField(max_length=100, default="")
+    result_transition = "transfer"
     result_field = "transfer_id"
 
     class Meta:
@@ -128,14 +134,21 @@ class Payout(Operation):
 
     def verify(self, stripe):
         """The receiver must verify the reference and exact request, or raise."""
-        key = self.read().key
+        record = self.read()
+        record.validate()
+        if (
+            record.value != "pending"
+            or record.transition != "transfer"
+            or not record.key
+        ):
+            raise RecoveryConflict("No pending transfer to verify")
         self.transfer_id = stripe.transfer.lookup(
-            key,
+            record.key,
             dict(
                 seller=self.seller, amount=self.amount, charge_id=self.order.charge_id
             ),
         )
-        self.transfer.reconcile(key)
+        self.transfer.reconcile(record.key)
 
 
 def process_order(order, stripe):

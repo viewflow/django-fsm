@@ -67,6 +67,75 @@ The decorator handles the state change, so the method body can be empty.
 Call ``post.publish()`` again and you'll get ``NoTransition``
 because the post is already published.
 
+Recovering after a crash
+------------------------
+
+A provider can accept a payment just before your worker stops. To recover,
+save the pending payment and its amount before scheduling work. Give each
+external operation its own synchronous transition. The first read of
+``self.charge.key`` calls your persistence hook before the provider receives
+the request.
+
+.. code-block:: python
+
+    from django_fsm import State, StateData
+
+    class Payment:
+        state = State(None, default='pending')
+
+        def __init__(self, store, pk, amount, record, receipt=None):
+            self.store, self.pk = store, pk
+            self.amount, self.record, self.receipt = amount, record, receipt
+
+        @state.getter()
+        def read(self):
+            return self.record
+
+        @state.setter()
+        def write(self, record):
+            self.record = record
+
+        @state.persist()
+        def save(self, write):
+            self.store.save(self, write)
+
+        @state.transition(source='pending', target='paid')
+        def charge(self, provider):
+            self.receipt = provider(self.charge.key, self.amount)
+
+Initialize a new row with ``StateData('pending')``. Implement ``store.save``
+as a conditional update. Match the row ID, immutable amount and the
+``value``, ``version`` and ``key`` in ``write.previous``. Raise on conflict.
+Save ``self.record`` on every write. When ``write.phase`` is ``claim``,
+commit before returning to the transition. On ``complete``,
+save the receipt and final state in the same transaction. Keep network calls
+outside transactions. The live ``self.state`` can already show the target.
+
+After a restart, reload pending rows, excluding those marked
+``requires_review``. Call ``payment.charge(provider)`` for a fresh row.
+If ``key = payment.record.key`` is set, a direct call raises
+``RecoveryRequired``. Choose a recovery action based on the receiver's evidence.
+
+- Call ``payment.charge.retry(key, provider)`` only if the receiver still
+  deduplicates that key or you have proved no attempt succeeded or can still
+  succeed. A timeout alone leaves the outcome unknown.
+- If the provider confirms the payment, verify the reference, amount, currency
+  and recipient. Assign ``payment.receipt`` and call
+  ``payment.charge.reconcile(key)``. This commits a fixed target without
+  running the body or rechecking admission conditions.
+- If the outcome is unclear, call ``payment.charge.defer(key)``. Save the
+  ``review`` write so an operator can investigate before another attempt.
+
+A retry or reconciliation for the last completed key returns ``None`` without
+saving. Local assignments remain in memory. Reload the row to read the saved
+receipt, and discard stale instances after errors.
+
+Run ``PYTHONPATH=. python -S examples/payment_flow.py`` from the checkout to
+see a worker resume after a crash. See the `SQLite store <examples/durable_payment.py>`_,
+`recovery decisions <examples/payment_recovery.py>`_,
+`payment and notification flow <examples/payment_flow.py>`_ and
+`Django marketplace <examples/marketplace/models.py>`_ for complete examples.
+
 Django models
 -------------
 
