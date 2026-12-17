@@ -505,6 +505,13 @@ class TransitionBoundMethod:
             raise TypeError("retry requires a payload and result declaration")
         return persistence.run(self, args, kwargs, Attempt(key))
 
+    def defer(self, key: str) -> None:
+        """Mark an unresolved call for manual review without releasing its key."""
+        persistence = self._state._persistence
+        if not persistence or not self._descriptor.recovery:
+            raise TypeError("defer requires a payload and result declaration")
+        persistence.run(self, (), {}, Attempt(key, defer=True))
+
     def reconcile(self, key: str, result: Any) -> Any:
         """Finish with a verified result without calling the transition body."""
         persistence = self._state._persistence

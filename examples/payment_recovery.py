@@ -3,6 +3,11 @@
 Reuse the SQLite persistence hooks from durable_payment. The application
 verifies the provider's guarantees for this particular request. A timeout,
 an expired key or an inconclusive lookup never establishes absence.
+
+The worker excludes deferred rows. An authorized operator can load one by ID,
+verify the provider reference and amount, then call charge.reconcile(key, receipt).
+This records an existing fact even if permission to initiate a new charge has
+expired. The application is responsible for authorizing that action.
 """
 
 from contextlib import closing
@@ -36,8 +41,9 @@ def recover(payment, provider, *, dedup_valid, lookup):
         return payment.charge.retry(key, provider)
     confirmed = lookup(key)
     if confirmed is None:
-        # Leave the key intact for manual review. Retry only after proving
+        # Exclude the row from automatic discovery. Retry only after proving
         # absence AND that no attempt can still reach the receiver.
+        payment.charge.defer(key)
         return None
     amount, receipt = confirmed
     if amount != payment.amount:
@@ -50,12 +56,20 @@ def load(db):
     return Payment(db, *row)
 
 
+def discover(db):
+    """An operator can still load a deferred payment directly by ID."""
+    rows = db.execute(
+        """SELECT id, record, amount, receipt FROM payments
+           WHERE state='pending' AND COALESCE(json_extract(record, '$.requires_review'), 0)=0"""
+    )
+    return [Payment(db, *row) for row in rows]
+
+
 def attempt(directory, mode, crash):
     with (
         closing(sqlite3.connect(directory / "app")) as db,
         closing(sqlite3.connect(directory / "provider")) as remote,
     ):
-        payment = load(db)
 
         def provider(amount, idempotency_key):
             with remote:
@@ -84,10 +98,11 @@ def attempt(directory, mode, crash):
                 "SELECT amount,receipt FROM charges WHERE reference=?", (key,)
             ).fetchone()
 
-        try:
-            payment.charge(provider)
-        except RecoveryRequired:
-            recover(payment, provider, dedup_valid=mode == "retry", lookup=lookup)
+        for payment in discover(db):
+            try:
+                payment.charge(provider)
+            except RecoveryRequired:
+                recover(payment, provider, dedup_valid=mode == "retry", lookup=lookup)
 
 
 def demo(directory, mode):
@@ -107,7 +122,7 @@ def demo(directory, mode):
         remote.executescript("""CREATE TABLE calls(reference, amount);
                                 CREATE TABLE charges(reference, amount, receipt);""")
         load(db).request(1250)
-        for phase, expected in [("crash", 17), ("resume", 0)]:
+        for phase, expected in [("crash", 17), ("resume", 0), ("rescan", 0)]:
             proc = subprocess.run(
                 [sys.executable, "-S", __file__, directory, mode, phase]
             )
@@ -123,6 +138,7 @@ def demo(directory, mode):
         ]
         if mode == "unresolved":
             assert p.state == "pending" and p.record.key == key and p.receipt is None
+            assert p.record.requires_review and not discover(db)
         else:
             assert p.state == "paid" and p.receipt == "receipt-1"
             assert p.charge.retry(key, None) == p.receipt

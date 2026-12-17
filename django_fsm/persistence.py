@@ -29,6 +29,45 @@ class StateData:
     completed_key: str | None = None
     completed_transition: str | None = None
     step_log: dict[str, dict[str, str]] = field(default_factory=dict)
+    requires_review: bool = False
+
+    def validate(self) -> None:
+        """Reject ambiguous identities before choosing a recovery path."""
+        identities = (
+            self.key,
+            self.transition,
+            self.completed_key,
+            self.completed_transition,
+        )
+        if any(
+            item is not None and (not isinstance(item, str) or not item.strip())
+            for item in identities
+        ):
+            raise ValueError("Invalid StateData execution identity")
+        active = self.key is not None
+        completed = self.completed_key is not None
+        if (
+            active != (self.transition is not None)
+            or completed != (self.completed_transition is not None)
+            or (active and completed)
+            or (
+                not active
+                and (self.checkpoints or self.step_log or self.requires_review)
+            )
+            or (not active and not completed and self.fingerprint is not None)
+            or (
+                (completed or self.step_log or self.requires_review)
+                and not self.fingerprint
+            )
+            or type(self.requires_review) is not bool
+        ):
+            raise ValueError("Inconsistent StateData execution identity")
+        if self.fingerprint is not None and (
+            not isinstance(self.fingerprint, str)
+            or len(self.fingerprint) != 64
+            or any(c not in "0123456789abcdef" for c in self.fingerprint)
+        ):
+            raise ValueError("Invalid StateData fingerprint")
 
     def allows_resume(self, method: str) -> bool:
         """Guarded calls require explicit retry or reconciliation."""
@@ -57,6 +96,7 @@ class Attempt:
     key: str
     result: Any = _MISSING
     step_name: str | None = None
+    defer: bool = False
 
 
 def _check_json(value: Any) -> None:
@@ -221,13 +261,7 @@ class Persistence:
             return self.record_type(value=self.state._default)
         if not isinstance(record, self.record_type):
             raise TypeError("State getter must return the configured StateData type")
-        if (
-            (record.transition is None) != (record.key is None)
-            or ((record.checkpoints or record.step_log) and record.key is None)
-            or (record.step_log and not record.fingerprint)
-            or record.key == ""
-        ):
-            raise ValueError("Incomplete StateData execution identity")
+        record.validate()
         return record
 
     def write(self, obj: Any, execution: Execution, phase: str, **changes: Any) -> None:
@@ -304,26 +338,24 @@ class Persistence:
 
         source = execution.value
         mark = len(execution.notifications)
+        previous_result = _MISSING
+        assigned = False
         try:
             if attempt is not None and recovery:
                 execution.bind(obj, recovery, attempt)
-                if recovery.steps and attempt.result is not _MISSING:
-                    name = attempt.step_name
+                if execution.record.key is None:
                     if (
-                        not name
-                        or name not in execution.record.step_log
-                        or name in execution.record.checkpoints
+                        attempt.defer
+                        or attempt.step_name
+                        or (recovery.steps and attempt.result is not _MISSING)
                     ):
-                        raise RecoveryConflict(
-                            "Expected the outstanding step and verified result"
-                        )
-                    self.checkpoint(obj, execution, name, attempt.result)
-                    return None
-            if attempt is not None and recovery and execution.record.key is None:
-                saved = getattr(obj, recovery.result)
-                if attempt.result is not _MISSING and attempt.result != saved:
-                    raise RecoveryConflict("Conflicting completed result")
-                return saved
+                        raise RecoveryConflict("Already completed")
+                    saved = getattr(obj, recovery.result)
+                    if attempt.result is not _MISSING and _encode(
+                        attempt.result
+                    ) != _encode(saved):
+                        raise RecoveryConflict("Conflicting completed result")
+                    return saved
             wrapper = method.Wrapper(method, args, kwargs)
             wrapper.lookup()
             unfinished = execution.record.transition if outer else None
@@ -333,11 +365,33 @@ class Persistence:
                 execution.bind(obj, recovery, attempt)
             elif not recovery and unfinished and execution.record.fingerprint:
                 raise RecoveryConflict("Recovery declaration changed")
-            wrapper.prepare()
+
+            if attempt is not None and attempt.defer:
+                if not execution.record.requires_review:
+                    self.write(obj, execution, "review", requires_review=True)
+                return None
+
             verified = attempt.result if attempt is not None else _MISSING
-            if verified is _MISSING and (unfinished is not None or recovery):
-                # Guarded calls must bind their input before entering user code.
-                self.claim(obj, execution)
+            if verified is _MISSING:
+                wrapper.prepare()
+                if unfinished is not None or recovery:
+                    self.claim(obj, execution)
+            elif recovery and recovery.steps:
+                name = attempt.step_name if attempt else None
+                if (
+                    not name
+                    or name not in execution.record.step_log
+                    or name in execution.record.checkpoints
+                ):
+                    raise RecoveryConflict(
+                        "Expected the outstanding step and verified result"
+                    )
+                self.checkpoint(obj, execution, name, verified)
+                return None
+            else:
+                # Guarded transitions have fixed targets. Execution conditions
+                # can expire after the receiver has already acted.
+                wrapper.apply_target(wrapper.transition.target)
             execution.methods.append(method._descriptor)
             try:
                 result = (
@@ -354,7 +408,9 @@ class Persistence:
                         or len(execution.record.checkpoints) != len(recovery.steps)
                     ):
                         raise RecoveryConflict("Incomplete step sequence")
+                    previous_result = getattr(obj, recovery.result, _MISSING)
                     setattr(obj, recovery.result, result)
+                    assigned = True
                 wrapper.resolve_result(result)
                 execution.notifications.append(wrapper.notify_success)
             finally:
@@ -369,6 +425,7 @@ class Persistence:
                     key=None,
                     checkpoints={},
                     step_log={},
+                    requires_review=False,
                     fingerprint=execution.fingerprint,
                     completed_key=execution.record.key if recovery else None,
                     completed_transition=execution.transition if recovery else None,
@@ -376,6 +433,11 @@ class Persistence:
         except BaseException:
             del execution.notifications[mark:]
             execution.value = source
+            if assigned and recovery:
+                if previous_result is _MISSING:
+                    delattr(obj, recovery.result)
+                else:
+                    setattr(obj, recovery.result, previous_result)
             raise
         finally:
             if outer:
