@@ -226,5 +226,69 @@ class VerifiedTargets(unittest.TestCase):
         self.assertEqual(p.state, "paid")
 
 
+def build_invoice():
+    class Invoice:
+        state = State(None, default="awaiting")
+
+        def __init__(self):
+            self.record = StateData("awaiting")
+
+        @state.getter()
+        def read(self):
+            return self.record
+
+        @state.setter()
+        def store(self, record):
+            self.record = record
+
+        @state.persist()
+        def save(self, write):
+            pass
+
+        @state.transition(source="awaiting", target="awaiting")
+        def remind(self, mailer):
+            mailer(self.remind.key)  # one reminder email per key
+
+        @state.transition(source="awaiting", target="awaiting")
+        def snooze(self):
+            pass
+
+        @state.transition(source="awaiting", target="paid")
+        def pay(self):
+            pass
+
+    return Invoice()
+
+
+class SelfLoopRecovery(unittest.TestCase):
+    """Review of 6703139: the source guard also blocked declared self-loops.
+
+    Keep rejecting a source outcome chosen during recovery (RETURN_VALUE or
+    via). A declared fixed target is what a successful call commits anyway.
+    """
+
+    def test_declared_self_loop_can_be_reconciled(self):
+        invoice = build_invoice()
+        with self.assertRaises(TimeoutError):
+            invoice.remind(lost)
+        key = invoice.record.key
+        invoice.remind.reconcile(key)  # the mail provider confirmed delivery
+        self.assertEqual(invoice.state, "awaiting")
+        self.assertIsNone(invoice.record.key)
+        self.assertEqual(invoice.record.completed_key, key)
+        self.assertIsNone(invoice.remind.reconcile(key))
+        invoice.pay()
+        self.assertEqual(invoice.state, "paid")
+
+    def test_recovery_cannot_choose_the_source_state(self):
+        invoice = build_invoice()
+        with self.assertRaises(TimeoutError):
+            invoice.remind(lost)
+        key = invoice.record.key
+        with self.assertRaises(RecoveryConflict):
+            invoice.remind.reconcile(key, via=invoice.snooze)
+        self.assertEqual(invoice.record.key, key)
+
+
 if __name__ == "__main__":
     unittest.main()
