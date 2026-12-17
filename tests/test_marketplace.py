@@ -70,9 +70,10 @@ class Marketplace(unittest.TestCase):
         for mode in ("rows", "batch"):
             with self.subTest(mode=mode):
                 self.bank.reset()
-                batch = self.Batch.objects.create(
-                    shares=self.shares, charge_id="ch_pi_1"
-                )
+                if mode == "batch":
+                    batch = self.Batch.objects.create(
+                        shares=self.shares, charge_id="ch_pi_1"
+                    )
                 self.crash(mode)
                 if mode == "rows":
                     self.order.refresh_from_db()
@@ -91,7 +92,6 @@ class Marketplace(unittest.TestCase):
 
     def test_stale_and_drift(self):
         from django_fsm import ConcurrentTransition, RecoveryConflict, RecoveryRequired
-        from examples.marketplace.models import process_order
 
         stale = self.Order.objects.get(pk=self.order.pk)
         self.order.capture(self.bank)
@@ -134,3 +134,36 @@ class Marketplace(unittest.TestCase):
         self.assertFalse(self.order.payouts.exists())
         self.order.prepare_payouts()
         self.assertEqual(self.order.payouts.count(), 5)
+
+    def test_seller_amount_frozen_before_first_transfer(self):
+        from django_fsm import RecoveryConflict
+
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        p = self.order.payouts.get(seller="acct_1")
+        self.Payout.objects.filter(pk=p.pk).update(amount=999)
+        p.refresh_from_db()
+        with self.assertRaises(RecoveryConflict):
+            p.transfer(self.bank)
+        self.assertEqual(self.bank.calls(), 1)
+
+    def test_stale_response_cannot_overwrite_verified_transfer(self):
+        from django_fsm import ConcurrentTransition
+
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        p = self.order.payouts.first()
+        bank = self.bank
+
+        class Competing:
+            def transfer(inner, key, **params):
+                bank.transfer(key, **params)
+                fresh = self.Payout.objects.get(pk=p.pk)
+                fresh.transfer(bank, recover=True)
+                return "stale"
+
+        with self.assertRaises(ConcurrentTransition):
+            p.transfer(Competing())
+        p.refresh_from_db()
+        self.assertEqual(p.transfer_id, "tr_" + str(p.key))
+        self.assertEqual(self.bank.calls(p.seller), 1)
