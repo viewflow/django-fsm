@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from dataclasses import replace
 from typing import Any, Dict, Mapping, Iterable, List, Optional, Tuple, Type, TypeVar
+from .persistence import Execution, Persistence, StateData
 from .this_object import ThisObject
 from .utils import DEFAULT, MARKER
 from .typing import (
@@ -448,6 +450,31 @@ class TransitionBoundMethod:
         """Call the unwrapped class method."""
         return self._func(self._instance, *args, **kwargs)
 
+    def _execution(self) -> tuple[Persistence, Execution]:
+        persistence = self._state._persistence
+        if persistence:
+            execution = persistence.current(self._instance)
+            if (
+                execution
+                and self._descriptor in execution.methods
+                and not execution.writing
+                and not execution.failed
+            ):
+                return persistence, execution
+        raise RuntimeError("No active persistent transition for this method")
+
+    @property
+    def key(self) -> str:
+        """Idempotency key of the current outer invocation."""
+        _, execution = self._execution()
+        assert execution.record.key is not None
+        return execution.record.key
+
+    def step(self, name: str, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        """Return an existing named result or execute and checkpoint the call."""
+        persistence, execution = self._execution()
+        return persistence.step(self._instance, execution, name, fn, *args, **kwargs)
+
     def _current_transition(self) -> Optional[Transition]:
         return self._descriptor.get_transition(self._state.get(self._instance))
 
@@ -501,6 +528,10 @@ class TransitionBoundMethod:
             del owners[key]
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if self._state._persistence:
+            if self.is_async:
+                raise TypeError("StateData requires synchronous transitions")
+            return self._state._persistence.run(self, args, kwargs)
         if self.is_async:
             return self._acall(*args, **kwargs)
         owner = self._state._owners.get(id(self._instance))
@@ -651,6 +682,11 @@ class State:
 
     def __init__(self, states: Any, default: StateValue = None):
         self._owners: Dict[int, Optional[asyncio.Task]] = {}
+        self._persistence = (
+            Persistence(self, states)
+            if isinstance(states, type) and issubclass(states, StateData)
+            else None
+        )
         self._default = default
         self._setter = None
         self._getter = None
@@ -671,6 +707,11 @@ class State:
 
     def get(self, instance: object) -> Any:
         """Get the state from the underline class instance."""
+        if self._persistence:
+            execution = self._persistence.current(instance)
+            return (
+                execution.value if execution else self._persistence.read(instance).value
+            )
         if self._getter:
             value = _require_sync(self._getter(instance), "a synchronous state getter")
             if self._default is not None:
@@ -681,6 +722,15 @@ class State:
 
     def set(self, instance: object, value: StateValue) -> None:
         """Get the state of the underline class instance."""
+        if self._persistence:
+            execution = self._persistence.current(instance)
+            if execution:
+                execution.value = value
+                return
+            value = replace(self._persistence.read(instance), value=value)
+        self._store(instance, value)
+
+    def _store(self, instance: object, value: Any) -> None:
         if self._setter:
             _require_sync(self._setter(instance, value), "a synchronous state setter")
         else:
@@ -750,6 +800,18 @@ class State:
             return SuperTransitionDescriptor(self, func)
 
         return _wrapper
+
+    def persist(self) -> Any:
+        """Register a synchronous conditional save for StateData writes."""
+        persistence = self._persistence
+        if persistence is None:
+            raise TypeError("persist requires State(StateData, ...)")
+
+        def register(func: Any) -> Any:
+            persistence.callback = func
+            return func
+
+        return register
 
     def setter(self) -> Any:
         def _wrapper(func: Any) -> Any:

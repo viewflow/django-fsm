@@ -14,6 +14,7 @@ from .base import (
     can_proceed,
     has_transition_perm,
 )
+from .persistence import StateData
 from .chart import chart
 from .this_object import this
 
@@ -41,6 +42,7 @@ __all__: tuple[str, ...] = (
     "TransitionConditionsUnmet",
     "InvalidTargetState",
     "State",
+    "StateData",
     "this",
     "chart",
     "Transition",
