@@ -31,19 +31,13 @@ def load(db):
 
 
 def worker(payment, provider, notify):
-    """The application authorizes retry here because both receivers deduplicate."""
-    if payment.record.requires_review:
+    """Run fresh work only. A claimed row may still have a live owner."""
+    if payment.record.requires_review or payment.record.key:
         return
     if payment.state == "pending":
-        if payment.record.key:
-            payment.charge.retry(payment.record.key, provider)
-        else:
-            payment.charge(provider)
+        payment.charge(provider)
     if payment.state == "paid":
-        if payment.record.key:
-            payment.notify.retry(payment.record.key, notify)
-        else:
-            payment.notify(notify)
+        payment.notify(notify)
 
 
 def attempt(directory, phase):
@@ -83,6 +77,17 @@ def attempt(directory, phase):
                 if write.phase == "complete" and obj.record.value == "paid":
                     os._exit(17)
 
+        # The parent waited for the previous process to exit. Only this
+        # explicit recovery path relies on the receiver's deduplication.
+        if (
+            phase == "resume"
+            and payment.record.key
+            and not payment.record.requires_review
+        ):
+            if payment.record.transition == "charge":
+                payment.charge.retry(payment.record.key, provider)
+            elif payment.record.transition == "notify":
+                payment.notify.retry(payment.record.key, notify)
         worker(payment, provider, notify)
 
 

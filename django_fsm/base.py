@@ -507,6 +507,11 @@ class TransitionBoundMethod:
     def is_async(self) -> bool:
         return inspect.iscoroutinefunction(self._func)
 
+    @property
+    def _supports_sync_view(self) -> bool:
+        # A generic request transaction cannot commit a claim before I/O.
+        return self._state._persistence is None and not self.is_async
+
     async def _acall(self, *args: Any, **kwargs: Any) -> Any:
         # Identity matters even for equal model instances. Only the outermost
         # call owns the entry, so nested calls cannot release it prematurely.

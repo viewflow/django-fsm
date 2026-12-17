@@ -18,6 +18,8 @@ jobs:
         with:
           python-version: '${{ matrix.python }}'
       - run: python -m pip install -e '.[test]' 'Django==${{ matrix.django }}'
+      - if: matrix.python == '3.12' && matrix.django == '5.2.*'
+        run: python -m pip install -e '.[rest]' 'django-viewflow>=2.5,<3' 'Django==5.2.*'
       - run: python tests/manage.py test testapp django_fsm.tests --noinput
       - run: python -m unittest tests.test_marketplace
   standalone:

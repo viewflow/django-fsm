@@ -78,7 +78,7 @@ the request.
 
 .. code-block:: python
 
-    from django_fsm import State, StateData
+    from django_fsm import PendingWrite, State, StateData
 
     class Payment:
         state = State(None, default='pending')
@@ -96,7 +96,7 @@ the request.
             self.record = record
 
         @state.persist()
-        def save(self, write):
+        def save(self, write: PendingWrite):
             self.store.save(self, write)
 
         @state.transition(source='pending', target='paid')
@@ -106,16 +106,29 @@ the request.
 Initialize a new row with ``StateData('pending')``. Implement ``store.save``
 as a conditional update. Match the row ID, immutable amount and the
 ``value``, ``version`` and ``key`` in ``write.previous``. Raise on conflict.
-Save ``self.record`` on every write. When ``write.phase`` is ``claim``,
-commit before returning to the transition. On ``complete``,
-save the receipt and final state in the same transaction. Keep network calls
-outside transactions. During execution the calling thread can already see
-the target in ``self.state``. Other threads see the last committed state.
+Save ``self.record`` on every write. **Use self.record.value for the database
+state column.** During a claim, ``self.state`` can already be ``'paid'`` in the
+calling thread while the durable value is still ``'pending'``. Other threads
+see the last committed state. Commit the claim before returning the key.
+Write the receipt only when ``write.phase == 'complete'`` and
+``write.transition == 'charge'``, together with the successful final state.
 
-After a restart, reload pending rows, excluding those marked
-``requires_review``. Call ``payment.charge(provider)`` for a fresh row.
-If ``key = payment.record.key`` is set, a direct call raises
-``RecoveryRequired``. Choose a recovery action based on the receiver's evidence.
+In Django, start the worker in autocommit mode outside request transactions.
+Use ``transaction.atomic(durable=True)`` inside each persistence callback.
+An enclosing transaction can roll back the claim after the provider receives
+the request. The built-in Admin, REST and Viewflow actions hide and reject
+persistent transitions. Have the application schedule work after commit.
+
+Scan pending rows with no active key and no review flag. Call
+``payment.charge(provider)`` for each fresh row. A claimed row may belong to a
+live worker. A competing retry can advance the version and invalidate that
+worker's completion. Run recovery separately after establishing ownership,
+for example after the original process exits. Expiry of a worker lease
+alone says nothing about the provider's outcome.
+
+Reload the row and read ``key = payment.record.key``. With an active key a
+direct call raises ``RecoveryRequired``. Choose a recovery action based on
+the receiver's evidence.
 
 - Call ``payment.charge.retry(key, provider)`` only if the receiver still
   deduplicates that key or you have proved no attempt succeeded or can still
@@ -136,7 +149,9 @@ If ``key = payment.record.key`` is set, a direct call raises
 - If ``charge`` uses ``target=State.RETURN_VALUE('paid', 'failed')``, pass
   the verified outcome directly, for example
   ``payment.charge.reconcile(key, 'failed')``. The usual target validation
-  applies. A fixed target cannot be overridden this way.
+  applies. For ``State.GET_STATE``, also pass the verified target. The
+  resolver is skipped and the declared ``states`` are checked. A fixed
+  target cannot be overridden this way.
 - If the outcome is unclear, call ``payment.charge.defer(key)``. Save the
   ``review`` write so an operator can investigate before another attempt.
 
@@ -147,7 +162,9 @@ raises ``RecoveryConflict``. Store ``completed_via`` with the rest of
 transition changed the final state.
 
 A matching retry or reconciliation for the last completed key returns ``None`` without
-saving. Local assignments remain in memory. Reload the row to read the saved
+saving. Use separate method names for fixed and dynamic targets. If one
+method declares both, completed reconciliation raises ``RecoveryConflict``
+because the original source is no longer stored. Local assignments remain in memory. Reload the row to read the saved
 receipt, and discard stale instances after errors.
 
 Transition names identify saved operations. Before renaming or removing a

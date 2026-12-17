@@ -4,12 +4,13 @@ The pending payment is its own work record. A separate outbox is useful if
 multiple messages must survive later updates to the same payment. The provider
 in this demo guarantees deduplication and a stable response for the same key.
 Do not replay an uncertain call without that guarantee. Reconcile it first.
-A competing worker can still enter the provider with a newly loaded version.
+Keep normal worker scans separate from recovery of interrupted operations.
 Read the bound key before I/O. The application owns the request and receipt.
 The conditional UPDATE freezes the amount on request and receipt on charge.
 Reload after failures. Only the FSM record is restored automatically.
 """
 
+from contextlib import closing
 from dataclasses import asdict
 import json
 import logging
@@ -62,15 +63,15 @@ class Payment:
                        receipt=CASE WHEN ? THEN ? ELSE receipt END
                    WHERE id=? AND version=? AND state=? AND active_key IS ?
                      AND (state='new' OR amount IS ?)
-                     AND (state!='paid' OR receipt IS ?)""",
+                     AND (receipt IS NULL OR receipt IS ?)""",
                 (
                     json.dumps(asdict(r)),
                     r.version,
                     r.value,
                     r.key,
-                    complete,
+                    complete and write.transition == "request",
                     self.amount,
-                    complete,
+                    complete and write.transition == "charge" and r.value == "paid",
                     self.receipt,
                     self.pk,
                     write.previous.version,
@@ -98,7 +99,7 @@ class Payment:
 
 
 def worker(database, provider):
-    """Discover pending work on every start. The amount is immutable once pending."""
+    """Process only unclaimed rows. A separate recovery decision owns existing keys."""
 
     def send(key, amount):
         try:
@@ -110,15 +111,13 @@ def worker(database, provider):
     try:
         rows = db.execute(
             """SELECT id, record, amount, receipt FROM payments
-               WHERE state='pending' AND COALESCE(json_extract(record, '$.requires_review'), 0)=0"""
+               WHERE state='pending' AND active_key IS NULL
+                 AND COALESCE(json_extract(record, '$.requires_review'), 0)=0"""
         ).fetchall()
         for row in rows:
             payment = Payment(db, *row)
             try:
-                if payment.record.key:
-                    payment.charge.retry(payment.record.key, send)
-                else:
-                    payment.charge(send)
+                payment.charge(send)
             except ProviderError:
                 logger.exception("Provider error for payment %s", payment.pk)
             except Conflict:
@@ -195,4 +194,15 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as directory:
             demo(Path(directory))
     else:
-        worker(sys.argv[1], fake_provider(sys.argv[2], sys.argv[3] == "crash"))
+        database, remote, mode = sys.argv[1:]
+        send = fake_provider(remote, mode == "crash")
+        if mode == "retry":
+            # The original process exited. This receiver still deduplicates the key.
+            with closing(sqlite3.connect(database)) as db:
+                row = db.execute(
+                    "SELECT id,record,amount,receipt FROM payments WHERE id=1"
+                ).fetchone()
+                payment = Payment(db, *row)
+                payment.charge.retry(payment.record.key, send)
+        else:
+            worker(database, send)

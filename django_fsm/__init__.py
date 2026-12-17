@@ -16,7 +16,7 @@ from .base import (
     can_proceed,
     has_transition_perm,
 )
-from .persistence import StateData
+from .persistence import PendingWrite, StateData
 from .chart import chart
 from .this_object import this
 
@@ -47,6 +47,7 @@ __all__: tuple[str, ...] = (
     "InvalidTargetState",
     "State",
     "StateData",
+    "PendingWrite",
     "this",
     "chart",
     "Transition",
@@ -59,7 +60,8 @@ __all__: tuple[str, ...] = (
 )
 
 if _DJANGO_AVAILABLE:
-    __all__ += (
+    # The public Django symbols depend on the optional runtime installation.
+    __all__ += (  # pyright: ignore[reportUnsupportedDunderAll]
         "FSMField",
         "FSMFieldMixin",
         "FSMIntegerField",

@@ -100,7 +100,9 @@ class Persistence:
                 return None
             execution = self.active[id(obj)]
         if isinstance(execution, int):
-            raise RuntimeError("Cannot reenter a state getter")
+            if execution == get_ident():
+                raise RuntimeError("Cannot reenter a state getter")
+            raise RuntimeError("Another thread is executing this state")
         if execution.owner != get_ident():
             raise RuntimeError("Another thread is executing this state")
         return execution
@@ -148,6 +150,7 @@ class Persistence:
         previous = execution.record
         previous.validate()
         proposed = replace(previous, version=previous.version + 1, **changes)
+        proposed.validate()
         execution.writing = True
         try:
             self.state._store(obj, proposed)
@@ -213,14 +216,37 @@ class Persistence:
         from .base import RecoveryConflict, State
 
         target = wrapper.transition.target
-        if isinstance(target, State.RETURN_VALUE):
+        if isinstance(target, (State.GET_STATE, State.RETURN_VALUE)):
             if attempt.target is DEFAULT:
-                raise RecoveryConflict("A verified RETURN_VALUE target is required")
-            wrapper.resolve_result(attempt.target)
-        elif isinstance(target, State.GET_STATE) or attempt.target is not DEFAULT:
-            raise RecoveryConflict("Only RETURN_VALUE accepts an explicit target")
+                raise RecoveryConflict(
+                    f"A verified {type(target).__name__} target is required"
+                )
+            wrapper.transition._check_allowed(
+                attempt.target, wrapper.transition.declared_targets()
+            )
+            wrapper.apply_target(attempt.target)
+        elif attempt.target is not DEFAULT:
+            raise RecoveryConflict("A fixed target cannot be overridden")
         else:
             wrapper.apply_target(target)
+
+    @staticmethod
+    def _check_replay(
+        method: TransitionBoundMethod, attempt: Attempt, record: StateData
+    ) -> None:
+        from .base import RecoveryConflict, State
+
+        # The original source has been replaced. Never run a resolver or guess
+        # the signature of a method with mixed fixed and dynamic declarations.
+        explicit = attempt.target is not DEFAULT
+        for transition in method.get_transitions():
+            dynamic = isinstance(
+                transition.target, (State.GET_STATE, State.RETURN_VALUE)
+            )
+            if explicit != dynamic:
+                raise RecoveryConflict("Incompatible completed recovery arguments")
+        if explicit and attempt.target != record.value:
+            raise RecoveryConflict("Already completed with a different target")
 
     def run(
         self,
@@ -279,15 +305,12 @@ class Persistence:
                     attempt.key,
                     execution.transition,
                 ):
-                    if (
-                        attempt.defer
-                        or (attempt.reconcile and via_name != record.completed_via)
-                        or (
-                            attempt.target is not DEFAULT
-                            and attempt.target != record.value
-                        )
+                    if attempt.defer or (
+                        attempt.reconcile and via_name != record.completed_via
                     ):
                         raise RecoveryConflict("Already completed")
+                    if attempt.reconcile and via_name is None:
+                        self._check_replay(method, attempt, record)
                     return None
                 if (record.key, record.transition) != (
                     attempt.key,

@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 
-from django_fsm import RecoveryRequired, StateData
+from django_fsm import StateData
 from examples.durable_payment import Payment
 
 
@@ -56,14 +56,13 @@ def load(db):
 
 def discover(db):
     """An operator can still load a deferred payment directly by ID."""
-    rows = db.execute(
-        """SELECT id, record, amount, receipt FROM payments
-           WHERE state='pending' AND COALESCE(json_extract(record, '$.requires_review'), 0)=0"""
-    )
+    rows = db.execute("""SELECT id, record, amount, receipt FROM payments
+           WHERE state='pending' AND active_key IS NULL
+             AND COALESCE(json_extract(record, '$.requires_review'), 0)=0""")
     return [Payment(db, *row) for row in rows]
 
 
-def attempt(directory, mode, crash):
+def attempt(directory, mode, phase):
     with (
         closing(sqlite3.connect(directory / "app")) as db,
         closing(sqlite3.connect(directory / "provider")) as remote,
@@ -87,7 +86,7 @@ def attempt(directory, mode, crash):
                         "INSERT INTO charges VALUES (?,?,?)",
                         (idempotency_key, amount, "receipt-1"),
                     )
-            if crash:
+            if phase == "crash":
                 os._exit(17)
             assert status == "paid"
             return "receipt-1"
@@ -102,11 +101,14 @@ def attempt(directory, mode, crash):
                 (key,),
             ).fetchone()
 
-        for payment in discover(db):
-            try:
+        if phase == "resume":
+            # The parent observed this payment's worker exit. Recovery is
+            # separate from scans for fresh work.
+            payment = load(db)
+            recover(payment, provider, dedup_valid=mode == "retry", lookup=lookup)
+        else:
+            for payment in discover(db):
                 payment.charge(provider)
-            except RecoveryRequired:
-                recover(payment, provider, dedup_valid=mode == "retry", lookup=lookup)
 
 
 def demo(directory, mode):
@@ -157,4 +159,4 @@ if __name__ == "__main__":
             with tempfile.TemporaryDirectory() as path:
                 demo(Path(path), scenario)
     else:
-        attempt(Path(sys.argv[1]), sys.argv[2], sys.argv[3] == "crash")
+        attempt(Path(sys.argv[1]), sys.argv[2], sys.argv[3])

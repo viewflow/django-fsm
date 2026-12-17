@@ -82,6 +82,19 @@ class Order(Operation):
             raise ValueError("Expected positive seller allocations")
         self.charge_id = stripe.capture(self.capture.key, **self.inputs())
 
+    def verify(self, stripe):
+        """Apply an already confirmed capture without sending it again."""
+        record = self.read()
+        record.validate()
+        if (
+            record.value != "authorized"
+            or record.transition != "capture"
+            or not record.key
+        ):
+            raise RecoveryConflict("No authorized capture to verify")
+        self.charge_id = stripe.capture.lookup(record.key, self.inputs())
+        self.capture.reconcile(record.key)
+
     @Operation.fsm.transition(source="paid", target="settling")
     def prepare_payouts(self):
         self.new_payouts = [
@@ -142,6 +155,7 @@ class Payout(Operation):
             or not record.key
         ):
             raise RecoveryConflict("No pending transfer to verify")
+        self.inputs()  # Validate the allocation before contacting the receiver.
         self.transfer_id = stripe.transfer.lookup(
             record.key,
             dict(
