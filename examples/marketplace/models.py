@@ -37,8 +37,8 @@ class Operation(models.Model):
         if not transaction.get_autocommit():
             raise RuntimeError("Run the worker outside a database transaction")
         old = write.previous
-        rows = type(self).objects.filter(
-            pk=self.pk, state=old.value, version=old.version, **self.inputs()
+        rows = self.matching_rows().filter(
+            pk=self.pk, state=old.value, version=old.version
         )
         if old.key:
             rows = rows.filter(operation__key=old.key)
@@ -73,6 +73,9 @@ class Order(Operation):
 
     def inputs(self):
         return dict(intent=self.intent, shares=self.shares)
+
+    def matching_rows(self):
+        return Order.objects.filter(**self.inputs())
 
     @Operation.fsm.transition(source="authorized", target="paid")
     def capture(self, stripe):
@@ -131,15 +134,22 @@ class Payout(Operation):
             models.UniqueConstraint(fields=["order", "seller"], name="one_per_seller")
         ]
 
-    def inputs(self):
+    def validate_inputs(self):
         if not self.order.charge_id:
             raise RecoveryConflict("A payout requires a captured charge")
         if self.order.shares.get(self.seller) != self.amount:
             raise RecoveryConflict("Payout differs from the authorized allocation")
-        # Match the parent reference in the conditional write before transfer.
-        return dict(
+
+    def matching_rows(self):
+        self.validate_inputs()
+        # A relation join moves the payout version and key into a subquery.
+        # Keep those checks on the UPDATE row when competing workers wait.
+        charge = Order.objects.filter(
+            pk=models.OuterRef("order_id"), charge_id=self.order.charge_id
+        )
+        return Payout.objects.filter(
+            models.Exists(charge),
             order_id=self.order_id,
-            order__charge_id=self.order.charge_id,
             seller=self.seller,
             amount=self.amount,
         )
@@ -163,7 +173,7 @@ class Payout(Operation):
             or not record.key
         ):
             raise RecoveryConflict("No pending transfer to verify")
-        self.inputs()  # Validate the allocation before contacting the receiver.
+        self.validate_inputs()
         self.transfer_id = stripe.transfer.lookup(
             record.key,
             dict(
