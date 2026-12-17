@@ -12,7 +12,14 @@ import asyncio
 import inspect
 from dataclasses import replace
 from typing import Any, Dict, Mapping, Iterable, List, Optional, Tuple, Type, TypeVar
-from .persistence import Execution, PendingWrite, Persistence, StateData
+from .persistence import (
+    Execution,
+    PendingWrite,
+    Persistence,
+    StateData,
+    Recovery,
+    Attempt,
+)
 from .this_object import ThisObject
 from .utils import DEFAULT, MARKER
 from .typing import (
@@ -48,6 +55,14 @@ class TransitionNotAllowed(Exception):
     Catch this to handle any transition failure, or catch a subclass to
     distinguish why the transition was refused.
     """
+
+
+class RecoveryRequired(TransitionNotAllowed):
+    """An interrupted provider call needs an explicit recovery decision."""
+
+
+class RecoveryConflict(TransitionNotAllowed):
+    """The supplied operation identity or input differs from the saved one."""
 
 
 class NoTransition(TransitionNotAllowed):
@@ -477,6 +492,26 @@ class TransitionBoundMethod:
         persistence, execution = self._execution()
         return execution.record.key or persistence.claim(self._instance, execution)
 
+    @property
+    def payload(self) -> dict[str, Any]:
+        """Return an isolated copy of the inputs bound to this execution."""
+        _, execution = self._execution()
+        return execution.payload()
+
+    def retry(self, key: str, /, *args: Any, **kwargs: Any) -> Any:
+        """Retry only after confirming safe deduplication or definite absence."""
+        persistence = self._state._persistence
+        if not persistence or not self._descriptor.recovery:
+            raise TypeError("retry requires a payload and result declaration")
+        return persistence.run(self, args, kwargs, Attempt(key))
+
+    def reconcile(self, key: str, result: Any) -> Any:
+        """Finish with a verified result without calling the transition body."""
+        persistence = self._state._persistence
+        if not persistence or not self._descriptor.recovery:
+            raise TypeError("reconcile requires a payload and result declaration")
+        return persistence.run(self, (), {}, Attempt(key, result))
+
     def step(self, name: str, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
         """Return an existing named result or execute and checkpoint the call."""
         persistence, execution = self._execution()
@@ -486,7 +521,9 @@ class TransitionBoundMethod:
         persistence = self._state._persistence
         if persistence:
             value, unfinished = persistence.inspect(self._instance)
-            if unfinished is not None and unfinished != self._func.__name__:
+            if unfinished is not None and not unfinished.allows_resume(
+                self._func.__name__
+            ):
                 return None
             return self._descriptor.get_transition(value)
         return self._descriptor.get_transition(self._state.get(self._instance))
@@ -573,6 +610,7 @@ class TransitionDescriptor:
     def __init__(self, state: StateValue, func: TransitionFunction):  # noqa D102
         self._state = state
         self._func = func
+        self.recovery: Recovery | None = None
         self._transitions: Dict[StateValue, Transition] = {}
 
     def __get__(
@@ -686,7 +724,7 @@ class StateDescriptor:
         return [
             transition
             for transition in self.get_outgoing_transitions(state)
-            if unfinished is None or transition.slug == unfinished
+            if unfinished is None or unfinished.allows_resume(transition.slug)
             if transition.conditions_met(flow)
             if transition.has_perm(flow, user)
         ]
@@ -775,6 +813,9 @@ class State:
         conditions: Optional[List[Condition[T]]] = None,
         permission: Optional[Permission[T]] = DEFAULT,
         custom: Optional[Dict] = None,
+        *,
+        payload: tuple[str, ...] | None = None,
+        result: str | None = None,
     ) -> Any:
         """Decorator to mark a method as a state transition."""
         if target is None:
@@ -788,6 +829,36 @@ class State:
                 descriptor = func
             else:
                 descriptor = TransitionDescriptor(self, func)
+
+            if descriptor.recovery:
+                raise TypeError("Recovery requires a single transition declaration")
+            if payload is not None or result is not None:
+                if (
+                    not self._persistence
+                    or descriptor._transitions
+                    or target is DEFAULT
+                    or isinstance(target, (State.GET_STATE, State.RETURN_VALUE))
+                    or inspect.iscoroutinefunction(descriptor._func)
+                ):
+                    raise TypeError(
+                        "Recovery requires one synchronous StateData transition with a fixed target"
+                    )
+                if (
+                    not isinstance(payload, tuple)
+                    or not payload
+                    or not isinstance(result, str)
+                ):
+                    raise TypeError("Declare a nonempty payload tuple and result field")
+                if (
+                    any(
+                        not isinstance(name, str) or not name.isidentifier()
+                        for name in (*payload, result)
+                    )
+                    or result in payload
+                    or len(set(payload)) != len(payload)
+                ):
+                    raise ValueError("Expected distinct payload and result fields")
+                descriptor.recovery = Recovery(payload, result)
 
             source_list = source
             if not isinstance(source, (list, tuple, set)):

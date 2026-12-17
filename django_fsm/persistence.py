@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from hashlib import sha256
+import json
 from threading import Lock, get_ident
 from typing import Any, Callable, TYPE_CHECKING
 from uuid import uuid4
@@ -23,6 +25,13 @@ class StateData:
     transition: str | None = None
     key: str | None = None
     checkpoints: dict[str, Any] = field(default_factory=dict)
+    fingerprint: str | None = None
+    completed_key: str | None = None
+    completed_transition: str | None = None
+
+    def allows_resume(self, method: str) -> bool:
+        """Guarded calls require explicit retry or reconciliation."""
+        return self.transition == method and self.fingerprint is None
 
     @property
     def expected_version(self) -> int:
@@ -39,10 +48,45 @@ class PendingWrite:
     phase: str
 
 
+_MISSING = object()
+
+
+@dataclass(frozen=True)
+class Attempt:
+    key: str
+    result: Any = _MISSING
+
+
+def _check_json(value: Any) -> None:
+    if isinstance(value, dict):
+        for name, item in value.items():
+            if not isinstance(name, str):
+                raise TypeError("Payload keys must be strings")
+            _check_json(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_json(item)
+    elif type(value) not in (str, int, float, bool, type(None)):
+        raise TypeError("Payload values must be JSON data")
+
+
+@dataclass(frozen=True)
+class Recovery:
+    fields: tuple[str, ...]
+    result: str
+
+    def snapshot(self, obj: Any) -> str:
+        data = {name: getattr(obj, name) for name in self.fields}
+        _check_json(data)
+        return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
 class Execution:
     """One outer call. Nested methods change the live value, not the record."""
 
     def __init__(self, record: StateData, transition: str):
+        self.snapshot: str | None = None
+        self.fingerprint: str | None = None
         self.transition = transition
         self.pending: PendingWrite | None = None
         self.steps: set[str] = set()
@@ -53,6 +97,27 @@ class Execution:
         self.notifications: list[Callable[[], Any]] = []
         self.writing = False
         self.failed = False
+
+    def payload(self) -> dict[str, Any]:
+        if self.snapshot is None:
+            raise RuntimeError("No payload declared")
+        return json.loads(self.snapshot)
+
+    def bind(self, obj: Any, recovery: Recovery, attempt: Attempt | None) -> None:
+        from .base import RecoveryConflict, RecoveryRequired
+
+        record = self.record
+        if attempt is None and record.transition is not None:
+            raise RecoveryRequired("Confirm the outcome before retrying or reconciling")
+        if attempt is not None:
+            key = record.key or record.completed_key
+            name = record.transition or record.completed_transition
+            if not key or key != attempt.key or name != self.transition:
+                raise RecoveryConflict("Unknown execution key or transition")
+        self.snapshot = recovery.snapshot(obj)
+        self.fingerprint = sha256(self.snapshot.encode()).hexdigest()
+        if attempt is not None and record.fingerprint != self.fingerprint:
+            raise RecoveryConflict("Input differs from the original request")
 
 
 class Persistence:
@@ -76,14 +141,14 @@ class Persistence:
             raise RuntimeError("Another thread is executing this state")
         return execution
 
-    def inspect(self, obj: Any) -> tuple[Any, str | None]:
-        """Return the live state and any restriction on a new outer call."""
+    def inspect(self, obj: Any) -> tuple[Any, StateData | None]:
+        """Return the live state and any interrupted outer invocation."""
         execution = self.current(obj)
         if execution is not None:
             # Nested calls belong to the outer invocation.
             return execution.value, None
         record = self.read(obj)
-        return record.value, record.transition
+        return record.value, record if record.transition is not None else None
 
     def read(self, obj: Any) -> StateData:
         from .base import _require_sync
@@ -133,15 +198,35 @@ class Persistence:
     def claim(self, obj: Any, execution: Execution) -> str:
         """Claim a fresh execution at the first effect, or renew a loaded key."""
         key = execution.record.key or uuid4().hex
-        self.write(obj, execution, "claim", transition=execution.transition, key=key)
+        self.write(
+            obj,
+            execution,
+            "claim",
+            transition=execution.transition,
+            key=key,
+            fingerprint=execution.fingerprint,
+            completed_key=None,
+            completed_transition=None,
+        )
         return key
 
-    def run(self, method: TransitionBoundMethod, args: Any, kwargs: Any) -> Any:
-        from .base import TransitionNotAllowed, _require_sync
+    def run(
+        self,
+        method: TransitionBoundMethod,
+        args: Any,
+        kwargs: Any,
+        attempt: Attempt | None = None,
+    ) -> Any:
+        from .base import RecoveryConflict, TransitionNotAllowed, _require_sync
 
         obj = method._instance
         execution = self.current(obj)
         outer = execution is None
+        recovery = method._descriptor.recovery
+        if not outer and recovery:
+            raise TransitionNotAllowed(
+                "A guarded provider call must be an outer transition"
+            )
         if execution is None:
             with self.lock:
                 if id(obj) in self.active:
@@ -161,17 +246,39 @@ class Persistence:
         source = execution.value
         mark = len(execution.notifications)
         try:
+            if attempt is not None and recovery:
+                execution.bind(obj, recovery, attempt)
+            if attempt is not None and recovery and execution.record.key is None:
+                saved = getattr(obj, recovery.result)
+                if attempt.result is not _MISSING and attempt.result != saved:
+                    raise RecoveryConflict("Conflicting completed result")
+                return saved
             wrapper = method.Wrapper(method, args, kwargs)
             wrapper.lookup()
             unfinished = execution.record.transition if outer else None
             if unfinished is not None and unfinished != execution.transition:
                 raise TransitionNotAllowed(f"Unfinished transition: {unfinished}")
+            if recovery and attempt is None:
+                execution.bind(obj, recovery, attempt)
+            elif not recovery and unfinished and execution.record.fingerprint:
+                raise RecoveryConflict("Recovery declaration changed")
             wrapper.prepare()
-            if unfinished is not None:
+            verified = attempt.result if attempt is not None else _MISSING
+            if verified is _MISSING and (unfinished is not None or recovery):
+                # Guarded calls must bind their input before entering user code.
                 self.claim(obj, execution)
             execution.methods.append(method._descriptor)
             try:
-                result = method.original(*args, **kwargs)
+                result = (
+                    method.original(*args, **kwargs)
+                    if verified is _MISSING
+                    else verified
+                )
+                if recovery:
+                    result = _require_sync(result, "a synchronous provider")
+                    if recovery.snapshot(obj) != execution.snapshot:
+                        raise RecoveryConflict("Input changed during execution")
+                    setattr(obj, recovery.result, result)
                 wrapper.resolve_result(result)
                 execution.notifications.append(wrapper.notify_success)
             finally:
@@ -185,6 +292,9 @@ class Persistence:
                     transition=None,
                     key=None,
                     checkpoints={},
+                    fingerprint=execution.fingerprint,
+                    completed_key=execution.record.key if recovery else None,
+                    completed_transition=execution.transition if recovery else None,
                 )
         except BaseException:
             del execution.notifications[mark:]

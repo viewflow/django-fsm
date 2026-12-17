@@ -4,6 +4,8 @@ from .base import (
     GET_STATE,
     InvalidTargetState,
     NoTransition,
+    RecoveryRequired,
+    RecoveryConflict,
     RETURN_VALUE,
     State,
     Transition,
@@ -39,6 +41,8 @@ except ImportError:
 __all__: tuple[str, ...] = (
     "TransitionNotAllowed",
     "NoTransition",
+    "RecoveryRequired",
+    "RecoveryConflict",
     "TransitionConditionsUnmet",
     "InvalidTargetState",
     "State",
