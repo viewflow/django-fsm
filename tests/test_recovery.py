@@ -22,7 +22,7 @@ class Conflict(Exception):
 
 def payment_type():
     class Payment:
-        state = fsm.State(fsm.StateData, default="pending")
+        state = fsm.State(None, default="pending")
 
         def __init__(self, record=None):
             self.record = record or fsm.StateData("pending")
@@ -40,8 +40,8 @@ def payment_type():
             self.record = value
 
         @state.persist()
-        def save(self):
-            phase = type(self).state.pending_write(self).phase
+        def save(self, write):
+            phase = write.phase
             if self.reject:
                 raise Conflict
             self.events.append(phase)
@@ -57,16 +57,13 @@ def payment_type():
         @state.transition(
             source="pending",
             target="paid",
-            payload=("amount",),
-            result="receipt",
             conditions=[allowed],
             permission=None,
         )
         def charge(self, provider):
             self.events.append("body")
-            return provider(
-                self.charge.payload["amount"], idempotency_key=self.charge.key
-            )
+            self.receipt = self.charge.step("charge", provider, self.amount)
+            return self.receipt
 
         @state.transition(source="paid", target="pending")
         def reset(self):
@@ -82,7 +79,7 @@ class RecoveryTests(unittest.TestCase):
         self.p = self.Payment()
         self.calls = []
 
-    def provider(self, amount, idempotency_key):
+    def provider(self, idempotency_key, amount):
         self.calls.append((amount, idempotency_key))
         return "r1"
 
@@ -102,7 +99,8 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(p.charge.retry(k, self.provider), "r1")
         self.assertEqual(self.calls, [(1250, k)] * 2)
         self.assertEqual(
-            p.events, ["predicate", "claim", "body", "complete", ("success", "r1")]
+            p.events,
+            ["body", "predicate", "claim", "checkpoint", "complete", ("success", "r1")],
         )
         self.assertEqual((p.state, p.receipt, p.record.key), ("paid", "r1", None))
         p.reset()
@@ -130,7 +128,7 @@ class RecoveryTests(unittest.TestCase):
     def test_ac4_snapshot(self):
         self.p.amount = {"parts": [1, 2], "country": "KZ"}
 
-        def mutate(amount, idempotency_key):
+        def mutate(idempotency_key, amount):
             amount["parts"].append(3)
             raise Lost
 
@@ -147,14 +145,21 @@ class RecoveryTests(unittest.TestCase):
             p.amount = amount
             with self.assertRaises(fsm.RecoveryConflict):
                 p.charge.retry(key, self.fail)
-            with self.assertRaises(fsm.RecoveryConflict):
-                p.charge.reconcile(key, "r1")
-        self.assertEqual(p.events, [])
+        self.assertEqual(p.events, ["body"])
+        with self.assertRaises(fsm.RecoveryConflict):
+            p.charge.reconcile("wrong", "charge", "r1")
+        p.charge.reconcile(k, "charge", "r1")
+        with self.assertRaises(fsm.RecoveryConflict):
+            p.charge.retry(k, self.fail)
+        self.assertEqual(p.state, "pending")
 
     def test_ac7_verified_receipt(self):
         p, k = self.interrupt()
-        self.assertEqual(p.charge.reconcile(k, "verified"), "verified")
-        self.assertEqual(p.events, ["complete", ("success", "verified")])
+        p.charge.reconcile(k, "charge", "verified")
+        self.assertEqual(p.charge.retry(k, self.fail), "verified")
+        self.assertEqual(
+            p.events, ["checkpoint", "body", "complete", ("success", "verified")]
+        )
         self.assertEqual(p.state, "paid")
         self.assertEqual(len(self.calls), 1)
 
@@ -162,7 +167,7 @@ class RecoveryTests(unittest.TestCase):
         p, k = self.interrupt()
         p.reject = True
         with self.assertRaises(Conflict):
-            p.charge.reconcile(k, "verified")
+            p.charge.reconcile(k, "charge", "verified")
         self.assertEqual((p.record.key, p.state), (k, "pending"))
         self.assertEqual(p.events, [])
 
@@ -171,16 +176,16 @@ class RecoveryTests(unittest.TestCase):
         k = self.calls[0][1]
         p = self.Payment(fsm.StateData(**json.loads(json.dumps(asdict(self.p.record)))))
         p.receipt = self.p.receipt
-        self.assertEqual(p.record.completed_key, k)
+        self.assertEqual(p.record.journal["key"], k)
         self.assertEqual(p.charge.retry(k, self.fail), "r1")
         with self.assertRaises(fsm.NoTransition):
             p.charge(self.fail)
         with self.assertRaises(fsm.RecoveryConflict):
-            p.charge.reconcile(k, "wrong")
+            p.charge.reconcile(k, "charge", "wrong")
         p.amount += 1
         with self.assertRaises(fsm.RecoveryConflict):
             p.charge.retry(k, self.fail)
-        self.assertEqual(p.events, [])
+        self.assertEqual(p.events, ["body", "body"])
 
 
 class RecoveryExample(unittest.TestCase):

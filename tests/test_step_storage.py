@@ -3,6 +3,7 @@
 from contextlib import closing
 import sqlite3
 import unittest
+from tests.test_minimal import checkpoints
 
 from django_fsm import RecoveryConflict
 from examples.durable_payment import Conflict
@@ -20,18 +21,18 @@ class StepStorageTests(unittest.TestCase):
         load(self.db).request(1250)
 
     def test_competing_reconciliation(self):
-        def provider(amount, idempotency_key):
+        def provider(idempotency_key, amount):
             with closing(sqlite3.connect(self.path)) as other:
                 worker = load(other)
-                worker.charge.reconcile_step(idempotency_key, "charge", "verified")
+                worker.charge.reconcile(idempotency_key, "charge", "verified")
             return "stale"
 
         with self.assertRaises(Conflict):
             load(self.db).charge(provider, self.fail)
         p = load(self.db)
-        self.assertEqual(p.record.checkpoints, {"charge": "verified"})
+        self.assertEqual(checkpoints(p.record), {"charge": "verified"})
         self.assertEqual(p.state, "pending")
-        p.charge.retry(p.record.key, self.fail, lambda receipt, **kw: None)
+        p.charge.retry(p.record.key, self.fail, lambda key, receipt, **kw: None)
         self.assertEqual(load(self.db).receipt, "verified")
 
     def test_corrupt_result_rejected_before_claim(self):
@@ -41,7 +42,7 @@ class StepStorageTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             load(self.db).charge(lambda *a, **kw: "original", notify)
         p = load(self.db)
-        p.record.checkpoints["charge"] = "corrupt"
+        p.record.journal["steps"][0]["result"] = "corrupt"
         with self.assertRaises(RecoveryConflict):
             p.charge.retry(p.record.key, self.fail, self.fail)
         self.assertEqual(load(self.db).record.version, p.record.version)
@@ -52,7 +53,7 @@ class StepStorageTests(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             load(self.db).charge(lambda *a, **kw: "r1", lambda *a, **kw: None)
         p = load(self.db)
-        self.assertEqual(p.record.checkpoints, {"charge": "r1", "notify": None})
+        self.assertEqual(checkpoints(p.record), {"charge": "r1", "notify": None})
         self.db.execute("DROP TRIGGER fail")
         self.assertEqual(p.charge.retry(p.record.key, self.fail, self.fail), "r1")
-        self.assertFalse(load(self.db).record.step_log)
+        self.assertIsNone(load(self.db).record.key)

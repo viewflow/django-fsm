@@ -9,7 +9,7 @@ import django_fsm as fsm
 
 
 class Flow:
-    state = fsm.State(fsm.StateData, default="new")
+    state = fsm.State(None, default="new")
 
     def __init__(self, record=None):
         self.record = record or fsm.StateData("new")
@@ -25,8 +25,8 @@ class Flow:
         self.record = record
 
     @state.persist()
-    def save(self):
-        phase = type(self).state.pending_write(self).phase
+    def save(self, write):
+        phase = write.phase
         self.events.append(phase)
         if self.reject and phase == "complete":
             raise LookupError("stale")
@@ -39,7 +39,7 @@ class Flow:
 
     @state.transition(source="new", target=fsm.RETURN_VALUE("done"), permission=None)
     def run(self, result="done"):
-        _ = self.run.key
+        self.run.step("x", lambda key: None)
         return result
 
     def condition(self):
@@ -85,18 +85,18 @@ class PersistentHooks(unittest.TestCase):
         p.reject = True
         with self.assertRaises(LookupError):
             p.run()
-        self.assertEqual(p.events, ["claim", "complete"])
+        self.assertEqual(p.events, ["claim", "checkpoint", "complete"])
         self.assertEqual(p.record.transition, "run")
 
     def test_ac17_return_value(self):
         p = Flow()
         with self.assertRaises(fsm.InvalidTargetState):
             p.run(result="bad")
-        self.assertEqual(p.events, ["claim"])
-        p.run(result="done")
+        self.assertEqual(p.events, ["claim", "checkpoint"])
+        p.run.retry(p.record.key, result="done")
         self.assertEqual(
-            p.events[1:],
-            ["claim", "complete", ("new", "done", "done", None, {"result": "done"})],
+            p.events[2:],
+            ["complete", ("new", "done", "done", None, {"result": "done"})],
         )
 
     def test_ac17_callback_error_does_not_revert(self):
@@ -104,7 +104,9 @@ class PersistentHooks(unittest.TestCase):
         p.hook_error = True
         with self.assertRaisesRegex(ValueError, "after commit"):
             p.run()
-        self.assertEqual(p.record, fsm.StateData("done", version=2))
+        self.assertEqual(
+            (p.record.value, p.record.version, p.record.key), ("done", 3, None)
+        )
         self.assertEqual(p.state, "done")
 
     def test_ac17_nesting(self):
@@ -130,8 +132,11 @@ class PersistentHooks(unittest.TestCase):
         )
 
     def test_ac18_inspection(self):
-        p = Flow(fsm.StateData("new", 4, "run", "k"))
-        self.assertTrue(p.run.can_proceed())
+        p = Flow()
+        with self.assertRaises(fsm.InvalidTargetState):
+            p.run("bad")
+        p.events.clear()
+        self.assertFalse(p.run.can_proceed())
         self.assertFalse(p.other.can_proceed(False))
         self.assertFalse(fsm.can_proceed(p.other))
         self.assertFalse(asyncio.run(fsm.acan_proceed(p.other)))
@@ -139,13 +144,19 @@ class PersistentHooks(unittest.TestCase):
         self.assertFalse(p.events)
 
     def test_ac18_available(self):
-        p = Flow(fsm.StateData("new", 4, "run", "k"))
+        p = Flow()
+        with self.assertRaises(fsm.InvalidTargetState):
+            p.run("bad")
+        p.events.clear()
         available = Flow.state.get_available_transitions(p, p.state, None)
-        self.assertEqual([t.slug for t in available], ["run"])
+        self.assertEqual([t.slug for t in available], [])
         self.assertFalse(p.events)
 
     def test_ac18_lookup_then_guard(self):
-        p = Flow(fsm.StateData("new", 4, "run", "k"))
+        p = Flow()
+        with self.assertRaises(fsm.InvalidTargetState):
+            p.run("bad")
+        p.events.clear()
         with self.assertRaises(fsm.NoTransition):
             p.inner()
         with self.assertRaisesRegex(fsm.TransitionNotAllowed, "Unfinished transition"):
@@ -170,7 +181,11 @@ class PersistentHooks(unittest.TestCase):
         entered, release = Event(), Event()
 
         class Worker:
-            state = fsm.State(fsm.StateData, default=0)
+            state = fsm.State(None, default=0)
+
+            @state.persist()
+            def save(self, write):
+                pass
 
             @state.transition(source=0)
             def work(self, pause=False):
@@ -178,7 +193,7 @@ class PersistentHooks(unittest.TestCase):
                     entered.set()
                     if not release.wait(5):
                         raise TimeoutError
-                return self.work.key
+                return self.work.step("id", lambda key: key)
 
         one, two = Worker(), Worker()
         with ThreadPoolExecutor(2) as pool:

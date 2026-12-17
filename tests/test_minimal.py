@@ -118,6 +118,38 @@ class MinimalTests(unittest.TestCase):
             p.charge.retry(key, self.fail)
         self.assertEqual(len(p.writes), count)
 
+    def test_replay_cannot_add_to_completed_history(self):
+        p, key = self.interrupted()
+        p.charge.retry(key, lambda key, amount: "ok")
+        count = len(p.writes)
+        with self.assertRaises(RecoveryConflict):
+            p.charge.retry(key, self.fail, lambda *args: self.fail())
+        self.assertEqual(len(p.writes), count)
+
+    def test_retry_can_extend_recorded_prefix(self):
+        p, key = self.interrupted()
+        p.charge.reconcile(key, "charge", "receipt")
+        calls = []
+
+        def deliver(request_id, receipt):
+            calls.append((request_id, receipt))
+
+        p.charge.retry(key, self.fail, deliver)
+        self.assertEqual(len(calls), 1)
+        self.assertNotEqual(calls[0][0], key)
+        self.assertEqual(calls[0][1], "receipt")
+
+    def test_no_nested_effect_before_checkpoint(self):
+        p = Payment()
+
+        def provider(key, amount):
+            p.charge.step("overlap", lambda key: self.fail())
+
+        with self.assertRaises(RecoveryConflict):
+            p.charge(provider)
+        self.assertEqual(len(p.writes), 1)
+        self.assertTrue(p.record.key)
+
     def test_no_persistent_members_on_scalar(self):
         class Plain:
             state = State(None, default=0)
@@ -128,3 +160,11 @@ class MinimalTests(unittest.TestCase):
 
         for member in ("step", "retry", "reconcile", "defer", "payload", "key"):
             self.assertFalse(hasattr(Plain().run, member))
+
+
+def checkpoints(record):
+    return {
+        entry["name"]: entry["result"]
+        for entry in record.journal.get("steps", [])
+        if "result" in entry
+    }

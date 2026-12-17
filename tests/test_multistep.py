@@ -9,13 +9,14 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+from tests.test_minimal import checkpoints
 
 import django_fsm as fsm
 
 
 def flow_type(steps=("charge", "notify"), revision=1):
     class Payment:
-        state = fsm.State(fsm.StateData, default="pending")
+        state = fsm.State(None, default="pending")
         amount = 1250
         receipt = None
         stop = False
@@ -35,25 +36,20 @@ def flow_type(steps=("charge", "notify"), revision=1):
             self.record = record
 
         @state.persist()
-        def persist(self):
+        def persist(self, write):
             self.writes.append(json.loads(json.dumps(asdict(self.record))))
 
         @state.transition(
             source="pending",
             target="paid",
-            payload=("amount",),
-            result="receipt",
-            steps=steps,
             revision=revision,
         )
         def charge(self, provider, notify):
-            receipt = self.charge.step(
-                "charge", provider, self.charge.payload["amount"]
-            )
+            receipt = self.charge.step(steps[0], provider, self.amount)
             if self.stop:
                 raise InterruptedError
             if not self.skip:
-                self.charge.step("notify", notify, receipt, recipient=self.destination)
+                self.charge.step(steps[1], notify, receipt, recipient=self.destination)
             return receipt
 
     return Payment
@@ -61,16 +57,16 @@ def flow_type(steps=("charge", "notify"), revision=1):
 
 class StepTests(unittest.TestCase):
     def setUp(self):
-        self.assertIn("steps", inspect.signature(fsm.State.transition).parameters)
+        self.assertNotIn("steps", inspect.signature(fsm.State.transition).parameters)
         self.Payment = flow_type()
         self.p = self.Payment()
         self.calls = []
 
-    def provider(self, amount, idempotency_key):
+    def provider(self, idempotency_key, amount):
         self.calls.append(("charge", amount, idempotency_key))
         return {"id": "r1"}
 
-    def notify(self, receipt, recipient, idempotency_key):
+    def notify(self, idempotency_key, receipt, recipient):
         self.calls.append(("notify", receipt["id"], idempotency_key))
 
     def reload(self, cls=None):
@@ -85,7 +81,7 @@ class StepTests(unittest.TestCase):
     def test_ac1_ac5_replay(self):
         key = self.interrupt()
         self.assertEqual(self.p.record.value, "pending")
-        self.assertEqual(self.p.record.checkpoints, {"charge": {"id": "r1"}})
+        self.assertEqual(checkpoints(self.p.record), {"charge": {"id": "r1"}})
         fresh = self.reload()
         with self.assertRaises(fsm.RecoveryRequired):
             fresh.charge(self.fail, self.fail)
@@ -121,21 +117,24 @@ class StepTests(unittest.TestCase):
                 fresh.charge.retry(key, self.fail, self.fail)
             self.assertEqual(fresh.writes, [])
         skip = self.reload()
+
+        def lost(*args, **kwargs):
+            raise TimeoutError
+
+        with self.assertRaises(TimeoutError):
+            skip.charge.retry(key, self.fail, lost)
         skip.skip = True
         with self.assertRaises(fsm.RecoveryConflict):
             skip.charge.retry(key, self.fail, self.fail)
         self.assertEqual(skip.state, "pending")
 
     def test_ac4_configuration(self):
-        for steps, rev in [
-            ((), 1),
-            (("a", "a"), 1),
-            (("",), 1),
-            (("a",), 0),
-            (("a",), True),
-        ]:
-            with self.assertRaises((TypeError, ValueError)):
-                flow_type(steps, rev)
+        for revision in (True, 0, -1, "1"):
+            with self.assertRaises(ValueError):
+                flow_type(revision=revision)
+        for names in (("", "x"), ("x", "x")):
+            with self.assertRaises(ValueError):
+                flow_type(names)().charge(self.provider, self.notify)
 
     def test_ac6_invalid_input(self):
         self.p.destination = Decimal("1")
@@ -152,17 +151,17 @@ class StepTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             self.p.charge(invalid, self.fail)
         self.assertTrue(self.p.record.key)
-        self.assertEqual(self.p.record.checkpoints, {})
+        self.assertEqual(checkpoints(self.p.record), {})
         self.assertEqual(len(self.calls), 1)
 
     def test_ac6_snapshot_isolation(self):
-        def mutate(receipt, **kwargs):
+        def mutate(key, receipt, **kwargs):
             receipt.clear()
             raise TimeoutError
 
         with self.assertRaises(TimeoutError):
             self.p.charge(self.provider, mutate)
-        self.assertEqual(self.p.record.checkpoints["charge"], {"id": "r1"})
+        self.assertEqual(checkpoints(self.p.record)["charge"], {"id": "r1"})
 
     def test_ac7_verified_step(self):
         def lost(*args, **kw):
@@ -172,15 +171,15 @@ class StepTests(unittest.TestCase):
             self.p.charge(lost, self.fail)
         key = self.p.record.key
         fresh = self.reload()
-        with self.assertRaises(fsm.RecoveryConflict):
+        with self.assertRaises(TypeError):
             fresh.charge.reconcile(key, {"id": "r1"})
         for k, name in [(key, "notify"), ("wrong", "charge")]:
             with self.assertRaises(fsm.RecoveryConflict):
-                fresh.charge.reconcile_step(k, name, {"id": "r1"})
-        fresh.charge.reconcile_step(key, "charge", {"id": "r1"})
+                fresh.charge.reconcile(k, name, {"id": "r1"})
+        fresh.charge.reconcile(key, "charge", {"id": "r1"})
         self.assertEqual(fresh.state, "pending")
         with self.assertRaises(fsm.RecoveryConflict):
-            fresh.charge.reconcile_step(key, "charge", {"id": "other"})
+            fresh.charge.reconcile(key, "charge", {"id": "other"})
         fresh.charge.retry(key, self.fail, self.notify)
         self.assertEqual(fresh.state, "paid")
         self.assertEqual(len(self.calls), 1)

@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import unittest
+from tests.test_minimal import checkpoints
 
 import django_fsm as fsm
 from tests.test_recovery import Conflict, Lost, payment_type
@@ -22,60 +23,51 @@ class ReviewTests(unittest.TestCase):
         self.p.events.clear()
 
     def test_ac7_expired_condition(self):
-        class Payment:
-            state = fsm.State(fsm.StateData, default="pending")
-            amount = 50
-            allowed = True
-
-            @state.transition(
-                source="pending",
-                target="paid",
-                payload=("amount",),
-                result="receipt",
-                conditions=[lambda p: p.allowed],
-            )
-            def charge(self):
-                self.saved_key = self.charge.key
-                raise Lost
+        from tests.test_minimal import Payment, Status
 
         p = Payment()
         with self.assertRaises(Lost):
-            p.charge()
+            p.charge(lost)
+        key = p.record.key
         p.allowed = False
         with self.assertRaises(fsm.TransitionConditionsUnmet):
-            p.charge.retry(p.saved_key)
-        p.charge.reconcile(p.saved_key, "r")
-        self.assertEqual((p.state, p.receipt), ("paid", "r"))
+            p.charge.retry(key, lost)
+        p.charge.reconcile(key, "charge", "r")
+        p.charge.retry(key, self.fail)
+        self.assertEqual((p.state, p.receipt), (Status.PAID, "r"))
 
     def test_ac7_source_required(self):
         self.p.record = replace(self.p.record, value="cancelled")
         with self.assertRaises(fsm.NoTransition):
-            self.p.charge.reconcile(self.key, "r")
+            self.p.charge.reconcile(self.key, "charge", "r")
         self.assertFalse(self.p.events)
 
     def test_ac8_nested_json_types(self):
         p = self.p
-        p.charge.reconcile(self.key, {"flags": [True], "id": 1})
+        p.charge.reconcile(self.key, "charge", {"flags": [True], "id": 1})
+        p.charge.retry(self.key, self.fail)
         p.events.clear()
         with self.assertRaises(fsm.RecoveryConflict):
-            p.charge.reconcile(self.key, {"flags": [1], "id": 1})
-        self.assertEqual(
-            p.charge.reconcile(self.key, {"id": 1, "flags": [True]}), p.receipt
+            p.charge.reconcile(self.key, "charge", {"flags": [1], "id": 1})
+        self.assertIsNone(
+            p.charge.reconcile(self.key, "charge", {"id": 1, "flags": [True]})
         )
         self.assertFalse(p.events)
 
     def test_ac10_existing_attribute(self):
         self.p.receipt = "old"
+        self.p.charge.reconcile(self.key, "charge", "new")
         self.p.reject = True
         with self.assertRaises(Conflict):
-            self.p.charge.reconcile(self.key, "new")
+            self.p.charge.retry(self.key, self.fail)
         self.assertEqual(self.p.receipt, "old")
 
     def test_ac10_absent_attribute(self):
         del self.p.receipt
+        self.p.charge.reconcile(self.key, "charge", "new")
         self.p.reject = True
         with self.assertRaises(Conflict):
-            self.p.charge.reconcile(self.key, "new")
+            self.p.charge.retry(self.key, self.fail)
         self.assertFalse(hasattr(self.p, "receipt"))
 
     def test_ac10_postcommit_failure(self):
@@ -84,29 +76,22 @@ class ReviewTests(unittest.TestCase):
             raise LookupError
 
         with self.assertRaises(LookupError):
-            self.p.charge.reconcile(self.key, "verified")
+            self.p.charge.reconcile(self.key, "charge", "verified")
+            self.p.charge.retry(self.key, self.fail)
         self.assertEqual((self.p.state, self.p.receipt), ("paid", "verified"))
 
     def test_ac11_malformed_records(self):
-        fp = self.p.record.fingerprint
-        for attrs in [
-            dict(completed_key="k"),
-            dict(completed_transition="charge"),
-            dict(completed_key="", completed_transition="", fingerprint=fp),
-            dict(completed_key="k", completed_transition="charge"),
-            dict(
-                completed_key="k",
-                completed_transition="charge",
-                fingerprint=fp,
-                key="b",
-                transition="run",
-            ),
-            dict(fingerprint=fp),
-            dict(key=1, transition="run"),
-            dict(key="k", transition=" "),
-        ]:
-            with self.subTest(attrs=attrs), self.assertRaises(ValueError):
-                _ = self.Payment(fsm.StateData("pending", **attrs)).state
+        journal = self.p.record.journal
+        for attr in journal:
+            with self.subTest(attr=attr), self.assertRaises(fsm.RecoveryConflict):
+                _ = self.Payment(
+                    replace(
+                        self.p.record,
+                        journal={k: v for k, v in journal.items() if k != attr},
+                    )
+                ).state
+        with self.assertRaises(ValueError):
+            _ = self.Payment(fsm.StateData("pending", requires_review=True)).state
 
     def test_ac12_defer_and_resolve(self):
         self.assertTrue(hasattr(self.p.charge, "defer"))
@@ -121,7 +106,8 @@ class ReviewTests(unittest.TestCase):
             replace(before, version=before.version + 1, requires_review=True),
         )
         fresh = self.Payment(self.p.record)
-        fresh.charge.reconcile(self.key, "verified")
+        fresh.charge.reconcile(self.key, "charge", "verified")
+        fresh.charge.retry(self.key, self.fail)
         self.assertFalse(fresh.record.requires_review)
         with self.assertRaises(fsm.RecoveryConflict):
             fresh.charge.defer(self.key)
@@ -133,8 +119,8 @@ class ReviewTests(unittest.TestCase):
             p.charge(lambda *a, **kw: "receipt", lost)
         k = p.record.key
         p.charge.defer(k)
-        p.charge.reconcile_step(k, "notify", None)
+        p.charge.reconcile(k, "notify", None)
         self.assertTrue(p.record.requires_review)
-        self.assertEqual(p.record.checkpoints, {"charge": "receipt", "notify": None})
+        self.assertEqual(checkpoints(p.record), {"charge": "receipt", "notify": None})
         p.charge.retry(k, self.fail, self.fail)
         self.assertFalse(p.record.requires_review)

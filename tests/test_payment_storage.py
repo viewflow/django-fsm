@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from tests.test_minimal import checkpoints
 
 from django_fsm import StateData
 from examples.durable_payment import Conflict, Payment, worker
@@ -49,14 +50,14 @@ class SQLiteTests(unittest.TestCase):
         stale = self.load()
         worker(self.path, lambda *a, **kw: "r1")
         with self.assertRaises(Conflict):
-            stale.charge(self.fail)
+            stale.charge(lambda *args: self.fail())
         worker(self.path, self.fail)
         self.assertEqual(self.load().receipt, "r1")
 
     def test_competing_update_during_charge(self):
         self.load().request(1250)
 
-        def provider(amount, idempotency_key):
+        def provider(idempotency_key, amount):
             current = self.load()
             self.assertEqual(current.state, "pending")
             self.assertEqual(current.record.key, idempotency_key)
@@ -81,7 +82,7 @@ class SQLiteTests(unittest.TestCase):
         pending = self.load()
         self.assertEqual(pending.state, "pending")
         self.assertIsNone(pending.receipt)
-        self.assertEqual(pending.record.checkpoints, {"charge": "r1"})
+        self.assertEqual(checkpoints(pending.record), {"charge": "r1"})
         self.db.execute("DROP TRIGGER fail")
         worker(self.path, self.fail)
         self.assertEqual(self.load().receipt, "r1")

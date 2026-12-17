@@ -22,13 +22,13 @@ class WorkerTests(unittest.TestCase):
         with closing(sqlite3.connect(self.fixture.path)) as second:
             stale = load(second)
 
-            def provider(amount, idempotency_key):
+            def provider(idempotency_key, amount):
                 fresh = load(second)
                 self.assertEqual(fresh.record.key, idempotency_key)
                 with self.assertRaises(fsm.RecoveryRequired):
                     fresh.charge(self.fail)
                 with self.assertRaises(Conflict):
-                    stale.charge(self.fail)
+                    stale.charge(lambda *args: self.fail())
                 return "receipt"
 
             load(self.fixture.db).charge(provider)
@@ -43,9 +43,10 @@ class WorkerTests(unittest.TestCase):
         with closing(sqlite3.connect(self.fixture.path)) as second:
             a, b = load(self.fixture.db), load(second)
             key = a.record.key
-            a.charge.reconcile(key, "verified")
+            a.charge.reconcile(key, "charge", "verified")
+            a.charge.retry(key, self.fail)
             with self.assertRaises(Conflict):
-                b.charge.reconcile(key, "conflicting")
+                b.charge.reconcile(key, "charge", "conflicting")
             self.assertEqual(load(second).receipt, "verified")
 
     def test_invalid_declarations(self):
@@ -55,7 +56,7 @@ class WorkerTests(unittest.TestCase):
             ((), "receipt"),
             (("amount", "amount"), "receipt"),
         ]:
-            state = fsm.State(fsm.StateData, default="pending")
+            state = fsm.State(None, default="pending")
             with self.assertRaises((TypeError, ValueError)):
                 state.transition(
                     source="pending", target="paid", payload=fields, result=result
