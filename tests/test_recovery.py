@@ -1,4 +1,4 @@
-"""Public contract for #309 v3."""
+"""Public contract for #309 v4."""
 
 import json
 import os
@@ -154,7 +154,7 @@ class RecoveryTests(unittest.TestCase):
     def test_ac7_verified_receipt(self):
         p, k = self.interrupt()
         self.assertEqual(p.charge.reconcile(k, "verified"), "verified")
-        self.assertEqual(p.events, ["predicate", "complete", ("success", "verified")])
+        self.assertEqual(p.events, ["complete", ("success", "verified")])
         self.assertEqual(p.state, "paid")
         self.assertEqual(len(self.calls), 1)
 
@@ -164,7 +164,7 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             p.charge.reconcile(k, "verified")
         self.assertEqual((p.record.key, p.state), (k, "pending"))
-        self.assertEqual(p.events, ["predicate"])
+        self.assertEqual(p.events, [])
 
     def test_ac8_completed(self):
         self.p.charge(self.provider)
