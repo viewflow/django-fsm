@@ -64,6 +64,41 @@ class StandaloneFSMTest(unittest.TestCase):
         self.assertNotIn("ReviewState", dot)
 
 
+    def test_sync_success_hook_failure_restores_state_and_allows_retry(self):
+        for target in ("done", fsm.State.RETURN_VALUE("done")):
+            with self.subTest(target=target):
+                error = RuntimeError("version conflict")
+                calls = []
+
+                class Flow:
+                    state = fsm.State(str, default="new")
+
+                    @state.transition(source="new", target=target)
+                    def finish(self):
+                        self.receipt = "saved"
+                        return "done"
+
+                    @state.on_success()
+                    def changed(self, method, source, target):
+                        calls.append((source, target, self.state))
+                        if len(calls) == 1:
+                            raise error
+
+                flow = Flow()
+                with self.assertRaises(RuntimeError) as caught:
+                    flow.finish()
+                self.assertIs(caught.exception, error)
+                self.assertEqual(flow.state, "new")
+                self.assertEqual(flow.receipt, "saved")
+                self.assertEqual(calls, [("new", "done", "done")])
+                self.assertTrue(flow.finish.can_proceed())
+
+                self.assertEqual(flow.finish(), "done")
+                self.assertEqual(flow.state, "done")
+                self.assertEqual(calls, [("new", "done", "done")] * 2)
+                self.assertFalse(flow.finish.can_proceed())
+
+
 class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
     async def test_ac1_lazy_inherited_transition(self):
         calls = []

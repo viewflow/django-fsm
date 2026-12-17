@@ -418,7 +418,11 @@ class TransitionBoundMethod:
             self.parent._state.set(self.parent._instance, self.initial_state)
 
         def commit(self, result: Any) -> None:
-            _require_sync(self.finish(result), "an async transition")
+            try:
+                _require_sync(self.finish(result), "an async transition")
+            except BaseException as exception:
+                self.abort(exception)
+                raise
 
         def finish(self, result: Any) -> Any:
             if isinstance(self.transition.target, State.RETURN_VALUE):
