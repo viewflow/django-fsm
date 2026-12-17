@@ -31,10 +31,10 @@ def configure(path):
 
 def initialize(path):
     from django.db import connection
-    from .models import Order, Payout, Batch
+    from .models import Order, Payout
 
     with connection.schema_editor() as editor:
-        for model in (Order, Payout, Batch):
+        for model in (Order, Payout):
             editor.create_model(model)
     Receiver(path).reset()
 
@@ -101,70 +101,39 @@ class Receiver:
             return db.execute("SELECT count(*) FROM effects").fetchone()[0]
 
 
-def worker(path, mode):
-    from .models import Order, Batch, process_order
+def worker(path):
+    from .models import Order, process_order
 
-    stripe = Receiver(path, crash_at="acct_3")
-    if mode == "rows":
-        process_order(Order.objects.get(), stripe)
-    else:
-        Batch.objects.get().settle(stripe)
+    process_order(Order.objects.get(), Receiver(path, crash_at="acct_3"))
 
 
 def demo(path):
-    from .models import Order, Batch, process_order
+    from .models import Order, process_order
 
     shares = {f"acct_{i}": i * 100 for i in range(1, 6)}
     order = Order.objects.create(intent="pi_1", shares=shares)
-    batch = Batch.objects.create(shares=shares, charge_id="ch_pi_1")
     stripe = Receiver(path)
-    for mode in ("rows", "batch"):
-        stripe.reset()
-        child = subprocess.run(
-            [sys.executable, "-m", "examples.marketplace.demo", str(path), mode]
-        )
-        assert child.returncode == 17
-        if mode == "rows":
-            order.refresh_from_db()
-            process_order(order, stripe)
-            print(
-                "After restart",
-                list(order.payouts.order_by("seller").values_list("seller", "state")),
-            )
-            order.payouts.get(seller="acct_3").transfer(stripe, recover=True)
-            process_order(order, stripe)
-            assert order.state == "settled" and stripe.effects() == 6
-        else:
-            batch.refresh_from_db()
-            record = batch.read()
-            pending = record.journal["steps"][-1]
-            seller = pending["name"]
-            print(
-                "Batch waiting for",
-                seller,
-                "after",
-                len(record.journal["steps"]) - 1,
-                "confirmed transfers",
-            )
-            evidence = stripe.transfer.lookup(
-                pending["key"],
-                dict(
-                    seller=seller,
-                    amount=batch.shares[seller],
-                    charge_id=batch.charge_id,
-                ),
-            )
-            batch.settle.reconcile(record.key, seller, evidence)
-            batch.settle.retry(record.key, stripe)
-            assert batch.state == "settled" and stripe.effects() == 5
-        print(mode, "settled, third seller calls", stripe.calls("acct_3"))
+    child = subprocess.run(
+        [sys.executable, "-m", "examples.marketplace.demo", str(path)]
+    )
+    assert child.returncode == 17
+    order.refresh_from_db()
+    process_order(order, stripe)
+    print(
+        "After restart",
+        list(order.payouts.order_by("seller").values_list("seller", "state")),
+    )
+    order.payouts.get(seller="acct_3").verify(stripe)
+    process_order(order, stripe)
+    assert order.state == "settled" and stripe.calls() == stripe.effects() == 6
+    print("Settled, 1 capture and 5 transfers")
 
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         path = Path(sys.argv[1])
         configure(path)
-        worker(path, sys.argv[2])
+        worker(path)
     else:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)

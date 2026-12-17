@@ -5,7 +5,7 @@ verifies the provider's guarantees for this particular request. A timeout,
 an expired key or an inconclusive lookup never establishes absence.
 
 The worker excludes deferred rows. An authorized operator can load one by ID,
-verify the provider reference and amount, then call charge.reconcile(key, "charge", receipt).
+verify the provider reference and amount, set payment.receipt and call charge.reconcile(key).
 This records an existing fact even if permission to initiate a new charge has
 expired. The application is responsible for authorizing that action.
 """
@@ -40,8 +40,9 @@ def recover(payment, provider, *, dedup_valid, lookup):
     amount, receipt = confirmed
     if amount != payment.amount:
         raise ValueError("Provider amount differs from the payment")
-    payment.charge.reconcile(key, "charge", receipt)
-    return payment.charge.retry(key, provider)
+    payment.receipt = receipt
+    payment.charge.reconcile(key)
+    return receipt
 
 
 def load(db):
@@ -134,7 +135,7 @@ def demo(directory, mode):
             assert p.record.requires_review and not discover(db)
         else:
             assert p.state == "paid" and p.receipt == "receipt-1"
-            assert p.charge.retry(key, None) == p.receipt
+            assert p.charge.retry(key, None) is None
         print(f"{mode}: calls={len(calls)} charges=1 state={p.state}")
 
 

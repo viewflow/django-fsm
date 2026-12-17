@@ -5,12 +5,9 @@ multiple messages must survive later updates to the same payment. The provider
 in this demo guarantees deduplication and a stable response for the same key.
 Do not replay an uncertain call without that guarantee. Reconcile it first.
 A competing worker can still enter the provider with a newly loaded version.
-Code outside steps must be deterministic and safe to replay,
-including on a completed retry. The first adapter argument is the step key.
-An adapter can set a request header or call client.charge(amount, request_id=key).
-Only the recorded prefix can be compared. Bump revision before changing the
-workflow, including pending effects that have no stored step yet. Only a
-successful request writes to SQLite. Charge records its key before I/O.
+Read the bound key before I/O. The application owns the request and receipt.
+The conditional UPDATE freezes the amount on request and receipt on charge.
+Reload after failures. Only the FSM record is restored automatically.
 """
 
 from dataclasses import asdict
@@ -56,7 +53,9 @@ class Payment:
                 """UPDATE payments SET record=?, version=?, state=?, active_key=?,
                        amount=CASE WHEN ? THEN ? ELSE amount END,
                        receipt=CASE WHEN ? THEN ? ELSE receipt END
-                   WHERE id=? AND version=? AND state=? AND active_key IS ?""",
+                   WHERE id=? AND version=? AND state=? AND active_key IS ?
+                     AND (state='new' OR amount IS ?)
+                     AND (state!='paid' OR receipt IS ?)""",
                 (
                     json.dumps(asdict(r)),
                     r.version,
@@ -70,6 +69,8 @@ class Payment:
                     write.previous.version,
                     write.previous.value,
                     write.previous.key,
+                    self.amount,
+                    self.receipt,
                 ),
             )
             if updated.rowcount != 1:
@@ -79,9 +80,9 @@ class Payment:
     def request(self, amount):
         self.amount = amount
 
-    @state.transition(source="pending", target="paid", revision=1)
+    @state.transition(source="pending", target="paid")
     def charge(self, provider):
-        self.receipt = self.charge.step("charge", provider, self.amount)
+        self.receipt = provider(self.charge.key, self.amount)
         return self.receipt
 
 
@@ -125,7 +126,7 @@ def fake_provider(database, crash):
         finally:
             db.close()
         if crash:
-            os._exit(17)  # provider committed, application has not checkpointed
+            os._exit(17)  # provider committed, application has not saved the receipt
         return receipt
 
     return charge

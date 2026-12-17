@@ -1,16 +1,8 @@
-"""PYTHONPATH=. python -S examples/multistep_payment.py
+"""PYTHONPATH=. python -S examples/payment_flow.py
 
-Use the payment repository from durable_payment.py. The only extra stored data
-is in StateData. Keep checkpoint results small and JSON-compatible. Wrap each
-external call in step() and keep other code safe to repeat. Bump revision for
-a change of effect semantics, provider or result schema, even with the same names.
-
-A process can die before the receipt is saved. Both demo providers deduplicate
-concurrent calls by key and return the original result. If this guarantee expires,
-look up the outstanding reference in payment.record.journal["steps"][-1]["key"].
-After verifying the effect and its inputs, call
-payment.charge.reconcile(payment.record.key, name, verified_result).
-Leave uncertain outcomes pending. Never infer failure from a missing response.
+The paid state and receipt are the checkpoint between charge and notify.
+This example can retry because both receivers deduplicate concurrent requests
+and return the original result. For an unknown outcome see payment_recovery.py.
 """
 
 from contextlib import closing
@@ -28,11 +20,9 @@ from examples.durable_payment import Payment as StoredPayment
 
 
 class Payment(StoredPayment):
-    @StoredPayment.state.transition(source="pending", target="paid", revision=1)
-    def charge(self, provider, notify):
-        self.receipt = self.charge.step("charge", provider, self.amount)
-        self.charge.step("notify", notify, self.receipt)
-        return self.receipt
+    @StoredPayment.state.transition(source="paid", target="notified")
+    def notify(self, deliver):
+        deliver(self.notify.key, self.receipt)
 
 
 def load(db):
@@ -42,10 +32,18 @@ def load(db):
 
 def worker(payment, provider, notify):
     """The application authorizes retry here because both receivers deduplicate."""
+    if payment.record.requires_review:
+        return
     if payment.state == "pending":
         if payment.record.key:
-            return payment.charge.retry(payment.record.key, provider, notify)
-        return payment.charge(provider, notify)
+            payment.charge.retry(payment.record.key, provider)
+        else:
+            payment.charge(provider)
+    if payment.state == "paid":
+        if payment.record.key:
+            payment.notify.retry(payment.record.key, notify)
+        else:
+            payment.notify(notify)
 
 
 def attempt(directory, phase):
@@ -82,7 +80,7 @@ def attempt(directory, phase):
             @Payment.state.persist()
             def stop_after_receipt(obj, write):
                 obj.save(write)
-                if write.phase == "checkpoint":
+                if write.phase == "complete" and obj.record.value == "paid":
                     os._exit(17)
 
         worker(payment, provider, notify)
@@ -110,20 +108,24 @@ def demo(directory, phase):
             assert proc.returncode == expected
             if mode == phase:
                 p = load(db)
-                assert p.state == "pending" and p.receipt is None
-                key = p.record.key
-                assert key and p.record.journal["steps"][0]["key"] == key
-                assert ("result" in p.record.journal["steps"][0]) == (phase == "after")
+                if phase == "before":
+                    assert p.state == "pending" and p.receipt is None
+                    key = p.record.key
+                else:
+                    assert p.state == "paid" and p.receipt == "receipt-1"
+                    key = p.record.completed_key
+                assert key
         paid = load(db)
-        assert paid.state == "paid" and paid.receipt == "receipt-1"
-        assert paid.charge.retry(key, None, None) == "receipt-1"
+        assert paid.state == "notified" and paid.receipt == "receipt-1"
         calls = remote.execute(
             "SELECT name,value,key FROM calls ORDER BY rowid"
         ).fetchall()
         assert calls[:-1] == [("charge", 1250, key)] * (2 if phase == "before" else 1)
         assert calls[-1][:2] == ("notify", "receipt-1") and calls[-1][2] != key
         assert remote.execute("SELECT count(*) FROM effects").fetchone() == (2,)
-        print(f"{phase}: charge_calls={len(calls)-1} charges=1 deliveries=1 state=paid")
+        print(
+            f"{phase}: charge_calls={len(calls)-1} charges=1 deliveries=1 state=notified"
+        )
 
 
 if __name__ == "__main__":

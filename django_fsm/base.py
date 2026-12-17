@@ -12,10 +12,8 @@ import asyncio
 import inspect
 from dataclasses import replace
 from typing import Any, Dict, Mapping, Iterable, List, Optional, Tuple, Type, TypeVar
-from .persistence import (
-    Persistence,
-    Attempt,
-)
+
+from .persistence import Attempt, Persistence
 from .this_object import ThisObject
 from .utils import DEFAULT, MARKER
 from .typing import (
@@ -58,7 +56,7 @@ class RecoveryRequired(TransitionNotAllowed):
 
 
 class RecoveryConflict(TransitionNotAllowed):
-    """The supplied operation identity or input differs from the saved one."""
+    """The operation cannot be recovered from the supplied identity or state."""
 
 
 class NoTransition(TransitionNotAllowed):
@@ -368,9 +366,8 @@ class TransitionBoundMethod:
             self.lookup()
             self.prepare()
 
-        def prepare(self, *, check_conditions: bool = True) -> None:
-            if check_conditions:
-                self.check(self.transition.get_unmet_condition(self.parent._instance))
+        def prepare(self) -> None:
+            self.check(self.transition.get_unmet_condition(self.parent._instance))
             self.before_transition()
             if isinstance(self.transition.target, State.RETURN_VALUE):
                 self.target_state = DEFAULT
@@ -562,22 +559,23 @@ class _PersistentMethod(TransitionBoundMethod):
         return persistence.run(self, args, kwargs or {}, attempt)
 
     def retry(self, key: str, /, *args: Any, **kwargs: Any) -> Any:
-        """Authorize replay after checking receiver guarantees."""
+        """Repeat an authorized request, or return None if already completed."""
         return self._run(Attempt(key), args, kwargs)
 
-    def reconcile(self, key: str, name: str, result: Any) -> None:
-        """Checkpoint verified evidence. Retry to continue through the body."""
-        self._run(Attempt(key, result, name))
+    def reconcile(self, key: str) -> None:
+        """Commit a verified fixed target after assigning the business fields."""
+        self._run(Attempt(key, reconcile=True))
 
     def defer(self, key: str) -> None:
         """Park an unresolved attempt for manual review."""
         self._run(Attempt(key, defer=True))
 
-    def step(self, name: str, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
-        """Call fn(key, *args, **kwargs) or replay its JSON result."""
+    @property
+    def key(self) -> str:
+        """Claim one operation on first access, before sending its request."""
         persistence = self._state._persistence
         assert persistence is not None
-        return persistence.step(self, name, fn, args, kwargs)
+        return persistence.key(self)
 
 
 class TransitionDescriptor:
@@ -588,7 +586,6 @@ class TransitionDescriptor:
     def __init__(self, state: StateValue, func: TransitionFunction):  # noqa D102
         self._state = state
         self._func = func
-        self.revision = 1
         self._transitions: Dict[StateValue, Transition] = {}
 
     def __get__(
@@ -793,12 +790,8 @@ class State:
         conditions: Optional[List[Condition[T]]] = None,
         permission: Optional[Permission[T]] = DEFAULT,
         custom: Optional[Dict] = None,
-        *,
-        revision: int = 1,
     ) -> Any:
-        """Bump revision when changing effects, order or schemas."""
-        if type(revision) is not int or revision < 1:
-            raise ValueError("Expected a positive revision")
+        """Decorator to mark a method as a state transition."""
         if target is None:
             raise ValueError(
                 "target=None is ambiguous with 'no target'. Omit the target"
@@ -811,9 +804,6 @@ class State:
             else:
                 descriptor = TransitionDescriptor(self, func)
 
-            if descriptor._transitions and descriptor.revision != revision:
-                raise ValueError("Use one revision per method")
-            descriptor.revision = revision
             source_list = source
             if not isinstance(source, (list, tuple, set)):
                 source_list = [source]
