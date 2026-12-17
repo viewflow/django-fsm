@@ -155,8 +155,14 @@ the receiver's evidence.
 - If the outcome is unclear, call ``payment.charge.defer(key)``. Save the
   ``review`` write so an operator can investigate before another attempt.
 
-Reconciliation must leave the original state. Use ``defer(key)`` to keep
-an uncertain payment pending. A conflicting outcome for a completed key
+For a confirmed reminder declared as ``awaiting`` to ``awaiting`` or with
+no target, ``invoice.remind.reconcile(key)`` closes the operation and
+leaves the invoice awaiting payment. Save a field such as the next reminder
+date in the same write so the worker can distinguish the next delivery.
+
+An outcome selected through ``via``, ``RETURN_VALUE`` or ``GET_STATE`` must
+leave the original state. Use ``defer(key)`` for an uncertain outcome.
+A conflicting outcome for a completed key
 raises ``RecoveryConflict``. Store ``completed_via`` with the rest of
 ``StateData`` so a repeated decline can be recognized even if a nested
 transition changed the final state.
