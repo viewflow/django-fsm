@@ -355,6 +355,9 @@ class TransitionBoundMethod:
 
         def begin(self) -> None:
             self.lookup()
+            self.prepare()
+
+        def prepare(self) -> None:
             self.check(self.transition.get_unmet_condition(self.parent._instance))
             self.before_transition()
             if isinstance(self.transition.target, State.RETURN_VALUE):
@@ -423,9 +426,14 @@ class TransitionBoundMethod:
             _require_sync(self.finish(result), "an async transition")
 
         def finish(self, result: Any) -> Any:
+            self.resolve_result(result)
+            return self.notify_success()
+
+        def resolve_result(self, result: Any) -> None:
             if isinstance(self.transition.target, State.RETURN_VALUE):
                 self.apply_target(self.transition.resolve_return_value_target(result))
 
+        def notify_success(self) -> Any:
             return self.parent._state.transition_succeed(
                 self.parent._instance,
                 self.parent,
@@ -475,6 +483,12 @@ class TransitionBoundMethod:
         return persistence.step(self._instance, execution, name, fn, *args, **kwargs)
 
     def _current_transition(self) -> Optional[Transition]:
+        persistence = self._state._persistence
+        if persistence:
+            value, unfinished = persistence.inspect(self._instance)
+            if unfinished is not None and unfinished != self._func.__name__:
+                return None
+            return self._descriptor.get_transition(value)
         return self._descriptor.get_transition(self._state.get(self._instance))
 
     def can_proceed(self, check_conditions: bool = True) -> bool:
@@ -666,9 +680,13 @@ class StateDescriptor:
         ]
 
     def get_available_transitions(self, flow, state: State, user):
+        unfinished = None
+        if self._state._persistence:
+            _, unfinished = self._state._persistence.inspect(flow)
         return [
             transition
             for transition in self.get_outgoing_transitions(state)
+            if unfinished is None or transition.slug == unfinished
             if transition.conditions_met(flow)
             if transition.has_perm(flow, user)
         ]
@@ -707,10 +725,7 @@ class State:
     def get(self, instance: object) -> Any:
         """Get the state from the underline class instance."""
         if self._persistence:
-            execution = self._persistence.current(instance)
-            return (
-                execution.value if execution else self._persistence.read(instance).value
-            )
+            return self._persistence.inspect(instance)[0]
         if self._getter:
             value = _require_sync(self._getter(instance), "a synchronous state getter")
             if self._default is not None:

@@ -50,6 +50,7 @@ class Execution:
         self.value = record.value
         self.record = record
         self.methods: list[Any] = []
+        self.notifications: list[Callable[[], Any]] = []
         self.writing = False
         self.failed = False
 
@@ -65,15 +66,24 @@ class Persistence:
         self.lock = Lock()
 
     def current(self, obj: Any) -> Execution | None:
-        try:
+        with self.lock:
+            if id(obj) not in self.active:
+                return None
             execution = self.active[id(obj)]
-        except KeyError:
-            return None
         if execution is None:
             raise RuntimeError("Cannot reenter a state getter")
         if execution.owner != get_ident():
             raise RuntimeError("Another thread is executing this state")
         return execution
+
+    def inspect(self, obj: Any) -> tuple[Any, str | None]:
+        """Return the live state and any restriction on a new outer call."""
+        execution = self.current(obj)
+        if execution is not None:
+            # Nested calls belong to the outer invocation.
+            return execution.value, None
+        record = self.read(obj)
+        return record.value, record.transition
 
     def read(self, obj: Any) -> StateData:
         from .base import _require_sync
@@ -127,7 +137,7 @@ class Persistence:
         return key
 
     def run(self, method: TransitionBoundMethod, args: Any, kwargs: Any) -> Any:
-        from .base import TransitionNotAllowed
+        from .base import TransitionNotAllowed, _require_sync
 
         obj = method._instance
         execution = self.current(obj)
@@ -139,34 +149,31 @@ class Persistence:
                 self.active[id(obj)] = None
             try:
                 execution = Execution(self.read(obj), method._func.__name__)
-                self.active[id(obj)] = execution
+                with self.lock:
+                    self.active[id(obj)] = execution
             except BaseException:
-                del self.active[id(obj)]
+                with self.lock:
+                    del self.active[id(obj)]
                 raise
         elif not execution.methods or execution.writing or execution.failed:
             raise RuntimeError("Cannot nest a transition outside the active method")
 
         source = execution.value
+        mark = len(execution.notifications)
         try:
             wrapper = method.Wrapper(method, args, kwargs)
-            wrapper.begin()
-            if outer:
-                record = execution.record
-                if (
-                    record.transition is not None
-                    and record.transition != execution.transition
-                ):
-                    raise TransitionNotAllowed(
-                        f"Unfinished transition: {record.transition}"
-                    )
-                if record.transition is not None:
-                    # Resume only after a new conditional write. A fresh call
-                    # can finish in one write if it performs no durable effects.
-                    self.claim(obj, execution)
+            wrapper.lookup()
+            unfinished = execution.record.transition if outer else None
+            if unfinished is not None and unfinished != execution.transition:
+                raise TransitionNotAllowed(f"Unfinished transition: {unfinished}")
+            wrapper.prepare()
+            if unfinished is not None:
+                self.claim(obj, execution)
             execution.methods.append(method._descriptor)
             try:
                 result = method.original(*args, **kwargs)
-                wrapper.commit(result)
+                wrapper.resolve_result(result)
+                execution.notifications.append(wrapper.notify_success)
             finally:
                 execution.methods.pop()
             if outer:
@@ -179,13 +186,21 @@ class Persistence:
                     key=None,
                     checkpoints={},
                 )
-            return result
         except BaseException:
+            del execution.notifications[mark:]
             execution.value = source
             raise
         finally:
             if outer:
-                del self.active[id(obj)]
+                with self.lock:
+                    del self.active[id(obj)]
+
+        # The write is committed. Hooks observe the finished record and
+        # cannot roll it back, even if a notification raises.
+        if outer:
+            for notify in execution.notifications:
+                _require_sync(notify(), "a synchronous success hook")
+        return result
 
     def step(
         self,
