@@ -2,9 +2,6 @@
 
 https://github.com/viewflow/django-fsm/pull/313#issuecomment-7806096544
 
-Red tests mark gaps that are still open. Two of them call a proposed API,
-release(key) and reconcile(key, target). Change the helpers in
-OpenQuestions if a different API lands. Green tests guard fixed findings.
 """
 
 from contextlib import closing
@@ -17,7 +14,14 @@ import tempfile
 import threading
 import unittest
 
-from django_fsm import State, StateData, TransitionNotAllowed
+from django_fsm import (
+    State,
+    StateData,
+    TransitionNotAllowed,
+    InvalidTargetState,
+    RecoveryConflict,
+    TransitionConditionsUnmet,
+)
 from examples.durable_payment import Payment as StoredPayment, worker
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +44,9 @@ def build(target="paid"):
         def __init__(self, value="pending"):
             self.record = StateData(value)
             self.receipt = None
+            self.events = []
+            self.allow_failure = True
+            self.reject = False
 
         @state.getter()
         def read(self):
@@ -51,7 +58,15 @@ def build(target="paid"):
 
         @state.persist()
         def save(self, write):
-            pass
+            if self.reject:
+                raise LookupError("stale")
+            self.events.append(
+                (write.phase, write.transition, self.record.value, self.record.key)
+            )
+
+        @state.on_success()
+        def notify(self, method, source, target):
+            self.events.append(("success", source, target))
 
         @state.transition(source="pending", target=target)
         def charge(self, provider):
@@ -63,9 +78,15 @@ def build(target="paid"):
                 raise Declined
             return "failed"
 
-        @state.transition(source="pending", target="failed")
+        @state.transition(
+            source="pending", target="failed", conditions=[lambda p: p.allow_failure]
+        )
         def fail(self):
-            pass
+            self.events.append("fail")
+
+        @state.transition(source="pending", target="cancelled")
+        def other_effect(self):
+            _ = self.other_effect.key
 
     return Payment
 
@@ -78,20 +99,7 @@ def lost(key, amount):
     raise TimeoutError
 
 
-class OpenQuestions(unittest.TestCase):
-    def release(self, payment, key):
-        """Proposed: drop a claim when the app knows no effect happened."""
-        if not hasattr(payment.charge, "release"):
-            self.fail("no way to leave pending after a final failure")
-        payment.charge.release(key)
-
-    def reconcile_to(self, payment, key, target):
-        """Proposed: commit a verified target of a RETURN_VALUE transition."""
-        try:
-            payment.charge.reconcile(key, target)
-        except TypeError as error:
-            self.fail(f"cannot reconcile a RETURN_VALUE transition: {error}")
-
+class VerifiedOutcomes(unittest.TestCase):
     def test_final_decline_can_leave_pending(self):
         """Review item 1: a fixed target leaves no exit after a decline."""
         payment = build()()
@@ -100,8 +108,18 @@ class OpenQuestions(unittest.TestCase):
         key = payment.record.key
         with self.assertRaises(TransitionNotAllowed):
             payment.fail()  # blocked while the claim is active, as intended
-        self.release(payment, key)
-        payment.fail()
+        payment.events.clear()
+        payment.charge.reconcile(key, via=payment.fail)
+        payment.charge.reconcile(key, via=payment.fail)
+        payment.charge.retry(key, self.fail)
+        self.assertEqual(
+            payment.events,
+            [
+                "fail",
+                ("complete", "fail", "failed", None),
+                ("success", "pending", "failed"),
+            ],
+        )
         self.assertEqual(payment.state, "failed")
         self.assertIsNone(payment.record.key)
 
@@ -111,9 +129,65 @@ class OpenQuestions(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             payment.charge(lost)
         payment.receipt = "r1"  # the operator verified the charge
-        self.reconcile_to(payment, payment.record.key, "paid")
+        payment.charge.reconcile(payment.record.key, "paid")
         self.assertEqual(payment.state, "paid")
         self.assertIsNone(payment.record.key)
+
+    def test_failed_resolution_never_unlocks_pending(self):
+        p = build()()
+        with self.assertRaises(Declined):
+            p.charge(declined)
+        key = p.record.key
+        p.charge.defer(key)
+        before = p.record
+        p.allow_failure = False
+        with self.assertRaises(TransitionConditionsUnmet):
+            p.charge.reconcile(key, via=p.fail)
+        p.allow_failure = True
+        p.reject = True
+        with self.assertRaises(LookupError):
+            p.charge.reconcile(key, via=p.fail)
+        self.assertEqual(p.record, before)
+        self.assertEqual(p.state, "pending")
+        self.assertFalse(p.charge.can_proceed())
+        p.reject = False
+        p.charge.reconcile(key, via=p.fail)
+        self.assertFalse(p.record.requires_review)
+        self.assertEqual(p.state, "failed")
+
+    def test_fixed_target_cannot_be_overridden(self):
+        p = build()()
+        with self.assertRaises(TimeoutError):
+            p.charge(lost)
+        key = p.record.key
+        for params in (
+            dict(target="failed"),
+            dict(via=p.charge),
+            dict(via=build()().fail),
+            dict(via=p.fail, target="failed"),
+            dict(via=p.other_effect),
+        ):
+            with self.subTest(params=params), self.assertRaises(TransitionNotAllowed):
+                p.charge.reconcile(key, **params)
+            self.assertEqual(p.record.key, key)
+        with self.assertRaises(RecoveryConflict):
+            p.charge.reconcile("wrong", via=p.fail)
+        self.assertEqual(p.events, [("claim", "charge", "pending", key)])
+
+    def test_return_value_checks_the_declared_targets(self):
+        p = build(State.RETURN_VALUE("paid", "failed"))()
+        with self.assertRaises(TimeoutError):
+            p.charge(lost)
+        key = p.record.key
+        with self.assertRaises(RecoveryConflict):
+            p.charge.reconcile(key)
+        with self.assertRaises(InvalidTargetState):
+            p.charge.reconcile(key, "cancelled")
+        self.assertEqual(p.record.key, key)
+        p.charge.reconcile(key, "failed")
+        self.assertEqual(p.state, "failed")
+        with self.assertRaises(RecoveryConflict):
+            p.charge.reconcile(key, "paid")
 
 
 class Threads(unittest.TestCase):
@@ -136,6 +210,11 @@ class Threads(unittest.TestCase):
             except RuntimeError as error:
                 self.fail(f"reading the state raised: {error}")
             self.assertEqual(state, "pending")
+            self.assertFalse(payment.charge.can_proceed())
+            with self.assertRaises(RuntimeError):
+                payment.charge(self.fail)
+            with self.assertRaises(RuntimeError):
+                _ = payment.charge.key
         finally:
             done.set()
             thread.join(5)
@@ -168,20 +247,19 @@ class Worker(unittest.TestCase):
         return StoredPayment(db, *row)
 
     def test_one_failing_payment_does_not_stop_the_others(self):
-        """Review item 8: the worker catches only Conflict."""
+        """A provider outage must leave the failed operation recoverable."""
 
         def provider(key, amount):
             if amount == 1250:
                 raise ConnectionError
             return "r2"
 
-        try:
+        with self.assertLogs("examples.durable_payment", level="WARNING"):
             worker(self.path, provider)
-        except ConnectionError:
-            pass
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(self.load(db, 2).state, "paid")
             self.assertEqual(self.load(db, 1).state, "pending")
+            self.assertTrue(self.load(db, 1).record.key)
 
 
 class Packaging(unittest.TestCase):
