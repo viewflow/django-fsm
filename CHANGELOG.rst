@@ -1,6 +1,14 @@
 Changelog
 =========
 
+django-fsm 5.1.1 2026-12-18
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Restore the original state when a synchronous ``@state.on_success()``
+  hook raises, including for ``RETURN_VALUE`` targets (#312). The original
+  exception propagates and the transition can be retried. Only the FSM
+  state is restored. Other side effects of the transition remain.
+
 django-fsm 5.1.0 2026-12-16
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
