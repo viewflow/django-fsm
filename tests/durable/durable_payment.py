@@ -70,7 +70,7 @@ class Payment:
                        receipt=CASE WHEN ? THEN ? ELSE receipt END
                    WHERE id=? AND version=? AND state=? AND active_key IS ?
                      AND (state='new' OR amount IS ?)
-                     AND (receipt IS NULL OR receipt IS ?)""",
+                     AND (receipt IS ? OR (state='pending' AND receipt IS NULL))""",
                 (
                     json.dumps(asdict(current)),
                     current.version,
@@ -87,6 +87,8 @@ class Payment:
                     previous.value,
                     previous.key,
                     self.amount,
+                    # A pending row has no receipt yet. Past it, the stored
+                    # receipt is frozen, even when it is missing.
                     self.receipt,
                 ),
             )
@@ -100,8 +102,12 @@ class Payment:
 
     @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.PAID)
     def charge(self, provider):
-        self.receipt = provider(self.charge.key, self.amount)
-        return self.receipt
+        receipt = provider(self.charge.key, self.amount)
+        if not isinstance(receipt, str) or not receipt.strip():
+            # Keep the claim open. Reconcile once a receipt is verified.
+            raise ProviderError("The provider returned no receipt")
+        self.receipt = receipt
+        return receipt
 
     @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.FAILED)
     def fail(self):

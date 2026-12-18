@@ -9,6 +9,13 @@ from django.db import models, transaction
 from django_fsm import ConcurrentTransition, RecoveryConflict, State, StateData
 
 
+def reference(value):
+    """Commit only a usable provider reference. Otherwise the claim stays open."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("The provider returned no reference")
+    return value
+
+
 class Operation(models.Model):
     """Map StateData to searchable columns and a small JSON identity."""
 
@@ -97,7 +104,7 @@ class Order(Operation):
             type(n) is not int or n <= 0 for n in self.shares.values()
         ):
             raise ValueError("Expected positive seller allocations")
-        self.charge_id = stripe.capture(self.capture.key, **self.inputs())
+        self.charge_id = reference(stripe.capture(self.capture.key, **self.inputs()))
 
     def verify(self, stripe):
         """Apply an already confirmed capture without sending it again."""
@@ -109,7 +116,7 @@ class Order(Operation):
             or not record.key
         ):
             raise RecoveryConflict("No authorized capture to verify")
-        self.charge_id = stripe.capture.lookup(record.key, self.inputs())
+        self.charge_id = reference(stripe.capture.lookup(record.key, self.inputs()))
         self.capture.reconcile(record.key)
 
     @fsm.transition(source=Status.PAID, target=Status.SETTLING)
@@ -191,11 +198,13 @@ class Payout(Operation):
 
     @fsm.transition(source=Status.PENDING, target=Status.TRANSFERRED)
     def transfer(self, stripe):
-        self.transfer_id = stripe.transfer(
-            self.transfer.key,
-            seller=self.seller,
-            amount=self.amount,
-            charge_id=self.order.charge_id,
+        self.transfer_id = reference(
+            stripe.transfer(
+                self.transfer.key,
+                seller=self.seller,
+                amount=self.amount,
+                charge_id=self.order.charge_id,
+            )
         )
 
     def verify(self, stripe):
@@ -209,11 +218,15 @@ class Payout(Operation):
         ):
             raise RecoveryConflict("No pending transfer to verify")
         self.validate_inputs()
-        self.transfer_id = stripe.transfer.lookup(
-            record.key,
-            dict(
-                seller=self.seller, amount=self.amount, charge_id=self.order.charge_id
-            ),
+        self.transfer_id = reference(
+            stripe.transfer.lookup(
+                record.key,
+                dict(
+                    seller=self.seller,
+                    amount=self.amount,
+                    charge_id=self.order.charge_id,
+                ),
+            )
         )
         self.transfer.reconcile(record.key)
 

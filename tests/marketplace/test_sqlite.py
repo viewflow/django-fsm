@@ -55,6 +55,54 @@ class Marketplace(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 17)
 
+    def empty_reference(self, endpoint):
+        """An adapter bug: the effect happens, the reference is empty."""
+        from types import SimpleNamespace
+
+        def call(key, **params):
+            endpoint(key, **params)
+            return ""
+
+        call.lookup = lambda key, params: ""
+        return SimpleNamespace(capture=call, transfer=call)
+
+    def test_empty_charge_reference_keeps_the_capture_open(self):
+        broken = self.empty_reference(self.bank.capture)
+        with self.assertRaises(ValueError):
+            self.order.capture(broken)
+        order = self.Order.objects.get(pk=self.order.pk)
+        self.assertEqual((order.state, order.charge_id), ("authorized", ""))
+        key = order.read().key
+        self.assertTrue(key)
+        with self.assertRaises(ValueError):
+            order.verify(broken)
+        order = self.Order.objects.get(pk=self.order.pk)
+        self.assertEqual((order.state, order.read().key), ("authorized", key))
+        order.verify(self.bank)
+        order = self.Order.objects.get(pk=self.order.pk)
+        self.assertEqual((order.state, order.charge_id), ("paid", "ch_pi_1"))
+        self.assertEqual(self.bank.calls(), 1)
+
+    def test_empty_transfer_reference_keeps_the_payout_open(self):
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        payout = self.order.payouts.order_by("seller").first()
+        broken = self.empty_reference(self.bank.transfer)
+        with self.assertRaises(ValueError):
+            payout.transfer(broken)
+        payout = self.order.payouts.get(pk=payout.pk)
+        self.assertEqual((payout.state, payout.transfer_id), ("pending", ""))
+        key = payout.read().key
+        self.assertTrue(key)
+        with self.assertRaises(ValueError):
+            payout.verify(broken)
+        payout = self.order.payouts.get(pk=payout.pk)
+        self.assertEqual((payout.state, payout.read().key), ("pending", key))
+        payout.verify(self.bank)
+        payout = self.order.payouts.get(pk=payout.pk)
+        self.assertEqual((payout.state, payout.transfer_id), ("transferred", "tr_" + key))
+        self.assertEqual(self.bank.calls(payout.seller), 1)
+
     def test_order_and_payout_restore_their_own_status(self):
         self.order.capture(self.bank)
         self.order.prepare_payouts()

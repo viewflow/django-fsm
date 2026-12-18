@@ -7,7 +7,12 @@ import sqlite3
 
 from django_fsm import RecoveryConflict, RecoveryRequired, StateData
 from tests.durable.payment_recovery import discover, load, recover
-from tests.durable.durable_payment import Conflict, PaymentStatus, worker
+from tests.durable.durable_payment import (
+    Conflict,
+    PaymentStatus,
+    ProviderError,
+    worker,
+)
 
 from .database import PaymentDatabase
 
@@ -21,6 +26,38 @@ class SQLiteTests(PaymentDatabase):
         self.assertIs(self.load().state, PaymentStatus.PENDING)
         state, record = self.db.execute("SELECT state, record FROM payments").fetchone()
         self.assertEqual((state, json.loads(record)["value"]), ("pending", "pending"))
+
+    def test_missing_receipt_keeps_the_charge_open(self):
+        self.load().request(1250)
+        with self.assertRaises(ProviderError):
+            self.load().charge(lambda key, amount: None)
+        key = self.load().record.key
+        self.assertTrue(key)
+        with self.assertRaises(ProviderError):
+            self.load().charge.retry(key, lambda key, amount: "")
+        p = self.load()
+        self.assertEqual((p.state, p.record.key, p.receipt), ("pending", key, None))
+        p.charge.retry(key, lambda key, amount: "r1")
+        self.assertEqual((self.load().state, self.load().receipt), ("paid", "r1"))
+
+    def test_paid_row_without_receipt_still_freezes_it(self):
+        from tests.durable.payment_flow import Payment as FlowPayment
+
+        paid = StateData("paid", 3)
+        with self.db:
+            self.db.execute(
+                "UPDATE payments SET record=?, version=3, state='paid', amount=1250",
+                (json.dumps(asdict(paid)),),
+            )
+        row = self.db.execute(
+            "SELECT id, record, amount, receipt FROM payments"
+        ).fetchone()
+        payment = FlowPayment(self.db, *row)
+        payment.receipt = "forged"
+        delivered = []
+        with self.assertRaises(Conflict):
+            payment.notify(lambda key, receipt: delivered.append(receipt))
+        self.assertEqual(delivered, [])
 
     def test_request_rollback(self):
         self.db.execute("""CREATE TRIGGER fail BEFORE UPDATE ON payments
