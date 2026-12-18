@@ -9,11 +9,11 @@ cp "$spec"/*.tla "$spec"/*.cfg "$work/"
 cd "$work"
 
 tlc() {
-    java -Xmx1g -jar "$jar" -workers 2 -config "$1.cfg" durable.tla > "$1.log" 2>&1
+    java -Xmx1g -jar "$jar" -workers "$2" -config "$1.cfg" durable.tla > "$1.log" 2>&1
 }
 
 for config in dedup no-dedup; do
-    if ! tlc "$config"; then
+    if ! tlc "$config" 2; then
         cat "$config.log"
         echo "FAIL: $config"
         exit 1
@@ -21,14 +21,19 @@ for config in dedup no-dedup; do
     echo "ok: $config, $(grep -o '[0-9,]* distinct states found' "$config.log" | tail -1)"
 done
 
-# Negative controls must find their counterexample.
-for pair in unsafe:'Invariant AtMostOneEffect is violated' nocas:'Action property FreshWrites is violated'; do
-    config=${pair%%:*}
-    expected=${pair#*:}
-    if tlc "$config" || ! grep -q "$expected" "$config.log"; then
+# Use one worker so competing violations cannot race to report first.
+expect_violation() {
+    config=$1
+    expected="$2 is violated"
+    if tlc "$config" 1 || ! grep -Fq "$expected" "$config.log"; then
         cat "$config.log"
         echo "FAIL: $config should report: $expected"
         exit 1
     fi
     echo "ok: $config reports: $expected"
-done
+}
+
+expect_violation unsafe 'Invariant AtMostOneEffect'
+expect_violation live-sender 'Invariant AtMostOneEffect'
+expect_violation unsafe-reconcile 'Action property ValidCompletion'
+expect_violation nocas 'Action property FreshWrites'

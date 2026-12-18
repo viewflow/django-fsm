@@ -1,7 +1,8 @@
 ---------------------------- MODULE durable ----------------------------
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Deduplicate, UnsafeRetry, CheckVersion, MaxKeys, MaxRetries
+CONSTANTS Deduplicate, Fault, MaxKeys, MaxRetries, MaxLocal
+ASSUME Fault \in {"none", "no-version", "in-flight", "live-sender", "no-evidence"}
 
 Workers == {1, 2}
 Methods == {"charge", "decide", "remind"}
@@ -17,18 +18,18 @@ Idle == Worker("idle", IdleRow("pending", 0))
 
 \* Keys index a bounded history. Only row is stored by the application.
 \* ops tracks provider evidence and ghost counters for the invariants.
-VARIABLES row, workers, requests, ops
-vars == <<row, workers, requests, ops>>
+VARIABLES row, workers, requests, ops, localWrites
+vars == <<row, workers, requests, ops, localWrites>>
 
 Init ==
     /\ row = IdleRow("pending", 0)
     /\ workers = [w \in Workers |-> Idle]
     /\ requests = {}
     /\ ops = <<>>
+    /\ localWrites = 0
 
-\* CheckVersion = FALSE drops the version from the conditional write.
 Matches(s) ==
-    /\ CheckVersion => s.version = row.version
+    /\ Fault # "no-version" => s.version = row.version
     /\ s.value = row.value
     /\ s.key = row.key
 
@@ -36,12 +37,25 @@ Matches(s) ==
 Load(w) ==
     /\ workers[w] # Worker("loaded", row)
     /\ workers' = [workers EXCEPT ![w] = Worker("loaded", row)]
-    /\ UNCHANGED <<row, requests, ops>>
+    /\ UNCHANGED <<row, requests, ops, localWrites>>
 
 Crash(w) ==
     /\ workers[w] # Idle
     /\ workers' = [workers EXCEPT ![w] = Idle]
-    /\ UNCHANGED <<row, requests, ops>>
+    /\ UNCHANGED <<row, requests, ops, localWrites>>
+
+\* Cancel and reopen can return the row to pending with a newer version.
+\* Bound local writes independently of the number of external operations.
+Local(w) ==
+    LET s == workers[w].snapshot IN
+    /\ workers[w].phase = "loaded" /\ localWrites < MaxLocal
+    /\ s.key = 0 /\ s.value \in {"pending", "cancelled"}
+    /\ Matches(s)
+    /\ row' = IdleRow(IF s.value = "pending" THEN "cancelled" ELSE "pending",
+                      s.version + 1)
+    /\ localWrites' = localWrites + 1
+    /\ workers' = [workers EXCEPT ![w] = Idle]
+    /\ UNCHANGED <<requests, ops>>
 
 Claim(w, method) ==
     LET s == workers[w].snapshot IN
@@ -53,30 +67,31 @@ Claim(w, method) ==
     /\ ops' = Append(ops, [method |-> method, result |-> "", closed |-> FALSE,
                            versions |-> {row'.version}, sends |-> 0, effects |-> 0])
     /\ workers' = [workers EXCEPT ![w] = Worker("ready", row')]
-    /\ UNCHANGED requests
+    /\ UNCHANGED <<requests, localWrites>>
 
 NoLiveSender(k) ==
     \A w \in Workers : workers[w].phase = "ready" => workers[w].snapshot.key # k
 
-\* The application needs external proof that even a delayed request cannot
-\* take effect. UnsafeRetry omits the last check for the negative control.
-SafeAbsence(k) ==
-    /\ ops[k].result = ""
-    /\ NoLiveSender(k)
-    /\ \A r \in requests : r.key # k
+InFlight(k) == \E r \in requests : r.key = k
+
+\* Without deduplication the application must rule out both a paused
+\* sender and an earlier request still on its way to the provider.
+MayRetry(k) ==
+    \/ Deduplicate
+    \/ /\ ops[k].result = ""
+       /\ Fault = "live-sender" \/ NoLiveSender(k)
+       /\ Fault = "in-flight" \/ ~InFlight(k)
 
 Renew(w, k) ==
     LET s == workers[w].snapshot IN
     /\ workers[w].phase = "loaded" /\ k = s.key
     /\ Cardinality(ops[k].versions) < 1 + MaxRetries
-    /\ \/ Deduplicate
-       \/ SafeAbsence(k)
-       \/ UnsafeRetry /\ NoLiveSender(k) /\ ops[k].result = ""
+    /\ MayRetry(k)
     /\ Matches(s)
     /\ row' = [s EXCEPT !.version = @ + 1]
     /\ ops' = [ops EXCEPT ![k].versions = @ \cup {row'.version}]
     /\ workers' = [workers EXCEPT ![w] = Worker("ready", row')]
-    /\ UNCHANGED requests
+    /\ UNCHANGED <<requests, localWrites>>
 
 \* No new read before I/O. Another worker may already have advanced row.
 Send(w) ==
@@ -85,7 +100,7 @@ Send(w) ==
     /\ requests' = requests \cup {s}
     /\ ops' = [ops EXCEPT ![s.key].sends = @ + 1]
     /\ workers' = [workers EXCEPT ![w].phase = "waiting"]
-    /\ UNCHANGED row
+    /\ UNCHANGED <<row, localWrites>>
 
 \* Each request carries its claim version, so two sends of one key can
 \* be in flight together. Delivery survives a crash of the sender.
@@ -99,7 +114,7 @@ Deliver ==
             /\ ops' = [ops EXCEPT ![k].result = result,
                      ![k].effects = IF result = "failed" \/ (Deduplicate /\ op.result # "")
                                     THEN @ ELSE @ + 1]
-    /\ UNCHANGED <<row, workers>>
+    /\ UNCHANGED <<row, workers, localWrites>>
 
 \* A fixed charge that was declined needs recovery via fail(). That local
 \* alternative may also nest close() before the single completion write.
@@ -112,13 +127,18 @@ Finish(w, k, recovery) ==
     LET s == workers[w].snapshot IN
     /\ IF recovery THEN workers[w].phase = "loaded"
                    ELSE workers[w].phase = "waiting" /\ s \notin requests
-    /\ k # 0 /\ k = s.key /\ ops[k].result # ""
+    /\ k # 0 /\ k = s.key
     /\ Matches(s)
-    /\ \E target \in Targets(s, ops[k].result, recovery) :
-        row' = IdleRow(target, s.version + 1)
+    /\ IF ops[k].result # ""
+       THEN \E target \in Targets(s, ops[k].result, recovery) :
+                row' = IdleRow(target, s.version + 1)
+       ELSE \* Mistake a missing response for a definitive decline.
+            /\ Fault = "no-evidence" /\ recovery
+            /\ s.transition = "charge" /\ InFlight(k)
+            /\ row' = IdleRow("failed", s.version + 1)
     /\ ops' = [ops EXCEPT ![k].closed = TRUE]
     /\ workers' = [workers EXCEPT ![w] = Idle]
-    /\ UNCHANGED requests
+    /\ UNCHANGED <<requests, localWrites>>
 
 \* An operator can supply any previously issued key, including a closed one.
 Retry(w) == \E k \in DOMAIN ops : Renew(w, k)
@@ -127,7 +147,7 @@ Reconcile(w) == \E k \in DOMAIN ops : Finish(w, k, TRUE)
 Next ==
     \/ Deliver
     \/ \E w \in Workers :
-        \/ Load(w) \/ Crash(w) \/ Send(w) \/ Retry(w)
+        \/ Load(w) \/ Crash(w) \/ Local(w) \/ Send(w) \/ Retry(w)
         \/ \E method \in Methods : Claim(w, method)
         \/ Finish(w, workers[w].snapshot.key, FALSE) \/ Reconcile(w)
 
@@ -163,7 +183,10 @@ ClosedKeysStayClosed == [][\A k \in DOMAIN ops : ops[k].closed =>
     ]_vars
 
 ValidCompletion == [][
-    /\ row'.value # row.value => (row.key # 0 /\ row'.key = 0)
+    /\ (row.key = 0 /\ row'.key = 0 /\ row' # row) =>
+        /\ <<row.value, row'.value>> \in {<<"pending", "cancelled">>, <<"cancelled", "pending">>}
+        /\ UNCHANGED <<ops, requests>>
+    /\ row'.key # 0 => row'.value = row.value
     /\ (row.key # 0 /\ row'.key = 0) =>
         LET result == ops[row.key].result IN
         /\ result \in Outcomes(row.transition)

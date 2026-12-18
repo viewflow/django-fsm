@@ -162,8 +162,16 @@ for example after the original process exits. Expiry of a worker lease
 alone says nothing about the provider's outcome.
 
 Reload the row and read ``key = payment.record.key``. With an active key a
-direct call raises ``RecoveryRequired``. Choose a recovery action based on
-the receiver's evidence.
+direct call raises ``RecoveryRequired``. Use this stored key to identify the
+operation when calling ``retry`` or ``reconcile``.
+
+Inside ``charge()``, always read ``self.charge.key`` before sending the request,
+including on retry. The first read in each attempt calls the setter to claim
+or renew the key. Reading ``self.record.key`` skips that conditional write.
+If a retry never reads ``self.charge.key``, the library detects the omission
+only after the method returns, when the request may already have been sent.
+
+Choose a recovery action based on the receiver's evidence.
 
 - Call ``payment.charge.retry(key, provider)`` only if the receiver still
   deduplicates that key or you have proved no attempt succeeded or can still
@@ -172,7 +180,8 @@ the receiver's evidence.
   and recipient. Assign ``payment.receipt`` and call
   ``payment.charge.reconcile(key)``. This commits a fixed target without
   running the body or rechecking admission conditions.
-- For a definitive decline, call
+- A missing lookup result can mean the request is still in flight. Only
+  for a definitive decline, call
   ``payment.charge.reconcile(key, via=payment.fail)``. Its conditions and
   method run before a single write records the failure and clears the claim.
   The method must take no additional arguments and perform no external work.
