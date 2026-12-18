@@ -35,6 +35,7 @@ async def _await_if_needed(value: Any) -> Any:
 
 def _is_async_or_generator(func: Any) -> bool:
     """A call that returns before running the body: awaitable or generator."""
+    func = inspect.unwrap(func)
     return (
         inspect.iscoroutinefunction(func)
         or inspect.isasyncgenfunction(func)
@@ -54,6 +55,9 @@ def _require_sync(value: Any, advice: str) -> Any:
         if inspect.iscoroutine(value):
             value.close()
         raise TypeError(f"Unexpected awaitable. Use {advice}.")
+    if inspect.isgenerator(value) or inspect.isasyncgen(value):
+        # A generator returns before running its body.
+        raise TypeError("Unexpected generator. Use a plain function.")
     return value
 
 
@@ -204,7 +208,10 @@ class Transition:
         the first falsy result, same as :meth:`conditions_met`.
         """
         for condition in self._conditions(instance):
-            result = _truth(_require_sync(condition(instance), "acan_proceed()"))
+            result = _require_sync(
+                condition(instance),
+                "a synchronous condition, or acan_proceed() on an ordinary State",
+            )
             if not result:
                 return condition, result
         return None
@@ -242,22 +249,25 @@ class Transition:
                 target.func(instance, *args, **kwargs),
                 "a synchronous resolver or an async transition on an ordinary State",
             )
-            self._check_allowed(resolved, target.states)
-            return resolved
+            return self._check_allowed(resolved, target.states)
         return target
 
     def resolve_return_value_target(self, result: Any) -> StateValue:
         """Resolve a ``State.RETURN_VALUE`` target from the method's return value."""
         target = self.target
         assert isinstance(target, State.RETURN_VALUE)
-        self._check_allowed(result, target.allowed_states)
-        return result
+        return self._check_allowed(result, target.allowed_states)
 
     def _check_allowed(
         self, value: StateValue, allowed_states: Iterable[StateValue]
-    ) -> None:
-        if allowed_states and value not in allowed_states:
-            raise InvalidTargetState(self, value, allowed_states)
+    ) -> StateValue:
+        """Return the declared state equal to value, so text becomes the enum member."""
+        if not allowed_states:
+            return value
+        for state in allowed_states:
+            if state == value:
+                return state
+        raise InvalidTargetState(self, value, allowed_states)
 
     def declared_targets(self) -> List[StateValue]:
         """Concrete states this transition can be known to lead to ahead of a call.
@@ -410,8 +420,9 @@ class TransitionBoundMethod:
                     resolved = await _await_if_needed(
                         target.func(instance, *self.caller_args, **self.caller_kwargs)
                     )
-                    self.transition._check_allowed(resolved, target.states)
-                    self.apply_target(resolved)
+                    self.apply_target(
+                        self.transition._check_allowed(resolved, target.states)
+                    )
                 elif not isinstance(target, State.RETURN_VALUE):
                     self.apply_target(target)
 
@@ -869,6 +880,8 @@ class State:
 
         def _wrapper(func: Any) -> Any:
             if isinstance(func, TransitionDescriptor):
+                if func._state is not self:
+                    raise ValueError("Stacked transitions must use the same State")
                 descriptor = func
             else:
                 self._check_transition(func)

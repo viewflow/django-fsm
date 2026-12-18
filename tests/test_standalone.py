@@ -283,9 +283,6 @@ class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(flow.inspect(), "done")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class TransitionKeywordNames(unittest.TestCase):
     """Caller keyword arguments may reuse the success hook's parameter names."""
@@ -331,3 +328,7 @@ class TransitionKeywordNames(unittest.TestCase):
                 )
             ],
         )
+
+
+if __name__ == "__main__":
+    unittest.main()

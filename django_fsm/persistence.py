@@ -56,6 +56,9 @@ class Execution:
         self.resolving = False
         # Conditions and target resolvers run while preparing a transition.
         self.preparing = False
+        # reconcile cannot replay nested state changes, so an execution
+        # either claims an external effect or runs nested transitions.
+        self.nested = False
         self.notifications: list[Callable[[], Any]] = []
         self.writing = self.failed = self.claimed = False
 
@@ -156,6 +159,10 @@ class Persistence:
             )
         if method._descriptor is not run.descriptor:
             raise RuntimeError("Key belongs to a different transition")
+        if run.nested:
+            raise TransitionNotAllowed(
+                "An external effect cannot follow nested transitions"
+            )
         if not run.claimed:
             self.write(
                 obj,
@@ -194,10 +201,11 @@ class Persistence:
                 raise RecoveryConflict(
                     f"A verified {type(target).__name__} target is required"
                 )
-            wrapper.transition._check_allowed(
-                attempt.target, wrapper.transition.declared_targets()
+            wrapper.apply_target(
+                wrapper.transition._check_allowed(
+                    attempt.target, wrapper.transition.declared_targets()
+                )
             )
-            wrapper.apply_target(attempt.target)
         elif attempt.target is not DEFAULT:
             raise RecoveryConflict("A fixed target cannot be overridden")
         else:
@@ -243,6 +251,12 @@ class Persistence:
             )
         elif not execution.depth or execution.writing or execution.failed:
             raise RuntimeError("Cannot nest a transition outside the active method")
+        elif execution.claimed:
+            raise TransitionNotAllowed(
+                "A transition with an external effect cannot run nested transitions"
+            )
+        else:
+            execution.nested = True
 
         if (
             not outer
@@ -263,7 +277,9 @@ class Persistence:
                     raise RecoveryConflict("Unknown operation or transition")
                 self._validate_via(method, attempt)
             wrapper = method.Wrapper(method, args, kwargs)
-            wrapper.lookup()
+            if not (attempt and attempt.via):
+                # via replaces the interrupted method, whose sources may differ.
+                wrapper.lookup()
             if outer and record.transition and not attempt:
                 if record.transition != execution.transition:
                     raise TransitionNotAllowed(
@@ -316,6 +332,13 @@ class Persistence:
                 with self.lock:
                     del self.active[id(obj)]
         if outer:
+            # Everything is committed. Run every hook, then report the first error.
+            errors = []
             for notify in execution.notifications:
-                _require_sync(notify(), "a synchronous success hook")
+                try:
+                    _require_sync(notify(), "a synchronous success hook")
+                except Exception as error:
+                    errors.append(error)
+            if errors:
+                raise errors[0]
         return result

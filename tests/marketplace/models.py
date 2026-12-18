@@ -278,4 +278,4 @@ def process_order(order, stripe):
         try:
             order.complete()
         except ConcurrentTransition:
-            pass  # Another worker settled it.
+            order.refresh_from_db()  # Another worker settled it.

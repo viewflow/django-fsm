@@ -213,10 +213,16 @@ Catch ``RecoveryRequired`` and ``RecoveryConflict`` before their base class
 Transition names identify saved operations. Before renaming or removing a
 method, stop new claims and resolve open ones, including those under manual review.
 Persistent transitions are synchronous. Declaring an ``async def`` or
-generator transition on a persistent ``State`` raises ``TypeError``, and so
-does an ``async def`` getter, setter, success hook, condition or
-``GET_STATE`` resolver. Permissions may stay async for
-``ahas_transition_perm()``.
+generator transition on a persistent ``State`` raises ``TypeError``, also
+behind a ``functools.wraps`` decorator, and so does an ``async def`` or
+generator getter, setter, success hook, condition or ``GET_STATE`` resolver.
+A call that still returns an awaitable or a generator, such as a ``this.*``
+condition, raises ``TypeError`` before anything is written. Permissions may
+stay async for ``ahas_transition_perm()``.
+A transition that claims a key cannot run nested transitions, before or
+after the claim: ``reconcile`` commits only the declared target and could not
+repeat their state changes. Nested transitions remain for local chains and
+for the ``via`` method of a recovery.
 Change a persistent state only through transitions. Outside a transition,
 ``State.set`` accepts only the current value and raises ``RecoveryRequired``
 while an operation is active.
@@ -237,6 +243,9 @@ The success hook receives the transition's keyword arguments. It runs after
 the commit, so declare its own parameters positional-only. Then a keyword
 argument named ``source`` or ``target`` cannot collide with them:
 ``def changed(self, method, source, target, /, **kwargs)``.
+Recovery calls the hook without the original keyword arguments, so give any
+it needs a default. When one hook raises, the others still run, and the first
+error is raised after them.
 
 Run ``python -S -m tests.durable.payment_recovery`` to see how a
 confirmed decline survives a crash and a second worker scan.

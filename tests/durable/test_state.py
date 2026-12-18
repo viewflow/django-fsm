@@ -433,9 +433,9 @@ class SynchronousDeclarationTests(unittest.TestCase):
                         )
                     )
                 flow = Flow()
-                with self.assertRaisesRegex(TypeError, "truth value"):
+                with self.assertRaisesRegex(TypeError, "generator"):
                     flow.charge.can_proceed()
-                with self.assertRaisesRegex(TypeError, "truth value"):
+                with self.assertRaisesRegex(TypeError, "generator"):
                     flow.charge()
                 self.assertEqual(flow.state, "pending")
 
@@ -498,3 +498,230 @@ class SynchronousDeclarationTests(unittest.TestCase):
         state.on_success()(hook)
         state.getter()(hook)
         state.transition(source="pending", target="paid", conditions=[check])(charge)
+
+
+class AuditFindingsTests(unittest.TestCase):
+    def durable(self, states=None, default="pending"):
+        record = {"value": fsm.StateData(default)}
+        state = fsm.State(states, default=default, persistent=True)
+        state.getter()(lambda obj: record["value"])
+        state.setter()(lambda obj, previous, current, transition: record.update(value=current))
+        return state, record
+
+    def test_wrapped_generator_functions_are_rejected(self):
+        import functools
+
+        def traced(func):
+            @functools.wraps(func)
+            def wrapper(*args, **kwargs):
+                return func(*args, **kwargs)
+
+            return wrapper
+
+        @traced
+        def charge(self):
+            yield
+
+        state = fsm.State(PaymentStatus, default=PaymentStatus.PENDING, persistent=True)
+        with self.assertRaisesRegex(TypeError, "synchronous transition"):
+            state.transition(source="pending", target="paid")(charge)
+        with self.assertRaisesRegex(TypeError, "synchronous setter"):
+            state.setter()(charge)
+
+    def test_generator_result_is_refused_before_completion(self):
+        state, record = self.durable()
+
+        class Payment:
+            pass
+
+        Payment.state = state
+        Payment.charge = state.transition(source="pending", target="paid")(
+            lambda self: (step for step in ())
+        )
+        with self.assertRaisesRegex(TypeError, "generator"):
+            Payment().charge()
+        self.assertEqual(record["value"], fsm.StateData("pending"))
+
+    def test_generator_returning_setter_never_reaches_the_provider(self):
+        class Save:
+            def __call__(self, obj, previous, current, transition):
+                yield
+
+        state = fsm.State(None, default="pending", persistent=True)
+        state.setter()(Save())
+        sent = []
+
+        class Payment:
+            pass
+
+        Payment.state = state
+
+        def charge(self):
+            sent.append(self.charge.key)
+
+        Payment.charge = state.transition(source="pending", target="paid")(charge)
+        with self.assertRaisesRegex(TypeError, "generator"):
+            Payment().charge()
+        self.assertEqual(sent, [])
+
+    def test_ordinary_generator_transition_still_iterates(self):
+        """Viewflow's Activation.create_next() is a guarded generator."""
+
+        class Activation:
+            state = fsm.State(None, default="done")
+
+            @state.transition(source="done")
+            def create_next(self):
+                yield 1
+                yield 2
+
+        self.assertEqual(list(Activation().create_next()), [1, 2])
+
+    def test_stacking_transitions_of_different_states_is_rejected(self):
+        plain = fsm.State(None, default="a")
+        durable, _ = self.durable(default="a")
+
+        def go(self):
+            pass
+
+        with self.assertRaisesRegex(ValueError, "same State"):
+            durable.transition(source="a", target="b")(
+                plain.transition(source="a", target="b")(go)
+            )
+
+    def test_reconciled_text_target_becomes_the_enum_member(self):
+        state, record = self.durable(PaymentStatus, PaymentStatus.PENDING)
+
+        class Payment:
+            pass
+
+        Payment.state = state
+
+        def charge(self):
+            self.charge.key
+            raise TimeoutError
+
+        Payment.charge = state.transition(
+            source=PaymentStatus.PENDING,
+            target=fsm.State.RETURN_VALUE(PaymentStatus.PAID, PaymentStatus.FAILED),
+        )(charge)
+        payment = Payment()
+        with self.assertRaises(TimeoutError):
+            payment.charge()
+        payment.charge.reconcile(record["value"].key, "paid")
+        self.assertIs(payment.state, PaymentStatus.PAID)
+        self.assertIs(record["value"].value, PaymentStatus.PAID)
+
+    def test_returned_text_target_becomes_the_enum_member(self):
+        class Flow:
+            state = fsm.State(PaymentStatus, default=PaymentStatus.PENDING)
+
+            @state.transition(
+                source=PaymentStatus.PENDING,
+                target=fsm.State.RETURN_VALUE(PaymentStatus.PAID, PaymentStatus.FAILED),
+            )
+            def charge(self):
+                return "paid"
+
+        flow = Flow()
+        flow.charge()
+        self.assertIs(flow.state, PaymentStatus.PAID)
+
+    def test_key_and_nested_transitions_do_not_mix(self):
+        """reconcile cannot replay nested state changes, so neither order works."""
+        for order in ("key first", "nested first"):
+            with self.subTest(order=order):
+                state, record = self.durable()
+                sent = []
+
+                class Payment:
+                    pass
+
+                Payment.state = state
+
+                def charge(self):
+                    if order == "key first":
+                        sent.append(self.charge.key)
+                        self.audit()
+                    else:
+                        self.prepare()
+                        sent.append(self.charge.key)
+
+                Payment.charge = state.transition(source="pending", target="paid")(charge)
+                Payment.audit = state.transition(source="paid", target="audited")(
+                    lambda self: None
+                )
+                # The outer target is applied before its body runs.
+                Payment.prepare = state.transition(source="paid", target="ready")(
+                    lambda self: None
+                )
+                with self.assertRaisesRegex(fsm.TransitionNotAllowed, "nested"):
+                    Payment().charge()
+                self.assertEqual(record["value"].value, "pending")
+                self.assertEqual(len(sent), 1 if order == "key first" else 0)
+
+    def test_pure_transition_may_still_nest(self):
+        state, record = self.durable()
+
+        class Flow:
+            pass
+
+        Flow.state = state
+        Flow.outer = state.transition(source="pending", target="paid")(
+            lambda self: self.inner()
+        )
+        Flow.inner = state.transition(source="paid", target="audited")(
+            lambda self: None
+        )
+        Flow().outer()
+        self.assertEqual(record["value"], fsm.StateData("audited", 1))
+
+    def test_via_does_not_require_the_original_source(self):
+        state, record = self.durable(default="new")
+
+        class Payment:
+            pass
+
+        Payment.state = state
+
+        def charge(self):
+            pass
+
+        def fail(self):
+            pass
+
+        Payment.charge = state.transition(source="pending", target="paid")(charge)
+        Payment.fail = state.transition(source=["new", "pending"], target="failed")(
+            fail
+        )
+        # A claim taken from "new" before charge stopped accepting it.
+        record["value"] = fsm.StateData("new", 3, "k1", "charge")
+        payment = Payment()
+        payment.charge.reconcile("k1", via=payment.fail)
+        self.assertEqual(record["value"], fsm.StateData("failed", 4))
+
+    def test_every_success_hook_runs_after_a_failing_one(self):
+        state, record = self.durable()
+        calls = []
+
+        class Flow:
+            pass
+
+        Flow.state = state
+        Flow.outer = state.transition(source="pending", target="paid")(
+            lambda self: self.inner()
+        )
+        Flow.inner = state.transition(source="paid", target="audited")(
+            lambda self: None
+        )
+
+        def hook(flow, method, source, target, /, **kwargs):
+            calls.append(method._func.__name__)
+            if method._func.__name__ == "<lambda>" and len(calls) == 1:
+                raise LookupError("first hook")
+
+        state.on_success()(hook)
+        with self.assertRaises(LookupError):
+            Flow().outer()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(record["value"].value, "audited")
