@@ -379,9 +379,9 @@ class SynchronousDeclarationTests(unittest.TestCase):
 
         for func in (charge, acharge):
             with self.subTest(func=func):
-                with self.assertRaisesRegex(TypeError, "synchronous transitions"):
+                with self.assertRaisesRegex(TypeError, "synchronous transition"):
                     self.state().transition(source="pending", target="paid")(func)
-                with self.assertRaisesRegex(TypeError, "synchronous transitions"):
+                with self.assertRaisesRegex(TypeError, "synchronous transition"):
                     self.state().super()(func)
 
     def test_async_hooks_are_rejected(self):
@@ -407,6 +407,37 @@ class SynchronousDeclarationTests(unittest.TestCase):
             self.state().transition(
                 source="pending", target=fsm.State.GET_STATE(hook, states=["paid"])
             )
+
+    def test_generator_condition_resolved_later_is_refused(self):
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent):
+                record = {"value": fsm.StateData(PaymentStatus.PENDING)}
+
+                class Flow:
+                    state = self.state(persistent=persistent)
+
+                    def allowed(self):
+                        yield False
+
+                    @state.transition(
+                        source="pending", target="paid", conditions=[fsm.this.allowed]
+                    )
+                    def charge(self):
+                        pass
+
+                if persistent:
+                    Flow.state.getter()(lambda flow: record["value"])
+                    Flow.state.setter()(
+                        lambda flow, previous, current, transition: record.update(
+                            value=current
+                        )
+                    )
+                flow = Flow()
+                with self.assertRaisesRegex(TypeError, "truth value"):
+                    flow.charge.can_proceed()
+                with self.assertRaisesRegex(TypeError, "truth value"):
+                    flow.charge()
+                self.assertEqual(flow.state, "pending")
 
     def test_conditions_iterator_is_enforced(self):
         def charge(self):

@@ -124,8 +124,9 @@ class Persistence:
     def write(self, obj: Any, execution: Execution, **changes: Any) -> None:
         from .base import _require_sync
 
-        if execution.failed or execution.writing:
-            raise RuntimeError("Cannot persist after a failed or reentrant write")
+        # The body may have caught the error of a failed claim write.
+        if execution.failed:
+            raise RuntimeError("Cannot persist after a failed write")
         previous = execution.record
         proposed = replace(previous, version=previous.version + 1, **changes)
         proposed.validate()
@@ -186,7 +187,6 @@ class Persistence:
             or not isinstance(via, TransitionBoundMethod)
             or via._instance is not method._instance
             or via._state is not self.state
-            or via._descriptor is method._descriptor
             # The stored operation is identified by name. A subclass can
             # redeclare it with a new descriptor under the same name.
             or via._func.__name__ == method._func.__name__
@@ -258,10 +258,7 @@ class Persistence:
         if (
             not outer
             and execution.resolving
-            and (
-                method._descriptor is execution.descriptor
-                or method._func.__name__ == execution.record.transition
-            )
+            and method._func.__name__ == execution.record.transition
         ):
             raise RecoveryConflict("Cannot reenter the interrupted transition")
 
@@ -286,7 +283,6 @@ class Persistence:
                 raise RecoveryRequired("Verify the outcome before retrying")
             if attempt and attempt.reconcile and attempt.via is None:
                 self._reconcile(wrapper, attempt)
-                result = None
             else:
                 if attempt and attempt.via is not None:
                     execution.resolving = True
