@@ -312,10 +312,6 @@ class Persistence:
                     )
                 wrapper.resolve_result(result)
             if attempt and attempt.reconcile:
-                # A declared self-loop already has a known successful outcome.
-                chosen = attempt.via is not None or attempt.target is not DEFAULT
-                if chosen and execution.value == source:
-                    raise RecoveryConflict("Recovery must leave the original state")
                 result = None
             execution.notifications.append(wrapper.notify_success)
             if outer:

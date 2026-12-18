@@ -195,8 +195,9 @@ no target, ``invoice.remind.reconcile(key)`` closes the operation and
 leaves the invoice awaiting payment. Save a field such as the next reminder
 date in the same write so the worker can distinguish the next delivery.
 
-An outcome selected through ``via``, ``RETURN_VALUE`` or ``GET_STATE`` must
-leave the original state.
+The same holds for any outcome that stays in the original state, whether
+selected through ``via``, ``RETURN_VALUE`` or ``GET_STATE``. It closes the
+operation, and the row becomes eligible for new work again.
 
 Only an active operation can be recovered. Completion clears the key and
 transition name. Calling ``retry`` or ``reconcile`` with a closed or unknown

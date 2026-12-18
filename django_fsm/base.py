@@ -821,12 +821,12 @@ class State:
             )
 
     def _check_sync(self, func: Any, role: str) -> None:
-        if self._persistence and (
-            inspect.iscoroutinefunction(func) or inspect.isasyncgenfunction(func)
-        ):
+        if self._persistence and _is_async_or_generator(func):
             raise TypeError(f"StateData requires a synchronous {role}")
 
     def _check_transition_hooks(self, conditions: Any, target: Any) -> None:
+        if not self._persistence:
+            return
         for condition in conditions or ():
             if not isinstance(condition, ThisObject):
                 self._check_sync(condition, "condition")
@@ -869,6 +869,9 @@ class State:
                 " argument entirely for a transition that doesn't change state."
             )
 
+        if conditions is not None:
+            # Check and keep the same conditions, even if given as an iterator.
+            conditions = list(conditions)
         self._check_transition_hooks(conditions, target)
 
         def _wrapper(func: Any) -> Any:

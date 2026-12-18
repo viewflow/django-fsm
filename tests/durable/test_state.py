@@ -393,6 +393,40 @@ class SynchronousDeclarationTests(unittest.TestCase):
                 with self.assertRaisesRegex(TypeError, "StateData requires a synchronous"):
                     getattr(self.state(), name)()(hook)
 
+    def test_generator_hooks_are_rejected(self):
+        def hook(self, *args, **kwargs):
+            yield
+
+        for name in ("getter", "setter", "on_success"):
+            with self.subTest(hook=name):
+                with self.assertRaisesRegex(TypeError, "StateData requires a synchronous"):
+                    getattr(self.state(), name)()(hook)
+        with self.assertRaisesRegex(TypeError, "synchronous condition"):
+            self.state().transition(source="pending", target="paid", conditions=[hook])
+        with self.assertRaisesRegex(TypeError, "synchronous target resolver"):
+            self.state().transition(
+                source="pending", target=fsm.State.GET_STATE(hook, states=["paid"])
+            )
+
+    def test_conditions_iterator_is_enforced(self):
+        def charge(self):
+            pass
+
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent):
+
+                class Flow:
+                    state = self.state(persistent=persistent)
+                    go = state.transition(
+                        source="pending",
+                        target="paid",
+                        conditions=iter([lambda flow: False]),
+                    )(charge)
+
+                flow = Flow()
+                self.assertFalse(flow.go.can_proceed())
+                self.assertFalse(flow.go.can_proceed())
+
     def test_async_conditions_and_resolvers_are_rejected(self):
         async def check(self):
             return True

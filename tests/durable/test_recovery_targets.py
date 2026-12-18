@@ -24,18 +24,17 @@ class RecoveryTargetTests(unittest.TestCase):
         self.assertEqual(payment.state, "closed")
         self.assertIsNone(payment.record.key)
 
-    def test_return_value_reconcile_cannot_stay_in_source(self):
-        """The same rule as via: never leave an unclaimed source row."""
+    def test_return_value_reconcile_can_stay_in_source(self):
+        """A declared outcome is allowed whichever way it is reached."""
         payment = payment_type(
             State.RETURN_VALUE(Status.PAID, Status.FAILED, Status.PENDING)
         )()
         with self.assertRaises(TimeoutError):
             payment.charge(lost)
-        key = payment.record.key
-        with self.assertRaises(RecoveryConflict):
-            payment.charge.reconcile(key, Status.PENDING)
+        payment.charge.reconcile(payment.record.key, Status.PENDING)
         self.assertEqual(payment.state, "pending")
-        self.assertEqual(payment.record.key, key)
+        self.assertIsNone(payment.record.key)
+
 
     def test_get_state_uses_verified_target_without_recomputing(self):
         from django_fsm import InvalidTargetState
@@ -111,14 +110,13 @@ class SelfLoopRecoveryTests(unittest.TestCase):
         invoice.pay()
         self.assertEqual(invoice.state, "paid")
 
-    def test_recovery_cannot_choose_the_source_state(self):
+    def test_recovery_can_choose_the_source_state(self):
         invoice = build_invoice()
         with self.assertRaises(TimeoutError):
             invoice.remind(lost)
-        key = invoice.record.key
-        with self.assertRaises(RecoveryConflict):
-            invoice.remind.reconcile(key, via=invoice.snooze)
-        self.assertEqual(invoice.record.key, key)
+        invoice.remind.reconcile(invoice.record.key, via=invoice.snooze)
+        self.assertEqual(invoice.state, "awaiting")
+        self.assertIsNone(invoice.record.key)
 
     def test_previous_key_cannot_change_a_new_claim(self):
         invoice = build_invoice()
