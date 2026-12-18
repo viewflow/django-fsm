@@ -14,8 +14,17 @@ environment without it:
 
 .. code-block:: console
 
-    python -m pip install .
-    python tests/test_standalone.py
+    python -m pip install . 'hypothesis>=6.100'
+    python -m unittest tests.test_standalone
+    python -m unittest discover -s tests/durable -t .
+
+Hypothesis compares persistent transitions with a reference model after each
+step. CI runs up to 200 sequences of 30 steps per standalone Python version.
+For a longer local run, increase the number of examples.
+
+.. code-block:: console
+
+    DJANGO_FSM_STATEFUL_EXAMPLES=5000 python -m unittest tests.durable.test_stateful
 
 To test across multiple Python and Django versions using ``tox``:
 
