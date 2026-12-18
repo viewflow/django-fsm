@@ -4,16 +4,23 @@ from concurrent.futures import ThreadPoolExecutor
 from queue import Queue
 from time import monotonic, sleep
 from types import SimpleNamespace
+from unittest import skipUnless
 
+from django import conf
 from django.db import connection, transaction
 from django.test import TransactionTestCase
 
 from django_fsm import ConcurrentTransition
-from examples.marketplace.models import Order, Payout
 
 
+@skipUnless(
+    conf.settings.configured and connection.vendor == "postgresql",
+    "Run with the Django test runner and tests.marketplace.postgres_settings",
+)
 class ConcurrentPayoutTests(TransactionTestCase):
     def test_one_transfer_when_both_claims_wait_for_the_same_row(self):
+        from examples.marketplace.models import Order, Payout
+
         sent = Queue()
         sessions = Queue()
 

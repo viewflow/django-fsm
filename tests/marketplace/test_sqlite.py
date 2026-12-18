@@ -1,4 +1,4 @@
-"""Run with python -m unittest tests.test_marketplace in a Django environment."""
+"""Run with python -m unittest tests.marketplace.test_sqlite in a Django environment."""
 
 from contextlib import closing
 import sqlite3
@@ -15,6 +15,10 @@ from examples.marketplace.demo import configure, Receiver
 class Marketplace(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        from django.conf import settings
+
+        if settings.configured:
+            raise unittest.SkipTest("Run the SQLite demo in a fresh Python process")
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.path = Path(cls.tmp.name)
@@ -45,7 +49,7 @@ class Marketplace(unittest.TestCase):
     def crash(self):
         result = subprocess.run(
             [sys.executable, "-m", "examples.marketplace.demo", str(self.path)],
-            cwd=Path(__file__).resolve().parents[1],
+            cwd=Path(__file__).resolve().parents[2],
             env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
             timeout=20,
         )
