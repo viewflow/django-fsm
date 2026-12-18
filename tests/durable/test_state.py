@@ -238,3 +238,144 @@ class ScalarStateTests(unittest.TestCase):
 
         for member in ("step", "retry", "reconcile", "defer", "payload", "key"):
             self.assertFalse(hasattr(Plain().run, member))
+
+
+class InterruptedMetadataTests(unittest.TestCase):
+    """An active operation blocks the transition, not its metadata."""
+
+    def payment(self):
+        class Payment:
+            state = fsm.State(
+                PaymentStatus, default=PaymentStatus.PENDING, persistent=True
+            )
+
+            def __init__(self):
+                self.record = fsm.StateData(PaymentStatus.PENDING)
+
+            @state.getter()
+            def read(self):
+                return self.record
+
+            @state.setter()
+            def save(self, previous, current, transition):
+                self.record = current
+
+            @state.transition(
+                source=PaymentStatus.PENDING,
+                target=PaymentStatus.PAID,
+                label="Charge customer card",
+                permission=lambda instance, user: user == "operator",
+            )
+            def charge_card(self, provider):
+                provider(self.charge_card.key)
+
+        def lost(key):
+            raise TimeoutError
+
+        payment = Payment()
+        with self.assertRaises(TimeoutError):
+            payment.charge_card(lost)
+        self.assertIsNotNone(payment.record.key)
+        return payment
+
+    def test_label_survives_an_interrupted_operation(self):
+        self.assertEqual(self.payment().charge_card.label, "Charge customer card")
+
+    def test_permission_is_checked_during_an_interrupted_operation(self):
+        payment = self.payment()
+        self.assertTrue(payment.charge_card.has_perm("operator"))
+        self.assertFalse(payment.charge_card.has_perm("guest"))
+        self.assertFalse(payment.charge_card.can_proceed())
+        self.assertFalse(fsm.has_transition_perm(payment.charge_card, "operator"))
+
+
+class DirectSetInsideTransitionTests(unittest.TestCase):
+    """Only the declared target reaches the record, even inside a transition."""
+
+    def payment(self, body=None, on_save=None):
+        class Payment:
+            state = fsm.State(
+                PaymentStatus, default=PaymentStatus.PENDING, persistent=True
+            )
+
+            def __init__(self):
+                self.record = fsm.StateData(PaymentStatus.PENDING)
+
+            @state.getter()
+            def read(self):
+                return self.record
+
+            @state.setter()
+            def save(self, previous, current, transition):
+                if on_save:
+                    on_save(self)
+                self.record = current
+
+            @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.PAID)
+            def charge(self):
+                if body:
+                    body(self)
+
+            @state.transition(source=PaymentStatus.PENDING)
+            def note(self):
+                if body:
+                    body(self)
+
+        return Payment
+
+    def test_body_cannot_set_an_undeclared_state(self):
+        def body(payment):
+            type(payment).state.set(payment, "refunded")
+
+        Payment = self.payment(body)
+        for name in ("charge", "note"):
+            with self.subTest(transition=name):
+                payment = Payment()
+                with self.assertRaises(fsm.TransitionNotAllowed):
+                    getattr(payment, name)()
+                self.assertEqual(payment.record, fsm.StateData(PaymentStatus.PENDING))
+
+    def test_setter_cannot_set_an_undeclared_state(self):
+        def on_save(payment):
+            type(payment).state.set(payment, "refunded")
+
+        payment = self.payment(on_save=on_save)()
+        with self.assertRaises(fsm.TransitionNotAllowed):
+            payment.charge()
+        self.assertEqual(payment.record, fsm.StateData(PaymentStatus.PENDING))
+
+    def test_body_may_write_the_current_value_back(self):
+        def body(payment):
+            state = type(payment).state
+            state.set(payment, state.get(payment))
+
+        payment = self.payment(body)()
+        payment.charge()
+        self.assertEqual(payment.record, fsm.StateData(PaymentStatus.PAID, 1))
+
+
+class SetterSignatureTests(unittest.TestCase):
+    def test_scalar_setter_is_rejected_at_declaration(self):
+        state = fsm.State(PaymentStatus, default=PaymentStatus.PENDING, persistent=True)
+
+        def save(self, value):
+            pass
+
+        with self.assertRaisesRegex(TypeError, "previous, current, transition"):
+            state.setter()(save)
+
+    def test_flexible_setter_is_accepted(self):
+        state = fsm.State(PaymentStatus, default=PaymentStatus.PENDING, persistent=True)
+
+        def save(self, *args, **kwargs):
+            pass
+
+        self.assertIs(state.setter()(save), save)
+
+    def test_scalar_state_keeps_scalar_setter(self):
+        state = fsm.State(PaymentStatus, default=PaymentStatus.PENDING)
+
+        def save(self, value):
+            pass
+
+        self.assertIs(state.setter()(save), save)

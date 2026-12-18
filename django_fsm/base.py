@@ -359,7 +359,7 @@ class TransitionBoundMethod:
         def apply_target(self, target: StateValue) -> None:
             self.target_state = target
             if target is not DEFAULT:
-                self.parent._state.set(self.parent._instance, target)
+                self.parent._state._assign(self.parent._instance, target)
 
         def begin(self) -> None:
             self.lookup()
@@ -428,7 +428,7 @@ class TransitionBoundMethod:
             self.restore()
 
         def restore(self) -> None:
-            self.parent._state.set(self.parent._instance, self.initial_state)
+            self.parent._state._assign(self.parent._instance, self.initial_state)
 
         def commit(self, result: Any) -> None:
             _require_sync(self.finish(result), "an async transition")
@@ -466,6 +466,10 @@ class TransitionBoundMethod:
         """Call the unwrapped class method."""
         return self._func(self._instance, *args, **kwargs)
 
+    def _declared_transition(self) -> Optional[Transition]:
+        """The transition declared for the current state, available or not."""
+        return self._descriptor.get_transition(self._state.get(self._instance))
+
     def _current_transition(self) -> Optional[Transition]:
         persistence = self._state._persistence
         if persistence:
@@ -473,7 +477,7 @@ class TransitionBoundMethod:
             if unfinished is not None:
                 return None
             return self._descriptor.get_transition(value)
-        return self._descriptor.get_transition(self._state.get(self._instance))
+        return self._declared_transition()
 
     def can_proceed(self, check_conditions: bool = True) -> bool:
         """Check is transition available."""
@@ -485,7 +489,9 @@ class TransitionBoundMethod:
         return False
 
     def has_perm(self, user: UserModel) -> bool:
-        transition = self._current_transition()
+        # Permission is independent of an active operation: operators check it
+        # before recovery. can_proceed() reports availability.
+        transition = self._declared_transition()
         if transition:
             return transition.has_perm(self._instance, user)
         return False
@@ -493,7 +499,7 @@ class TransitionBoundMethod:
     @property
     def label(self) -> str:
         """Transition human-readable label."""
-        transition = self._current_transition()
+        transition = self._declared_transition()
         if transition:
             return transition.label
         else:
@@ -762,7 +768,11 @@ class State:
         if self._persistence:
             execution = self._persistence.current(instance)
             if execution:
-                execution.value = value
+                # Only the transition's own target reaches the record.
+                if value != execution.value:
+                    raise TransitionNotAllowed(
+                        "Change a persistent state through a transition target"
+                    )
                 return
             # Outside a transition nothing calls the persist hook. Only allow
             # writing the current value back, as admin does on creation.
@@ -780,6 +790,16 @@ class State:
             _require_sync(self._setter(instance, value), "a synchronous state setter")
         else:
             setattr(instance, self.propname, value)
+
+    def _assign(self, instance: object, value: StateValue) -> None:
+        """Apply a transition target or restore the source."""
+        if not self._persistence:
+            self.set(instance, value)
+            return
+        execution = self._persistence.current(instance)
+        if execution is None:
+            raise RuntimeError("A persistent state changes only inside a transition")
+        execution.value = value
 
     def _check_transition(self, func: Any) -> None:
         if self._persistence and inspect.iscoroutinefunction(func):
@@ -858,8 +878,17 @@ class State:
         """Register a scalar setter or a persistent (previous, current, transition) setter."""
 
         def _wrapper(func: Any) -> Any:
-            if self._persistence and inspect.iscoroutinefunction(func):
-                raise TypeError("StateData requires a synchronous setter")
+            if self._persistence:
+                if inspect.iscoroutinefunction(func):
+                    raise TypeError("StateData requires a synchronous setter")
+                try:
+                    inspect.signature(func).bind(None, None, None, None)
+                except TypeError:
+                    raise TypeError(
+                        "A persistent setter takes (self, previous, current, transition)"
+                    ) from None
+                except ValueError:
+                    pass  # No introspectable signature.
             self._setter = func
             return func
 
