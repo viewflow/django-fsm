@@ -44,6 +44,10 @@ class PaymentStatus(str, Enum):
     ARCHIVED = "archived"
 
 
+def usable_receipt(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
 class Payment:
     state = State(PaymentStatus, default=PaymentStatus.NEW, persistent=True)
 
@@ -63,6 +67,19 @@ class Payment:
         # Only completion publishes business fields. The live self.state
         # may already be the target while current.value is still pending.
         complete = current.key is None
+        # The body, retry and reconcile all complete here. Validate what this
+        # write publishes, so no path commits an invalid amount or receipt.
+        if complete and transition == "request" and not (
+            type(self.amount) is int and self.amount > 0
+        ):
+            raise ValueError("Expected a positive amount in cents")
+        if (
+            complete
+            and transition == "charge"
+            and current.value == PaymentStatus.PAID
+            and not usable_receipt(self.receipt)
+        ):
+            raise ValueError("A paid charge requires a receipt")
         with self.db:
             updated = self.db.execute(
                 """UPDATE payments SET record=?, version=?, state=?, active_key=?,
@@ -103,8 +120,9 @@ class Payment:
     @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.PAID)
     def charge(self, provider):
         receipt = provider(self.charge.key, self.amount)
-        if not isinstance(receipt, str) or not receipt.strip():
-            # Keep the claim open. Reconcile once a receipt is verified.
+        if not usable_receipt(receipt):
+            # Report an adapter error to the worker. The setter would refuse
+            # the completion anyway. Reconcile once a receipt is verified.
             raise ProviderError("The provider returned no receipt")
         self.receipt = receipt
         return receipt

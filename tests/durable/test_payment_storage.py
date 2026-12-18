@@ -59,6 +59,32 @@ class SQLiteTests(PaymentDatabase):
             payment.notify(lambda key, receipt: delivered.append(receipt))
         self.assertEqual(delivered, [])
 
+    def test_reconcile_without_receipt_keeps_the_charge_open(self):
+        self.load().request(1250)
+
+        def lost(key, amount):
+            raise TimeoutError
+
+        with self.assertRaises(TimeoutError):
+            self.load().charge(lost)
+        key = self.load().record.key
+        for receipt in (None, "", "   ", 42):
+            with self.subTest(receipt=receipt):
+                p = self.load()
+                p.receipt = receipt
+                with self.assertRaises(ValueError):
+                    p.charge.reconcile(key)
+                p = self.load()
+                self.assertEqual((p.state, p.record.key, p.receipt), ("pending", key, None))
+
+    def test_request_requires_a_positive_amount(self):
+        for amount in (None, 0, -10, "1250", 12.5):
+            with self.subTest(amount=amount):
+                with self.assertRaises(ValueError):
+                    self.load().request(amount)
+                p = self.load()
+                self.assertEqual((p.state, p.amount), ("new", None))
+
     def test_request_rollback(self):
         self.db.execute("""CREATE TRIGGER fail BEFORE UPDATE ON payments
             WHEN NEW.state='pending' BEGIN SELECT RAISE(ABORT,'fail'); END""")
@@ -166,6 +192,7 @@ class SQLiteTests(PaymentDatabase):
         p.amount = 1
         with self.assertRaises(Conflict):
             p.charge.retry(p.record.key, self.fail)
+        p.receipt = "r1"
         with self.assertRaises(Conflict):
             p.charge.reconcile(p.record.key)
         self.assertEqual(self.load().amount, 1250)
@@ -267,6 +294,33 @@ class WorkerTests(PaymentDatabase):
         self.assertEqual(self.load(2).state, "paid")
         self.assertEqual(self.load(1).state, "pending")
         self.assertTrue(self.load(1).record.key)
+
+    def test_recover_treats_an_unusable_receipt_as_inconclusive(self):
+        def lost(key, amount):
+            raise TimeoutError
+
+        with self.assertRaises(TimeoutError):
+            self.load().charge(lost)
+        before = self.load().record
+        for receipt in ("", "   ", 42):
+            with self.subTest(receipt=receipt):
+                result = recover(
+                    self.load(),
+                    self.fail,
+                    dedup_valid=False,
+                    lookup=lambda key: (1250, "paid", receipt),
+                )
+                self.assertIsNone(result)
+                self.assertEqual(self.load().record, before)
+
+    def test_recover_rejects_a_claim_outside_pending(self):
+        def lookup(key):
+            raise AssertionError("lookup must not be called")
+
+        payment = self.load()
+        payment.record = StateData(PaymentStatus.PAID, 9, "k1", "charge")
+        with self.assertRaises(RecoveryConflict):
+            recover(payment, self.fail, dedup_valid=False, lookup=lookup)
 
     def test_recover_rejects_a_finished_or_foreign_operation(self):
         def lookup(key):

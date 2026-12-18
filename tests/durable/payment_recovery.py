@@ -21,15 +21,20 @@ import sys
 import tempfile
 
 from django_fsm import RecoveryConflict, StateData
-from tests.durable.durable_payment import PaymentStatus, Payment
+from tests.durable.durable_payment import PaymentStatus, Payment, usable_receipt
 
 
 def recover(payment, provider, *, dedup_valid, lookup):
     """Called on a freshly loaded interrupted payment, never on a stale object."""
     record = payment.record
+    record.validate()
     # Another worker may have finished it, or the claim may belong to another
     # operation. Never ask the provider about a key that is not this charge.
-    if record.transition != "charge" or not record.key:
+    if (
+        record.value != PaymentStatus.PENDING
+        or record.transition != "charge"
+        or not record.key
+    ):
         raise RecoveryConflict("No interrupted charge to recover")
     key = record.key
     if dedup_valid:
@@ -46,7 +51,7 @@ def recover(payment, provider, *, dedup_valid, lookup):
         raise ValueError("Provider amount differs from the payment")
     if status == "declined":
         return payment.charge.reconcile(key, via=payment.fail)
-    if status != "paid" or not receipt:
+    if status != "paid" or not usable_receipt(receipt):
         return None
     payment.receipt = receipt
     payment.charge.reconcile(key)

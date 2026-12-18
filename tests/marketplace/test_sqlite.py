@@ -103,6 +103,45 @@ class Marketplace(unittest.TestCase):
         self.assertEqual((payout.state, payout.transfer_id), ("transferred", "tr_" + key))
         self.assertEqual(self.bank.calls(payout.seller), 1)
 
+    def test_reconcile_without_charge_reference_keeps_the_capture_open(self):
+        from types import SimpleNamespace
+
+        def lost(key, **params):
+            self.bank.capture(key, **params)
+            raise TimeoutError
+
+        with self.assertRaises(TimeoutError):
+            self.order.capture(SimpleNamespace(capture=lost))
+        for charge_id in ("", "   "):
+            with self.subTest(charge_id=charge_id):
+                order = self.Order.objects.get(pk=self.order.pk)
+                key = order.read().key
+                order.charge_id = charge_id
+                with self.assertRaises(ValueError):
+                    order.capture.reconcile(key)
+                order = self.Order.objects.get(pk=self.order.pk)
+                self.assertEqual((order.state, order.read().key), ("authorized", key))
+
+    def test_reconcile_without_transfer_reference_keeps_the_payout_open(self):
+        from types import SimpleNamespace
+
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        payout = self.order.payouts.order_by("seller").first()
+
+        def lost(key, **params):
+            self.bank.transfer(key, **params)
+            raise TimeoutError
+
+        with self.assertRaises(TimeoutError):
+            payout.transfer(SimpleNamespace(transfer=lost))
+        payout = self.order.payouts.get(pk=payout.pk)
+        key = payout.read().key
+        with self.assertRaises(ValueError):
+            payout.transfer.reconcile(key)
+        payout = self.order.payouts.get(pk=payout.pk)
+        self.assertEqual((payout.state, payout.read().key), ("pending", key))
+
     def test_allocation_key_order_does_not_matter(self):
         order = self.Order.objects.get(pk=self.order.pk)
         order.shares = dict(reversed(list(order.shares.items())))
