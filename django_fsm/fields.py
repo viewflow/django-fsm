@@ -10,6 +10,7 @@ filtering, serialization) as-is.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from functools import partial, partialmethod
 from typing import Any, List, Optional, TYPE_CHECKING
@@ -175,6 +176,21 @@ class _FSMTransitionBoundMethod(TransitionBoundMethod):
             }
 
         def before_transition(self):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                # Signal.send() cannot bridge async receivers on the loop thread.
+                # Django's public has_listeners() doesn't distinguish receiver types.
+                for signal in (pre_transition, post_transition):
+                    _, async_receivers = signal._live_receivers(self.initial_class)
+                    if async_receivers:
+                        raise RuntimeError(
+                            f"{self.transition.name} has async signal receivers "
+                            "in a running event loop. Define the transition with "
+                            "async def and await it."
+                        )
             self.prepare_signal()
             pre_transition.send(**self.signal_kwargs)
             self.pre_sent = True

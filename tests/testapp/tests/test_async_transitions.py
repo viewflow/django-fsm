@@ -463,3 +463,73 @@ class LifecycleTests(TestCase):
         with self.assertRaises(ValueError):
             await asyncio.create_task(job.finish(1, token=2))
         self.assertEqual(await job.probe(), "failed")
+
+
+class NestedJob(models.Model):
+    state = fsm.FSMField(default="new")
+
+    @state.transition(source="new", target="running")
+    async def run(self):
+        self.finish()
+
+    @state.transition(source="running", target="done")
+    def finish(self):
+        self.events.append(("body", self.state))
+
+
+class NestedSignalTests(TestCase):
+    def test_sync_dispatch_outside_loop_can_await_receiver(self):
+        async def listener(instance, **kwargs):
+            instance.events.append(("post", instance.state))
+
+        post_transition.connect(listener, sender=NestedJob)
+        self.addCleanup(post_transition.disconnect, listener, sender=NestedJob)
+        job = NestedJob(state="running")
+        job.events = []
+        job.finish()
+        self.assertEqual(job.events, [("body", "done"), ("post", "done")])
+
+    async def test_sync_step_checks_receivers_before_dispatch(self):
+        def record(signal, instance, name, **kwargs):
+            phase = "pre" if signal is pre_transition else "post"
+            instance.events.append((phase, name))
+
+        async def listener(instance, name, **kwargs):
+            instance.events.append(("async", name))
+
+        # An async receiver for another sender must not block the retry.
+        post_transition.connect(listener, sender=AsyncOrder)
+        self.addCleanup(post_transition.disconnect, listener, sender=AsyncOrder)
+        for signal in (pre_transition, post_transition):
+            signal.connect(record, sender=NestedJob)
+            self.addCleanup(signal.disconnect, record, sender=NestedJob)
+
+        for signal in (pre_transition, post_transition):
+            with self.subTest(signal=signal):
+                job = NestedJob()
+                job.events = []
+                signal.connect(listener, sender=NestedJob)
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "async def"):
+                        await job.run()
+                finally:
+                    signal.disconnect(listener, sender=NestedJob)
+                self.assertEqual(job.state, "new")
+                expected = [("pre", "run")]
+                if signal is pre_transition:
+                    expected.append(("async", "run"))
+                self.assertCountEqual(job.events, expected)
+
+                job.events.clear()
+                await asyncio.create_task(job.run())
+                self.assertEqual(job.state, "done")
+                self.assertEqual(
+                    job.events,
+                    [
+                        ("pre", "run"),
+                        ("pre", "finish"),
+                        ("body", "done"),
+                        ("post", "finish"),
+                        ("post", "run"),
+                    ],
+                )
