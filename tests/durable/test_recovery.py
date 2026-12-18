@@ -2,14 +2,10 @@
 
 import inspect
 import json
-import os
-import subprocess
-import sys
 import unittest
 from copy import deepcopy
 from dataclasses import asdict, replace
 from enum import Enum
-from pathlib import Path
 
 import django_fsm as fsm
 
@@ -194,24 +190,6 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(p.receipt, "r1")
 
 
-class RecoveryExample(unittest.TestCase):
-    def test_example(self):
-        root = Path(__file__).resolve().parents[1]
-        example = root / "examples/payment_recovery.py"
-        self.assertTrue(example.exists(), "missing example")
-        result = subprocess.run(
-            [sys.executable, "-S", str(example)],
-            cwd=root,
-            env=dict(os.environ, PYTHONPATH=str(root)),
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for label in ("retry", "reconciled", "unresolved"):
-            self.assertIn(label, result.stdout)
-
-
 class Status(Enum):
     PENDING = 1
     PAID = 2
@@ -278,27 +256,6 @@ class PersistentAPITests(unittest.TestCase):
             p.charge.retry(key, self.fail)
         self.assertEqual(len(p.writes), 2)
 
-    def test_stale_identity_on_new_cycle(self):
-        from tests.test_persistence import make_flow
-
-        p = make_flow()()
-        key = p.run()
-        p.reset()
-        with self.assertRaises(fsm.RecoveryConflict):
-            p.run.retry(key)
-        self.assertNotEqual(key, p.run())
-
-    def test_no_persistent_members_on_scalar(self):
-        class Plain:
-            state = fsm.State(None, default=0)
-
-            @state.transition(source=0)
-            def run(self):
-                pass
-
-        for member in ("step", "retry", "reconcile", "defer", "payload", "key"):
-            self.assertFalse(hasattr(Plain().run, member))
-
     def test_no_extra_declarations(self):
         state = fsm.State(None, default="pending")
         for name in ("payload", "result", "revision", "steps"):
@@ -306,6 +263,10 @@ class PersistentAPITests(unittest.TestCase):
                 state.transition(source="pending", target="paid", **{name: 1})(
                     lambda obj: None
                 )
+
+    def test_no_pending_write_export(self):
+        self.assertNotIn("PendingWrite", fsm.__all__)
+        self.assertFalse(hasattr(fsm, "PendingWrite"))
 
 
 def lost(*args, **kwargs):

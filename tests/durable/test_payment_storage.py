@@ -3,39 +3,13 @@
 from contextlib import closing
 from dataclasses import asdict
 import json
-from pathlib import Path
 import sqlite3
-import tempfile
-import unittest
 
 from django_fsm import RecoveryRequired, StateData
 from examples.payment_recovery import discover, load, recover
-from examples.durable_payment import Conflict, Payment, worker
+from examples.durable_payment import Conflict, worker
 
-
-class PaymentDatabase(unittest.TestCase):
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.path = Path(directory.name) / "app.db"
-        self.db = sqlite3.connect(self.path)
-        self.addCleanup(self.db.close)
-        self.db.execute(
-            "CREATE TABLE payments(id PRIMARY KEY, record, version, state, active_key, amount, receipt)"
-        )
-        with self.db:
-            self.db.execute(
-                "INSERT INTO payments VALUES (1,?,0,'new',NULL,NULL,NULL)",
-                (json.dumps(asdict(StateData("new"))),),
-            )
-
-    def load(self):
-        return Payment(
-            self.db,
-            *self.db.execute(
-                "SELECT id, record, amount, receipt FROM payments"
-            ).fetchone(),
-        )
+from .database import PaymentDatabase
 
 
 class SQLiteTests(PaymentDatabase):
@@ -230,3 +204,20 @@ class WorkerTests(PaymentDatabase):
         p.receipt = "unverified"
         p.charge.reconcile(p.record.key, via=p.fail)
         self.assertIsNone(self.load().receipt)
+
+    def test_one_failing_payment_does_not_stop_the_others(self):
+        """A provider outage must leave the failed operation recoverable."""
+
+        self.insert_payment(2)
+        self.load(2).request(990)
+
+        def provider(key, amount):
+            if amount == 1250:
+                raise ConnectionError
+            return "r2"
+
+        with self.assertLogs("examples.durable_payment", level="WARNING"):
+            worker(self.path, provider)
+        self.assertEqual(self.load(2).state, "paid")
+        self.assertEqual(self.load(1).state, "pending")
+        self.assertTrue(self.load(1).record.key)

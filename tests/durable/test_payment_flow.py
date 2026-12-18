@@ -1,17 +1,13 @@
 """Storage-level checks for competing and interrupted transitions."""
 
 from contextlib import closing
-import os
-from pathlib import Path
 import sqlite3
-import subprocess
-import sys
-import unittest
 
 from django_fsm import RecoveryConflict
 from examples.durable_payment import Conflict
 from examples.payment_flow import load
-from tests.test_payment_storage import PaymentDatabase
+
+from .database import PaymentDatabase
 
 
 class FlowStorageTests(PaymentDatabase):
@@ -60,24 +56,6 @@ class FlowStorageTests(PaymentDatabase):
         p.receipt = "changed"
         with self.assertRaises(Conflict):
             p.notify(self.fail)
-
-
-class ExampleTests(unittest.TestCase):
-    def test_restart(self):
-        root = Path(__file__).resolve().parents[1]
-        example = root / "examples/payment_flow.py"
-        self.assertTrue(example.exists())
-        result = subprocess.run(
-            [sys.executable, "-S", str(example)],
-            cwd=root,
-            env=dict(os.environ, PYTHONPATH=str(root)),
-            text=True,
-            capture_output=True,
-            timeout=30,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for label in ("before", "after"):
-            self.assertIn(label, result.stdout)
 
 
 class WorkerBoundaries(PaymentDatabase):

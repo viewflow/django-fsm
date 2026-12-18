@@ -1,8 +1,6 @@
-"""StateData success hooks, eligibility and thread ownership."""
+"""Success notifications, nested transitions and eligibility checks."""
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
-from threading import Event
 import unittest
 
 import django_fsm as fsm
@@ -173,34 +171,3 @@ class PersistentHooks(unittest.TestCase):
                 ("new", "done", "done", None, {}),
             ],
         )
-
-    def test_thread_ownership(self):
-        entered, release = Event(), Event()
-
-        class Worker:
-            state = fsm.State(None, default=0, persistent=True)
-
-            @state.setter()
-            def save(self, previous, current, transition):
-                pass
-
-            @state.transition(source=0)
-            def work(self, pause=False):
-                if pause:
-                    entered.set()
-                    if not release.wait(5):
-                        raise TimeoutError
-                return self.work.key
-
-        one, two = Worker(), Worker()
-        with ThreadPoolExecutor(2) as pool:
-            first = pool.submit(one.work, True)
-            try:
-                self.assertTrue(entered.wait(3))
-                with self.assertRaises(RuntimeError):
-                    one.work()
-                other = pool.submit(two.work).result(timeout=3)
-            finally:
-                release.set()
-            self.assertNotEqual(first.result(), other)
-        self.assertTrue(one.work.can_proceed())

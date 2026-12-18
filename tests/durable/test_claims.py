@@ -1,0 +1,273 @@
+"""Claim acquisition, conflicts and reuse across transition boundaries."""
+
+import unittest
+from uuid import UUID
+
+import django_fsm as fsm
+
+from .payment import payment_type
+
+
+class Conflict(Exception):
+    pass
+
+
+def make_flow():
+    class Job:
+        state = fsm.State(None, default="idle", persistent=True)
+        reject = None
+
+        def __init__(self, record=None):
+            self.record = record or fsm.StateData("idle")
+            self.writes = []
+            self.context = []
+            self.effects = []
+
+        @state.getter()
+        def read(self):
+            return self.record
+
+        @state.setter()
+        def persist(self, previous, current, transition):
+            if current.version == self.reject:
+                raise Conflict
+            self.context.append(previous)
+            self.writes.append((self.state, current))
+            self.record = current
+
+        @state.transition(source="idle", target="running")
+        def run(self, fail=False, nested=False, fail_inner=False):
+            if nested:
+                try:
+                    self.inner(fail_inner)
+                except ValueError:
+                    pass
+            else:
+                self.effects.append(self.run.key)
+            if fail:
+                raise ValueError
+            return self.record.key
+
+        @state.transition(source="running", target="inside")
+        def inner(self, fail):
+            if fail:
+                raise ValueError
+
+        @state.transition(source="running", target="idle")
+        def reset(self):
+            pass
+
+        @state.transition(source="idle", target="other")
+        def other(self):
+            raise AssertionError
+
+        @state.transition(source="idle", conditions=[lambda obj: False])
+        def blocked(self):
+            raise AssertionError
+
+    return Job
+
+
+class ClaimTests(unittest.TestCase):
+    def setUp(self):
+        self.assertTrue(hasattr(fsm, "StateData"), "missing django_fsm.StateData")
+        self.assertFalse(hasattr(fsm.State, "persist"))
+        self.flow = make_flow()
+
+    def test_claim_complete(self):
+        p = self.flow()
+        self.assertTrue(p.run.can_proceed())
+        key = p.run()
+        UUID(key)
+        self.assertEqual([r.version for _, r in p.writes], [1, 2])
+        self.assertEqual([previous.version for previous in p.context], [0, 1])
+        claim, end = [r for _, r in p.writes]
+        self.assertEqual(
+            (claim.value, claim.transition, claim.key), ("idle", "run", key)
+        )
+        self.assertEqual((p.writes[0][0], claim.value), ("running", "idle"))
+        self.assertEqual((end.value, end.version, end.key), ("running", 2, None))
+        self.assertEqual(p.state, "running")
+        with self.assertRaises(fsm.NoTransition):
+            p.run()
+        self.assertEqual(len(p.writes), 2)
+
+    def test_reload_resume_and_clear(self):
+        first = self.flow()
+        with self.assertRaises(ValueError):
+            first.run(fail=True)
+        self.assertEqual(first.state, "idle")
+        retry = self.flow(first.record)
+        self.assertFalse(retry.run.can_proceed())
+        with self.assertRaises(fsm.TransitionNotAllowed):
+            retry.other()
+        self.assertFalse(retry.writes)
+        self.assertEqual(retry.run.retry(first.record.key), first.record.key)
+        self.assertEqual(first.effects, [first.record.key])
+        self.assertEqual(retry.effects, [first.record.key])
+        retry.reset()
+        with self.assertRaises(fsm.RecoveryConflict):
+            retry.run.retry(first.record.key)
+        self.assertNotEqual(retry.run(), first.record.key)
+
+    def test_conflict_at_each_boundary(self):
+        for version in (1, 2):
+            with self.subTest(version=version):
+                p = self.flow()
+                p.reject = version
+                with self.assertRaises(Conflict):
+                    p.run()
+                self.assertEqual(p.state, "idle")
+                self.assertEqual(p.record.version, version - 1)
+                self.assertEqual(len(p.effects), int(version > 1))
+                self.assertEqual(bool(p.record.key), version == 2)
+                with self.assertRaises(RuntimeError):
+                    _ = p.run.key
+
+    def test_nested_local_transitions(self):
+        for fail in (True, False):
+            p = self.flow()
+            p.run(nested=True, fail_inner=fail)
+            self.assertEqual(p.state, "running" if fail else "inside")
+            self.assertEqual(len(p.writes), 1)
+            self.assertIsNone(p.record.key)
+
+    def test_validation_and_access(self):
+        p = self.flow()
+        with self.assertRaises(fsm.TransitionConditionsUnmet):
+            p.blocked()
+        with self.assertRaises(RuntimeError):
+            _ = p.run.key
+        self.assertFalse(hasattr(p.run, "step"))
+        self.assertFalse(p.writes)
+
+    def test_stale_identity_on_new_cycle(self):
+        p = self.flow()
+        key = p.run()
+        p.reset()
+        with self.assertRaises(fsm.RecoveryConflict):
+            p.run.retry(key)
+        self.assertNotEqual(key, p.run())
+
+
+class Job:
+    state = fsm.State(None, default=0, persistent=True)
+
+    def __init__(self, record=None):
+        self.record = record
+        self.saved = []
+        self.effects = []
+
+    @state.getter()
+    def load(self):
+        return self.record
+
+    @state.setter()
+    def persist(self, previous, current, transition):
+        self.saved.append(current)
+        self.record = current
+
+    @state.transition(source=0)
+    def simple(self, fail=False):
+        if fail:
+            raise ValueError
+        return len(self.saved)
+
+    @state.transition(source=0, target=1)
+    def keyed(self):
+        count = len(self.saved)
+        key = self.keyed.key
+        return count, key, self.record.key, len(self.saved)
+
+    @state.transition(source=0, target=1)
+    def outer(self):
+        self.inner()
+
+    @state.transition(source=1, target=2)
+    def inner(self):
+        self.effects.append(self.inner.key)
+
+
+class ObservedJob(Job):
+    state = fsm.State(None, default=0, persistent=True)
+
+    @state.getter()
+    def load(self):
+        return self.record
+
+    @state.setter()
+    def persist(self, previous, current, transition):
+        self.saved.append((previous, current, transition))
+        self.record = current
+
+    @state.transition(source=0, target=1)
+    def work(self):
+        return self.work.key
+
+
+class LazyClaimTests(unittest.TestCase):
+    def test_pure_success_and_failure(self):
+        p = Job()
+        with self.assertRaises(ValueError):
+            p.simple(fail=True)
+        self.assertEqual(p.saved, [])
+        self.assertEqual(p.simple(), 0)
+        self.assertEqual(p.saved, [fsm.StateData(0, version=1)])
+
+    def test_first_access_only(self):
+        p = Job()
+        before, first, second, after = p.keyed()
+        self.assertEqual((before, after, len(p.saved)), (0, 1, 2))
+        self.assertTrue(first)
+        self.assertEqual(first, second)
+
+    def test_retry_claim_before_effect(self):
+        p = Job()
+        p.keyed()
+        claim = p.saved[0]
+        fresh = Job(claim)
+        self.assertEqual(fresh.keyed.retry(claim.key), (0, claim.key, claim.key, 1))
+        self.assertEqual([r.version for r in fresh.saved], [2, 3])
+
+    def test_nested_key_is_rejected_before_effect(self):
+        p = Job()
+        with self.assertRaises(fsm.TransitionNotAllowed):
+            p.outer()
+        self.assertEqual(p.effects, [])
+        self.assertEqual(p.saved, [])
+
+    def test_previous_current_and_transition(self):
+        p = ObservedJob(fsm.StateData(0))
+        key = p.work()
+        claim = fsm.StateData(0, version=1, key=key, transition="work")
+        done = fsm.StateData(1, version=2)
+        self.assertEqual(
+            p.saved, [(fsm.StateData(0), claim, "work"), (claim, done, "work")]
+        )
+        self.assertEqual(p.record, done)
+
+    def test_key_cannot_be_read_from_a_different_method(self):
+        class Flow(Job):
+            @Job.state.transition(source=0, target=1)
+            def wrong(self):
+                return self.keyed.key
+
+        p = Flow()
+        with self.assertRaises(RuntimeError):
+            p.wrong()
+        self.assertFalse(p.saved)
+
+
+class ClaimValidationTests(unittest.TestCase):
+    def test_invalid_claim_never_published(self):
+        class Record(fsm.StateData):
+            def validate(self):
+                super().validate()
+                if self.key:
+                    raise ValueError("claim rejected")
+
+        p = payment_type()()
+        original = p.record = Record("pending")
+        with self.assertRaisesRegex(ValueError, "claim rejected"):
+            p.charge(self.fail)
+        self.assertIs(p.record, original)

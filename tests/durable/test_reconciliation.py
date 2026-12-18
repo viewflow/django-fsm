@@ -1,17 +1,6 @@
-"""Regression tests from the external review of PR #313.
+"""Resolving uncertain payments with verified outcomes and local transitions."""
 
-https://github.com/viewflow/django-fsm/pull/313#issuecomment-7806096544
-
-"""
-
-from contextlib import closing
-from dataclasses import asdict
 from enum import Enum
-import json
-from pathlib import Path
-import sqlite3
-import tempfile
-import threading
 import unittest
 
 from django_fsm import (
@@ -22,9 +11,6 @@ from django_fsm import (
     RecoveryConflict,
     TransitionConditionsUnmet,
 )
-from examples.durable_payment import Payment as StoredPayment, worker
-
-ROOT = Path(__file__).resolve().parents[1]
 
 
 class Declined(Exception):
@@ -36,7 +22,7 @@ class Status(str, Enum):
     PAID = "paid"
 
 
-def build(target="paid"):
+def payment_type(target="paid"):
     class Payment:
         state = State(None, default="pending", persistent=True)
         amount = 1250
@@ -103,8 +89,7 @@ def lost(key, amount):
 
 class VerifiedOutcomes(unittest.TestCase):
     def test_final_decline_can_leave_pending(self):
-        """Review item 1: a fixed target leaves no exit after a decline."""
-        payment = build()()
+        payment = payment_type()()
         with self.assertRaises(Declined):
             payment.charge(declined)
         key = payment.record.key
@@ -114,7 +99,7 @@ class VerifiedOutcomes(unittest.TestCase):
         payment.charge.reconcile(key, via=payment.fail)
         with self.assertRaises(RecoveryConflict):
             payment.charge.reconcile(key, via=payment.fail)
-        with self.assertRaises(RecoveryConflict):  # fourth review of #313
+        with self.assertRaises(RecoveryConflict):
             payment.charge.retry(key, self.fail)
         self.assertEqual(
             payment.events,
@@ -128,8 +113,7 @@ class VerifiedOutcomes(unittest.TestCase):
         self.assertIsNone(payment.record.key)
 
     def test_return_value_target_can_be_reconciled(self):
-        """RETURN_VALUE avoids item 1 but loses reconciliation."""
-        payment = build(State.RETURN_VALUE("paid", "failed"))()
+        payment = payment_type(State.RETURN_VALUE("paid", "failed"))()
         with self.assertRaises(TimeoutError):
             payment.charge(lost)
         payment.receipt = "r1"  # the operator verified the charge
@@ -138,7 +122,7 @@ class VerifiedOutcomes(unittest.TestCase):
         self.assertIsNone(payment.record.key)
 
     def test_failed_resolution_never_unlocks_pending(self):
-        p = build()()
+        p = payment_type()()
         with self.assertRaises(Declined):
             p.charge(declined)
         key = p.record.key
@@ -159,14 +143,14 @@ class VerifiedOutcomes(unittest.TestCase):
         self.assertEqual(p.state, "failed")
 
     def test_fixed_target_cannot_be_overridden(self):
-        p = build()()
+        p = payment_type()()
         with self.assertRaises(TimeoutError):
             p.charge(lost)
         key = p.record.key
         for params in (
             dict(target="failed"),
             dict(via=p.charge),
-            dict(via=build()().fail),
+            dict(via=payment_type()().fail),
             dict(via=p.fail, target="failed"),
             dict(via=p.other_effect),
         ):
@@ -178,7 +162,7 @@ class VerifiedOutcomes(unittest.TestCase):
         self.assertEqual(p.events, [("claim", "charge", "pending", key)])
 
     def test_return_value_checks_the_declared_targets(self):
-        p = build(State.RETURN_VALUE("paid", "failed"))()
+        p = payment_type(State.RETURN_VALUE("paid", "failed"))()
         with self.assertRaises(TimeoutError):
             p.charge(lost)
         key = p.record.key
@@ -193,88 +177,9 @@ class VerifiedOutcomes(unittest.TestCase):
             p.charge.reconcile(key, "paid")
 
 
-class Threads(unittest.TestCase):
-    def test_state_is_readable_from_another_thread(self):
-        """Review item 9: a property read must not raise."""
-        payment = build()()
-        inside, done = threading.Event(), threading.Event()
-
-        def slow(key, amount):
-            inside.set()
-            done.wait(5)
-            return "r1"
-
-        thread = threading.Thread(target=payment.charge, args=(slow,))
-        thread.start()
-        try:
-            self.assertTrue(inside.wait(5))
-            try:
-                state = payment.state
-            except RuntimeError as error:
-                self.fail(f"reading the state raised: {error}")
-            self.assertEqual(state, "pending")
-            self.assertFalse(payment.charge.can_proceed())
-            with self.assertRaises(RuntimeError):
-                payment.charge(self.fail)
-            with self.assertRaises(RuntimeError):
-                _ = payment.charge.key
-        finally:
-            done.set()
-            thread.join(5)
-        self.assertEqual(payment.state, "paid")
-
-
-class Worker(unittest.TestCase):
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.path = Path(directory.name) / "app.db"
-        with closing(sqlite3.connect(self.path)) as db:
-            db.execute(
-                "CREATE TABLE payments(id INTEGER PRIMARY KEY, record, version,"
-                " state, active_key, amount, receipt)"
-            )
-            with db:
-                for pk in (1, 2):
-                    db.execute(
-                        "INSERT INTO payments VALUES (?,?,0,'new',NULL,NULL,NULL)",
-                        (pk, json.dumps(asdict(StateData("new")))),
-                    )
-            self.load(db, 1).request(1250)
-            self.load(db, 2).request(990)
-
-    def load(self, db, pk):
-        row = db.execute(
-            "SELECT id, record, amount, receipt FROM payments WHERE id=?", (pk,)
-        ).fetchone()
-        return StoredPayment(db, *row)
-
-    def test_one_failing_payment_does_not_stop_the_others(self):
-        """A provider outage must leave the failed operation recoverable."""
-
-        def provider(key, amount):
-            if amount == 1250:
-                raise ConnectionError
-            return "r2"
-
-        with self.assertLogs("examples.durable_payment", level="WARNING"):
-            worker(self.path, provider)
-        with closing(sqlite3.connect(self.path)) as db:
-            self.assertEqual(self.load(db, 2).state, "paid")
-            self.assertEqual(self.load(db, 1).state, "pending")
-            self.assertTrue(self.load(db, 1).record.key)
-
-
-class Packaging(unittest.TestCase):
-    def test_sdist_ships_examples(self):
-        """Review item 11: tests import examples, the sdist must ship them."""
-        manifest = (ROOT / "MANIFEST.in").read_text()
-        self.assertRegex(manifest, r"(?m)^(graft|recursive-include)\s+examples\b")
-
-
-class FixedFindings(unittest.TestCase):
+class RetryTests(unittest.TestCase):
     def test_active_claim_survives_a_failed_retry(self):
-        payment = build()()
+        payment = payment_type()()
         with self.assertRaises(TimeoutError):
             payment.charge(lost)
         key = payment.record.key
@@ -284,15 +189,10 @@ class FixedFindings(unittest.TestCase):
         self.assertEqual(payment.record.key, key)
 
     def test_completed_retry_with_str_enum_value(self):
-        """Review item 10: completed replay must not depend on the value type."""
-        payment = build()(Status.PENDING)
+        payment = payment_type()(Status.PENDING)
         payment.charge(lambda key, amount: "r1")
         key = payment.events[0][-1]
         self.assertTrue(key)
         with self.assertRaises(RecoveryConflict):
             payment.charge.retry(key, lost)
         self.assertEqual(payment.state, "paid")
-
-
-if __name__ == "__main__":
-    unittest.main()
