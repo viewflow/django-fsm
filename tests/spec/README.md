@@ -69,6 +69,33 @@ The model still has two application workers.
   A crash before sending can leave an unresolved claim open indefinitely.
 
 TLC explores these finite configurations. The model assumes immutable
-inputs, valid evidence and stable transition definitions. Python execution,
-the database implementation of conditional writes and coordination across
-independent state fields are outside its scope.
+inputs, valid evidence and stable transition definitions.
+
+## Replay Python executions
+
+With the same Java setup and Hypothesis installed, run these checks from
+the repository root.
+
+```sh
+DJANGO_FSM_STATEFUL_EXAMPLES=5000 python -m unittest tests.durable.test_threaded
+python -m tests.spec.trace.check /path/to/tla2tools.jar
+```
+
+The first command runs two Python threads with separate instances, a shared
+in-memory store and a receiver that deduplicates by key. Hypothesis schedules
+the threads at conditional writes, sends and replies. Delivery is a separate
+step. A simulated crash discards the thread and instance while the receiver
+keeps any request in flight. Each run allows two keys, one retry per key
+and two crashes.
+
+The second command generates up to 100 schedules for TLC. The recorder maps
+UUIDs to claim order and collapses steps that leave the abstract state
+unchanged. [TraceSpec](trace/TraceSpec.tla) requires each observed change
+to satisfy `Next` in `durable.tla`. A deadlock at position `pos` means the
+next observation cannot follow it. Two deliberately altered traces check
+that TLC rejects a send without a claim and a payment recorded without a
+charge.
+
+Replay checks safety on finite paths. It cannot establish eventual progress
+or cover every thread interleaving. Database isolation and coordination
+across independent state fields remain outside these checks.
