@@ -53,12 +53,15 @@ class Operation(models.Model):
         if not writes_result:
             # Later transitions depend on the original provider reference.
             rows = rows.filter(**result)
-        elif current.key is None:
-            # The body, retry and reconcile all complete here. Commit only a
-            # usable provider reference. Otherwise the claim stays open.
-            for value in result.values():
-                reference(value)
-            changes.update(result)
+        else:
+            # Only this operation sets the reference. Never overwrite one.
+            rows = rows.filter(**{name: "" for name in result})
+            if current.key is None:
+                # The body, retry and reconcile all complete here. Commit only
+                # a usable provider reference. Otherwise the claim stays open.
+                for value in result.values():
+                    reference(value)
+                changes.update(result)
 
         # Commit the claim before returning the key. Never span a provider call.
         with transaction.atomic(durable=True):
@@ -245,10 +248,13 @@ class Payout(Operation):
 
 
 def process_order(order, stripe):
-    if order.capture.can_proceed():
-        order.capture(stripe)
-    if order.prepare_payouts.can_proceed():
-        order.prepare_payouts()
+    try:
+        if order.capture.can_proceed():
+            order.capture(stripe)
+        if order.prepare_payouts.can_proceed():
+            order.prepare_payouts()
+    except ConcurrentTransition:
+        pass  # Another worker moved the order. Continue from the stored row.
     # The related manager gives each payout this cached order. Another worker
     # may have captured and created the payouts since we loaded it.
     order.refresh_from_db()
@@ -269,4 +275,7 @@ def process_order(order, stripe):
     if failures:
         raise failures[0]
     if order.complete.can_proceed():
-        order.complete()
+        try:
+            order.complete()
+        except ConcurrentTransition:
+            pass  # Another worker settled it.

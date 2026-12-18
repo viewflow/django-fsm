@@ -282,6 +282,57 @@ class TornClaim(unittest.TestCase):
         self.assertIsInstance(seen.get("error"), fsm.RecoveryRequired)
 
 
+class DirectSetRace(unittest.TestCase):
+    def test_set_during_another_threads_transition_is_refused(self):
+        entered, release = threading.Event(), threading.Event()
+
+        class Payment:
+            state = fsm.State(
+                PaymentStatus, default=PaymentStatus.PENDING, persistent=True
+            )
+
+            def __init__(self):
+                self.record = fsm.StateData(PaymentStatus.PENDING)
+
+            @state.getter()
+            def read(self):
+                return self.record
+
+            @state.setter()
+            def save(self, previous, current, transition):
+                self.record = current
+
+            @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.PAID)
+            def charge(self):
+                entered.set()
+                release.wait(5)
+
+        payment = Payment()
+        persistence = Payment.state._persistence
+        original = persistence.current
+        owner = threading.Thread(target=payment.charge)
+
+        caller = threading.get_ident()
+
+        def current(instance):
+            result = original(instance)
+            if threading.get_ident() == caller and not owner.is_alive():
+                # Another thread registers its execution right after this check.
+                owner.start()
+                entered.wait(5)
+            return result
+
+        persistence.current = current
+        try:
+            with self.assertRaisesRegex(RuntimeError, "Another thread"):
+                Payment.state.set(payment, PaymentStatus.PENDING)
+        finally:
+            persistence.current = original
+            release.set()
+            owner.join(5)
+        self.assertEqual(payment.state, "paid")
+
+
 class ReadIsolation(unittest.TestCase):
     """A read is repeated only for an execution on the same instance."""
 

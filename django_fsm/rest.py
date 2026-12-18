@@ -4,6 +4,8 @@
 # This work is licensed under AGPL defined in file 'LICENSE' with the
 # additional permissions of 'LICENSE_EXCEPTION', both part of this package.
 
+from enum import Enum
+
 from rest_framework import serializers
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError, PermissionDenied
@@ -125,7 +127,11 @@ class FlowRESTMixin(object):
 
         return Response(
             {
-                "current_state": current_state,
+                "current_state": (
+                    current_state.value
+                    if isinstance(current_state, Enum)
+                    else current_state
+                ),
                 "transitions": [
                     {
                         "label": transition.label,

@@ -791,6 +791,9 @@ class State:
                 raise RecoveryRequired(
                     f"Resolve the active operation {record.transition} first"
                 )
+            if record is not None:
+                # It started after the check above, before claiming a key.
+                raise RuntimeError("Another thread is executing this state")
             if value != current:
                 raise TransitionNotAllowed(
                     "Change a persistent state through a transition"

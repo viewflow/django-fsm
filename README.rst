@@ -124,7 +124,9 @@ Ordinary states keep their existing ``setter(self, value)`` signature.
 - Match the row ID, immutable amount and the ``value``, ``version`` and
   ``key`` from ``previous``. Raise on conflict.
 - Save ``current`` on every write. Use ``current.value`` for the database
-  state column. The live ``self.state`` can already be ``PaymentStatus.PAID`` while
+  state column. It is the state itself, so a ``str`` enum such as
+  ``PaymentStatus`` stores its text. For a plain ``Enum``, store
+  ``current.value.value``. The live ``self.state`` can already be ``PaymentStatus.PAID`` while
   ``current.value`` is still ``PaymentStatus.PENDING``.
 - When ``current.key is not None``, commit the claim before returning.
   On completion ``current.key is None``. Save the receipt in the same

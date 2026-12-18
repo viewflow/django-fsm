@@ -142,6 +142,31 @@ class Marketplace(unittest.TestCase):
         payout = self.order.payouts.get(pk=payout.pk)
         self.assertEqual((payout.state, payout.read().key), ("pending", key))
 
+    def test_order_taken_by_another_worker_does_not_stop_the_payouts(self):
+        from tests.marketplace.models import process_order
+
+        stale = self.Order.objects.get(pk=self.order.pk)
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        process_order(stale, self.bank)
+        self.assertEqual(stale.state, "settled")
+        self.assertEqual(self.bank.calls(), 6)  # one capture, five transfers
+
+    def test_capture_does_not_overwrite_a_foreign_charge_reference(self):
+        from types import SimpleNamespace
+
+        from django_fsm import ConcurrentTransition
+
+        def capture(key, **params):
+            self.Order.objects.filter(pk=self.order.pk).update(charge_id="ch_other")
+            return self.bank.capture(key, **params)
+
+        with self.assertRaises(ConcurrentTransition):
+            self.order.capture(SimpleNamespace(capture=capture))
+        order = self.Order.objects.get(pk=self.order.pk)
+        self.assertEqual((order.state, order.charge_id), ("authorized", "ch_other"))
+        self.assertTrue(order.read().key)
+
     def test_allocation_key_order_does_not_matter(self):
         order = self.Order.objects.get(pk=self.order.pk)
         order.shares = dict(reversed(list(order.shares.items())))

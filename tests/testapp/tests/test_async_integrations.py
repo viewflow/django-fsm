@@ -1,5 +1,6 @@
 """AC7. Exercise optional sync integrations with valid, writable submissions."""
 
+from enum import Enum
 from importlib.util import find_spec
 from unittest import skipUnless
 from unittest.mock import patch
@@ -162,6 +163,47 @@ class DurableReport:
 
 class DurableActions(ReportActions):
     flow_state = DurableReport.state
+
+
+class PlainStatus(Enum):
+    NEW = "new"
+    DONE = "done"
+
+
+class PlainFlow:
+    state = State(PlainStatus, default=PlainStatus.NEW)
+
+    def __init__(self, report):
+        self.report = report
+
+    @state.transition(source=PlainStatus.DONE, target=PlainStatus.NEW)
+    def reopen(self):
+        pass
+
+
+class PlainEnumRESTTests(TestCase):
+    setUp = SyncIntegrationTests.setUp
+
+    @skipUnless(
+        find_spec("drf_spectacular") and find_spec("rest_framework"),
+        "requires rest extra",
+    )
+    def test_current_state_of_a_plain_enum_renders_as_json(self):
+        from rest_framework.renderers import JSONRenderer
+        from rest_framework.viewsets import ModelViewSet
+        from django_fsm.rest import FlowRESTMixin
+
+        class Views(FlowRESTMixin, ModelViewSet):
+            queryset = Report.objects.all()
+            flow_state = PlainFlow.state
+
+        view = Views()
+        view.request = self.request
+        view.kwargs = {"pk": self.report.pk}
+        data = view.transitions(self.request).data
+        self.assertEqual(
+            JSONRenderer().render(data), b'{"current_state":"new","transitions":[]}'
+        )
 
 
 class PersistentIntegrationTests(TestCase):
