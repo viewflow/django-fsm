@@ -507,9 +507,9 @@ class TransitionBoundMethod:
         return inspect.iscoroutinefunction(self._func)
 
     @property
-    def _supports_sync_view(self) -> bool:
-        # A generic request transaction cannot commit a claim before I/O.
-        return self._state._persistence is None and not self.is_async
+    def is_persistent(self) -> bool:
+        """Whether this transition belongs to a State with persistent=True."""
+        return self._state._persistence is not None
 
     async def _acall(self, *args: Any, **kwargs: Any) -> Any:
         # Identity matters even for equal model instances. Only the outermost

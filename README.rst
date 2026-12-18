@@ -124,6 +124,12 @@ An enclosing transaction can roll back the claim after the provider receives
 the request. The built-in Admin, REST and Viewflow actions hide and reject
 persistent transitions. Have the application schedule work after commit.
 
+Custom integrations can inspect a bound transition's ``is_async`` and
+``is_persistent`` flags without loading state. For example,
+``payment.charge.is_persistent`` reflects the state's ``persistent=True``
+setting. Use ``can_proceed()`` to check whether the current state and
+conditions allow the transition.
+
 Scan pending rows with no active key. Call
 ``payment.charge(provider)`` for each fresh row. A claimed row may belong to a
 live worker. A competing retry can advance the version and invalidate that

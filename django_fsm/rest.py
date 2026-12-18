@@ -134,7 +134,8 @@ class FlowRESTMixin(object):
                         "url": reverse_url(transition.slug),
                     }
                     for transition in state.get_outgoing_transitions(current_state)
-                    if getattr(flow, transition.slug)._supports_sync_view
+                    if not (method := getattr(flow, transition.slug)).is_async
+                    and not method.is_persistent
                 ],
             }
         )
@@ -168,7 +169,11 @@ class FlowRESTMixin(object):
         if not transition or not isinstance(transition, TransitionBoundMethod):
             raise ValidationError({"detail": _("Invalid transition")})
 
-        if not transition._supports_sync_view or not transition.has_perm(request.user):
+        if (
+            transition.is_async
+            or transition.is_persistent
+            or not transition.has_perm(request.user)
+        ):
             raise PermissionDenied
 
         if not transition.can_proceed():

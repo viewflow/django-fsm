@@ -83,8 +83,10 @@ class ModelTransitionView(UpdateModelView):
         ):
             raise SuspiciousOperation
 
-        if not self.transition._supports_sync_view or not self.transition.has_perm(
-            self.request.user
+        if (
+            self.transition.is_async
+            or self.transition.is_persistent
+            or not self.transition.has_perm(self.request.user)
         ):
             raise PermissionDenied
 
@@ -136,7 +138,8 @@ class FlowViewsMixin(metaclass=ViewsetMeta):
                 transition.has_perm(flow, request.user),
             )
             for transition in state.get_outgoing_transitions(state.get(flow))
-            if getattr(flow, transition.slug)._supports_sync_view
+            if not (method := getattr(flow, transition.slug)).is_async
+            and not method.is_persistent
         ]
 
         additional_actions = [
