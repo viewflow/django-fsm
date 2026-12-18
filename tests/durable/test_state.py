@@ -12,6 +12,35 @@ class Conflict(Exception):
 
 
 class PersistentStateTests(unittest.TestCase):
+    def test_bound_transition_execution_flags(self):
+        class Flow:
+            local = fsm.State(None, default="idle")
+            durable = fsm.State(None, default="idle", persistent=True)
+
+            @durable.getter()
+            def load(self):
+                raise AssertionError("Inspecting a transition must not load state")
+
+            @local.transition(source="idle")
+            def run(self):
+                pass
+
+            @local.transition(source="idle")
+            async def fetch(self):
+                pass
+
+            @durable.transition(source="idle")
+            def charge(self):
+                pass
+
+        flow = Flow()
+        self.assertFalse(flow.run.is_async)
+        self.assertFalse(flow.run.is_persistent)
+        self.assertTrue(flow.fetch.is_async)
+        self.assertFalse(flow.fetch.is_persistent)
+        self.assertFalse(flow.charge.is_async)
+        self.assertTrue(flow.charge.is_persistent)
+
     def test_direct_set_cannot_bypass_persistence(self):
         """Direct assignment cannot bypass the conditional write."""
 
