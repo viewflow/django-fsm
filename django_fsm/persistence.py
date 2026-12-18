@@ -65,6 +65,9 @@ class Persistence:
         self.state = state
         # The owner thread ID reserves the instance during the initial getter.
         self.active: dict[int, Execution | int] = {}
+        # Bumped whenever an execution starts or ends. A getter read that
+        # overlaps one may mix fields the setter is still publishing.
+        self.generation = 0
         self.lock = Lock()
 
     def current(self, obj: Any) -> Execution | None:
@@ -82,20 +85,25 @@ class Persistence:
 
     def inspect(self, obj: Any) -> tuple[Any, StateData | None]:
         """Only the owner sees the live target and may enter nested calls."""
-        with self.lock:
-            active = self.active.get(id(obj))
-            if isinstance(active, Execution):
-                if active.owner != get_ident():
-                    return active.record.value, active.record
-                return active.value, None
-            if active == get_ident():
-                raise RuntimeError("Cannot reenter a state getter")
-        # No snapshot yet. Read independently, outside the registry lock.
-        record = self.read(obj)
-        with self.lock:
-            current = self.active.get(id(obj))
-            if isinstance(current, Execution):
-                return current.record.value, current.record
+        while True:
+            with self.lock:
+                active = self.active.get(id(obj))
+                if isinstance(active, Execution):
+                    if active.owner != get_ident():
+                        return active.record.value, active.record
+                    return active.value, None
+                if active == get_ident():
+                    raise RuntimeError("Cannot reenter a state getter")
+                generation = self.generation
+            # No snapshot yet. Read independently, outside the registry lock.
+            record = self.read(obj)
+            with self.lock:
+                current = self.active.get(id(obj))
+                if isinstance(current, Execution):
+                    return current.record.value, current.record
+                if self.generation == generation:
+                    break
+            # An execution started and ended during the read. Read again.
         busy = current is not None or record.transition is not None
         return record.value, record if busy else None
 
@@ -229,6 +237,7 @@ class Persistence:
                 if id(obj) in self.active:
                     raise RuntimeError("Concurrent transition on the same instance")
                 self.active[id(obj)] = get_ident()
+                self.generation += 1
             try:
                 execution = Execution(self.read(obj), method)
                 with self.lock:
@@ -236,6 +245,7 @@ class Persistence:
             except BaseException:
                 with self.lock:
                     del self.active[id(obj)]
+                    self.generation += 1
                 raise
         elif not execution.depth or execution.writing or execution.failed:
             raise RuntimeError("Cannot nest a transition outside the active method")
@@ -314,6 +324,7 @@ class Persistence:
             if outer:
                 with self.lock:
                     del self.active[id(obj)]
+                    self.generation += 1
         if outer:
             for notify in execution.notifications:
                 _require_sync(notify(), "a synchronous success hook")

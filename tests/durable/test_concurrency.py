@@ -102,3 +102,60 @@ class ThreadOwnershipTests(unittest.TestCase):
             leave.set()
             worker.join(5)
         self.assertEqual(p.state, "paid")
+
+
+class TornRead(unittest.TestCase):
+    """The getter reads several attributes and the setter publishes the
+    committed record field by field. A reader that starts before the owner
+    registers and finishes after it leaves must not return the mix."""
+
+    def test_read_overlapping_a_whole_execution_is_repeated(self):
+        in_setter, owner_done = threading.Event(), threading.Event()
+
+        class Payment:
+            state = fsm.State(None, default="pending", persistent=True)
+
+            def __init__(self):
+                self.value, self.version = "pending", 0
+                self.key = self.transition = None
+                self.reader = None
+
+            @state.getter()
+            def read(self):
+                value = self.value
+                if threading.get_ident() == self.reader:
+                    # The reader is preempted in the middle of the getter.
+                    in_setter.wait(5)
+                    owner_done.wait(5)
+                return fsm.StateData(value, self.version, self.key, self.transition)
+
+            @state.setter()
+            def save(self, previous, current, transition):
+                if current.key is None:
+                    in_setter.set()
+                self.value, self.version = current.value, current.version
+                self.key, self.transition = current.key, current.transition
+
+            @state.transition(source="pending", target="paid")
+            def charge(self, provider):
+                provider(self.charge.key)
+
+        payment = Payment()
+        seen = {}
+
+        def reader():
+            payment.reader = threading.get_ident()
+            seen["state"] = payment.state
+
+        thread = threading.Thread(target=reader)
+        thread.start()
+        while not thread.is_alive():
+            pass
+        # Let the reader take its first registry snapshot before the owner runs.
+        threading.Event().wait(0.1)
+        payment.charge(lambda key: None)
+        owner_done.set()
+        thread.join(5)
+        self.assertEqual(payment.read(), fsm.StateData("paid", 2))
+        self.assertEqual(seen["state"], "paid")
+
