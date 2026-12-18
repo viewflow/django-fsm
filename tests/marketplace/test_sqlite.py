@@ -55,6 +55,15 @@ class Marketplace(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 17)
 
+    def test_order_and_payout_restore_their_own_status(self):
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        self.order.refresh_from_db()
+        payout = self.order.payouts.first()
+        self.assertIs(self.order.fsm, self.Order.Status.SETTLING)
+        self.assertIs(payout.fsm, self.Payout.Status.PENDING)
+        self.assertEqual((self.order.state, payout.state), ("settling", "pending"))
+
     def test_reconcile_after_crash(self):
         from tests.marketplace.models import process_order
 

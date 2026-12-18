@@ -13,6 +13,17 @@ from .database import PaymentDatabase
 
 
 class SQLiteTests(PaymentDatabase):
+    def test_payment_status_survives_reload(self):
+        from .durable_payment import PaymentStatus
+
+        payment = self.load()
+        self.assertIs(payment.state, PaymentStatus.NEW)
+        payment.request(1250)
+        self.assertIs(payment.state, PaymentStatus.PENDING)
+        self.assertIs(self.load().state, PaymentStatus.PENDING)
+        state, record = self.db.execute("SELECT state, record FROM payments").fetchone()
+        self.assertEqual((state, json.loads(record)["value"]), ("pending", "pending"))
+
     def test_request_rollback(self):
         self.db.execute("""CREATE TRIGGER fail BEFORE UPDATE ON payments
             WHEN NEW.state='pending' BEGIN SELECT RAISE(ABORT,'fail'); END""")
