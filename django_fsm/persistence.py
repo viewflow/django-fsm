@@ -192,6 +192,9 @@ class Persistence:
             or via._instance is not method._instance
             or via._state is not self.state
             or via._descriptor is method._descriptor
+            # The stored operation is identified by name. A subclass can
+            # redeclare it with a new descriptor under the same name.
+            or via._func.__name__ == method._func.__name__
             or via.is_async
         ):
             raise RecoveryConflict(
@@ -263,7 +266,10 @@ class Persistence:
         if (
             not outer
             and execution.resolving
-            and method._descriptor is execution.descriptor
+            and (
+                method._descriptor is execution.descriptor
+                or method._func.__name__ == execution.record.transition
+            )
         ):
             raise RecoveryConflict("Cannot reenter the interrupted transition")
 

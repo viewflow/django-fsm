@@ -196,3 +196,83 @@ class RetryTests(unittest.TestCase):
         with self.assertRaises(RecoveryConflict):
             payment.charge.retry(key, lost)
         self.assertEqual(payment.state, "paid")
+
+
+def redeclared_payment(fail_body=None):
+    class Base:
+        state = State(None, default="pending", persistent=True)
+
+        def __init__(self):
+            self.record = StateData("pending")
+            self.calls = []
+
+        @state.getter()
+        def read(self):
+            return self.record
+
+        @state.setter()
+        def save(self, previous, current, transition):
+            self.record = current
+
+        @state.transition(source=["pending", "failed"], target="paid")
+        def charge(self, provider=None):
+            self.calls.append("base charge")
+
+        @state.transition(source="pending", target="failed")
+        def fail(self):
+            if fail_body:
+                fail_body(self)
+
+        @state.transition(source="failed", target="closed")
+        def close(self):
+            self.calls.append("close")
+
+    class Sub(Base):
+        # Redeclared with a new descriptor under the same stored name.
+        @Base.state.transition(source="pending", target="paid")
+        def charge(self, provider):
+            provider(self.charge.key)
+
+    return Sub
+
+
+class RedeclaredTransitionTests(unittest.TestCase):
+    """The stored operation name, not the descriptor, identifies it."""
+
+    def interrupted(self, Sub):
+        payment = Sub()
+
+        def lost(key):
+            raise TimeoutError
+
+        with self.assertRaises(TimeoutError):
+            payment.charge(lost)
+        return payment, payment.record.key
+
+    def test_via_cannot_be_the_base_declaration_of_the_operation(self):
+        Sub = redeclared_payment()
+        payment, key = self.interrupted(Sub)
+        claimed = payment.record
+        with self.assertRaises(RecoveryConflict):
+            payment.charge.reconcile(key, via=super(Sub, payment).charge)
+        self.assertEqual(payment.record, claimed)
+        self.assertEqual(payment.calls, [])
+
+    def test_via_cannot_reenter_the_base_declaration(self):
+        def fail_body(payment):
+            super(type(payment), payment).charge()
+
+        Sub = redeclared_payment(fail_body)
+        payment, key = self.interrupted(Sub)
+        claimed = payment.record
+        with self.assertRaises(RecoveryConflict):
+            payment.charge.reconcile(key, via=payment.fail)
+        self.assertEqual(payment.record, claimed)
+        self.assertEqual(payment.calls, [])
+
+    def test_other_local_transitions_still_resolve(self):
+        Sub = redeclared_payment(lambda payment: payment.close())
+        payment, key = self.interrupted(Sub)
+        payment.charge.reconcile(key, via=payment.fail)
+        self.assertEqual(payment.record, StateData("closed", version=2))
+        self.assertEqual(payment.calls, ["close"])
