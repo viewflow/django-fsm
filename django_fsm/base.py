@@ -879,7 +879,7 @@ class State:
                     raise ValueError("Stacked transitions must use the same State")
                 descriptor = func
             else:
-                self._check_sync(func, f"transition: {func.__name__}")
+                self._check_sync(func, "transition")
                 descriptor = TransitionDescriptor(self, func)
 
             source_list = source
@@ -904,7 +904,7 @@ class State:
 
     def super(self) -> Any:
         def _wrapper(func: Any) -> Any:
-            self._check_sync(func, f"transition: {func.__name__}")
+            self._check_sync(func, "transition")
             return SuperTransitionDescriptor(self, func)
 
         return _wrapper

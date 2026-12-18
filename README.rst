@@ -176,8 +176,9 @@ the receiver's evidence.
   ``payment.charge.reconcile(key, via=payment.fail)``. Its conditions and
   method run before a single write records the failure and clears the claim.
   The method must take no additional arguments and perform no external work.
-  It may call nested local transitions. They commit together and cannot
-  claim another key or reenter the interrupted operation.
+  It may call nested local transitions on the same ``State`` of this instance.
+  They commit together and cannot claim another key or reenter the
+  interrupted operation.
   The setter receives ``transition == 'fail'``. Only save a new
   receipt on successful payment.
 - If ``charge`` uses ``State.RETURN_VALUE(PaymentStatus.PAID, PaymentStatus.FAILED)``, pass
@@ -219,10 +220,22 @@ generator getter, setter, success hook, condition or ``GET_STATE`` resolver.
 A call that still returns an awaitable or a generator, such as a ``this.*``
 condition, raises ``TypeError`` before anything is written. Permissions may
 stay async for ``ahas_transition_perm()``.
-A transition that claims a key cannot run nested transitions, before or
-after the claim: ``reconcile`` commits only the declared target and could not
-repeat their state changes. Nested transitions remain for local chains and
-for the ``via`` method of a recovery.
+
+On the same instance and ``State``, a transition that claims a key cannot
+run nested transitions before or after the claim. ``reconcile`` commits
+only the declared target and cannot replay nested state changes.
+Local transitions can still nest and commit together, including during
+recovery with ``via``.
+
+Each persistent ``State`` on an object has its own operation key and commits
+independently. If ``charge()`` calls ``ship()`` on a different ``State`` and
+then fails, the shipment may already have committed. Retrying ``charge()``
+can start another shipment with a new key if ``ship()`` is still eligible.
+
+Coordinate these operations in the worker. After a restart, reload the
+order and check both states. For example, start shipping only when payment
+is committed as paid and delivery is still pending with no active key.
+
 Change a persistent state only through transitions. Outside a transition,
 ``State.set`` accepts only the current value and raises ``RecoveryRequired``
 while an operation is active.

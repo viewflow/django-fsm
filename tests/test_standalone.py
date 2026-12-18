@@ -2,6 +2,7 @@ import asyncio
 from contextlib import closing
 import unittest
 from enum import Enum
+from functools import partial
 import django_fsm as fsm
 
 
@@ -32,6 +33,23 @@ class Review:
 
 
 class StandaloneFSMTest(unittest.TestCase):
+    def test_transition_with_partial(self):
+        def record(events, instance):
+            events.append(instance)
+
+        events = []
+
+        class Flow:
+            state = fsm.State(ReviewState, default=ReviewState.DRAFT)
+            publish = state.transition(
+                source=ReviewState.DRAFT, target=ReviewState.PUBLISHED
+            )(partial(record, events))
+
+        flow = Flow()
+        flow.publish()
+        self.assertEqual(events, [flow])
+        self.assertEqual(flow.state, ReviewState.PUBLISHED)
+
     def test_state_flow(self):
         review = Review()
         self.assertEqual(review.state, ReviewState.DRAFT)
