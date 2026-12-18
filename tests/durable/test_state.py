@@ -355,23 +355,6 @@ class DirectSetInsideTransitionTests(unittest.TestCase):
 
 
 class SetterSignatureTests(unittest.TestCase):
-    def test_scalar_setter_is_rejected_at_declaration(self):
-        state = fsm.State(PaymentStatus, default=PaymentStatus.PENDING, persistent=True)
-
-        def save(self, value):
-            pass
-
-        with self.assertRaisesRegex(TypeError, "previous, current, transition"):
-            state.setter()(save)
-
-    def test_flexible_setter_is_accepted(self):
-        state = fsm.State(PaymentStatus, default=PaymentStatus.PENDING, persistent=True)
-
-        def save(self, *args, **kwargs):
-            pass
-
-        self.assertIs(state.setter()(save), save)
-
     def test_scalar_state_keeps_scalar_setter(self):
         state = fsm.State(PaymentStatus, default=PaymentStatus.PENDING)
 

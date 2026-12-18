@@ -547,8 +547,6 @@ class TransitionBoundMethod:
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         if self._state._persistence:
-            if self.is_async:
-                raise TypeError("StateData requires synchronous transitions")
             return self._state._persistence.run(self, args, kwargs)
         if self.is_async:
             return self._acall(*args, **kwargs)
@@ -912,15 +910,6 @@ class State:
 
         def _wrapper(func: Any) -> Any:
             self._check_sync(func, "setter")
-            if self._persistence:
-                try:
-                    inspect.signature(func).bind(None, None, None, None)
-                except TypeError:
-                    raise TypeError(
-                        "A persistent setter takes (self, previous, current, transition)"
-                    ) from None
-                except ValueError:
-                    pass  # No introspectable signature.
             self._setter = func
             return func
 

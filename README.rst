@@ -219,6 +219,11 @@ does an ``async def`` getter, setter, success hook, condition or
 Change a persistent state only through transitions. Outside a transition,
 ``State.set`` accepts only the current value and raises ``RecoveryRequired``
 while an operation is active.
+A persistent instance belongs to one thread. Load a separate instance in
+each thread or worker, and let the conditional write coordinate them.
+A transition called from another thread while one runs raises
+``RuntimeError``. Reads from another thread meanwhile are not guaranteed to
+be consistent.
 
 Register each hook once per shared ``State``. The decorators
 ``@state.getter()``, ``@state.setter()`` and ``@state.on_success()`` each store

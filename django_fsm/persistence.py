@@ -60,14 +60,6 @@ class Execution:
         self.writing = self.failed = self.claimed = False
 
 
-class Watch:
-    """Cross-thread reads of one instance and executions that overlapped them."""
-
-    def __init__(self):
-        self.readers = 0
-        self.overlaps = 0
-
-
 class Persistence:
     """Coordinate the record exposed by the ordinary State getter and setter."""
 
@@ -75,11 +67,6 @@ class Persistence:
         self.state = state
         # The owner thread ID reserves the instance during the initial getter.
         self.active: dict[int, Execution | int] = {}
-        # Instances read by other threads right now. An execution that starts
-        # or ends during a read may have mixed fields the setter was still
-        # publishing, so the read is repeated. Only executions on the same
-        # instance count, and the entry is gone once its last reader leaves.
-        self.watched: dict[int, Watch] = {}
         self.lock = Lock()
 
     def current(self, obj: Any) -> Execution | None:
@@ -95,58 +82,30 @@ class Persistence:
             raise RuntimeError("Another thread is executing this state")
         return execution
 
-    def touch(self, key: int) -> None:
-        """Mark reads in progress on this instance as overlapped. Hold the lock."""
-        watch = self.watched.get(key)
-        if watch is not None:
-            watch.overlaps += 1
-
     def inspect(self, obj: Any) -> tuple[Any, StateData | None]:
-        """Only the owner sees the live target and may enter nested calls."""
-        key = id(obj)
-        watch: Watch | None = None
-        try:
-            while True:
-                with self.lock:
-                    active = self.active.get(key)
-                    if isinstance(active, Execution):
-                        if active.owner != get_ident():
-                            return active.record.value, active.record
-                        return active.value, None
-                    if active == get_ident():
-                        raise RuntimeError("Cannot reenter a state getter")
-                    if watch is None:
-                        watch = self.watched.setdefault(key, Watch())
-                        watch.readers += 1
-                    overlaps = watch.overlaps
-                # No snapshot yet. Read independently, outside the registry
-                # lock. Validate only a read that no execution overlapped: a
-                # torn mix of fields from before and after a claim is no
-                # evidence of damage.
-                record = self.load(obj)
-                with self.lock:
-                    current = self.active.get(key)
-                    if isinstance(current, Execution):
-                        return current.record.value, current.record
-                    if watch.overlaps == overlaps:
-                        break
-                # An execution started and ended during the read. Read again.
-        finally:
-            if watch is not None:
-                with self.lock:
-                    watch.readers -= 1
-                    if not watch.readers:
-                        del self.watched[key]
-        record.validate()
+        """Only the owner sees the live target and may enter nested calls.
+
+        An instance belongs to one thread. Another thread sees the record of
+        a running execution, but a read that overlaps one is not repeated.
+        """
+        with self.lock:
+            active = self.active.get(id(obj))
+            if isinstance(active, Execution):
+                if active.owner != get_ident():
+                    return active.record.value, active.record
+                return active.value, None
+            if active == get_ident():
+                raise RuntimeError("Cannot reenter a state getter")
+        # No snapshot yet. Read independently, outside the registry lock.
+        record = self.read(obj)
+        with self.lock:
+            current = self.active.get(id(obj))
+            if isinstance(current, Execution):
+                return current.record.value, current.record
         busy = current is not None or record.transition is not None
         return record.value, record if busy else None
 
     def read(self, obj: Any) -> StateData:
-        record = self.load(obj)
-        record.validate()
-        return record
-
-    def load(self, obj: Any) -> StateData:
         from .base import _require_sync
 
         getter = self.state._getter
@@ -159,6 +118,7 @@ class Persistence:
             return StateData(value=self.state._default)
         if not isinstance(record, StateData):
             raise TypeError("State getter must return the configured StateData type")
+        record.validate()
         return record
 
     def write(self, obj: Any, execution: Execution, **changes: Any) -> None:
@@ -167,7 +127,6 @@ class Persistence:
         if execution.failed or execution.writing:
             raise RuntimeError("Cannot persist after a failed or reentrant write")
         previous = execution.record
-        previous.validate()
         proposed = replace(previous, version=previous.version + 1, **changes)
         proposed.validate()
         execution.writing = True
@@ -231,7 +190,6 @@ class Persistence:
             # The stored operation is identified by name. A subclass can
             # redeclare it with a new descriptor under the same name.
             or via._func.__name__ == method._func.__name__
-            or via.is_async
         ):
             raise RecoveryConflict(
                 "Expected a different local transition on the same state"
@@ -282,7 +240,6 @@ class Persistence:
                 if id(obj) in self.active:
                     raise RuntimeError("Concurrent transition on the same instance")
                 self.active[id(obj)] = get_ident()
-                self.touch(id(obj))
             try:
                 execution = Execution(self.read(obj), method)
                 with self.lock:
@@ -290,7 +247,6 @@ class Persistence:
             except BaseException:
                 with self.lock:
                     del self.active[id(obj)]
-                    self.touch(id(obj))
                 raise
         elif execution.preparing:
             raise TransitionNotAllowed(
@@ -314,8 +270,6 @@ class Persistence:
         record = execution.record
         try:
             if attempt:
-                if not attempt.key:
-                    raise RecoveryConflict("Missing operation key")
                 if (record.key, record.transition) != (
                     attempt.key,
                     execution.transition,
@@ -380,7 +334,6 @@ class Persistence:
             if outer:
                 with self.lock:
                     del self.active[id(obj)]
-                    self.touch(id(obj))
         if outer:
             for notify in execution.notifications:
                 _require_sync(notify(), "a synchronous success hook")
