@@ -764,7 +764,18 @@ class State:
             if execution:
                 execution.value = value
                 return
-            value = replace(self._persistence.read(instance), value=value)
+            # Outside a transition nothing calls the persist hook. Only allow
+            # writing the current value back, as admin does on creation.
+            record = self._persistence.read(instance)
+            if record.key is not None:
+                raise RecoveryRequired(
+                    f"Resolve the active operation {record.transition} first"
+                )
+            if value != record.value:
+                raise TransitionNotAllowed(
+                    "Change a persistent state through a transition"
+                )
+            value = replace(record, value=value)
         self._store(instance, value)
 
     def _register_func(self, func: Any) -> None:

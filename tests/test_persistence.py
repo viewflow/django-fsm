@@ -89,6 +89,56 @@ class PersistenceTests(unittest.TestCase):
         self.assertFalse(hasattr(p.run, "step"))
         self.assertFalse(p.writes)
 
+    def test_direct_set_cannot_bypass_persistence(self):
+        """A direct State.set skips the persist hook and the conditional write."""
+
+        class Payment:
+            state = fsm.State(None, default="pending")
+
+            def __init__(self):
+                self.record = fsm.StateData("pending")
+                self.saved = []
+
+            @state.getter()
+            def read(self):
+                return self.record
+
+            @state.setter()
+            def store(self, record):
+                self.record = record
+
+            @state.persist()
+            def save(self, write):
+                self.saved.append(self.record)
+
+            @state.transition(source="pending", target="paid")
+            def charge(self, provider):
+                provider(self.charge.key)
+
+        def lost(key):
+            raise TimeoutError
+
+        fresh = Payment()
+        Payment.state.set(fresh, "pending")  # admin writes the current value back
+        self.assertEqual(fresh.record, fsm.StateData("pending"))
+        with self.assertRaises(fsm.TransitionNotAllowed):
+            Payment.state.set(fresh, "paid")
+        self.assertEqual(fresh.record, fsm.StateData("pending"))
+
+        p = Payment()
+        with self.assertRaises(TimeoutError):
+            p.charge(lost)
+        claimed, key = p.record, p.record.key
+        for value in ("paid", "pending"):
+            with self.subTest(value=value):
+                with self.assertRaises(fsm.RecoveryRequired):
+                    Payment.state.set(p, value)
+                self.assertEqual(p.record, claimed)
+        p.charge.reconcile(key)
+        self.assertEqual(p.state, "paid")
+        self.assertIsNone(p.record.key)
+        self.assertEqual(len(p.saved), 2)
+
     def test_async_transition_rejected_at_declaration(self):
         """A persistent async transition could never run, so don't list it."""
         for persist_first in (True, False):

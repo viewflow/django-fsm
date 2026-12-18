@@ -176,6 +176,20 @@ class PersistentIntegrationTests(TestCase):
     @skipUnless(
         find_spec("viewflow") and find_spec("viewflow.urls"), "requires django-viewflow"
     )
+    def test_admin_create_writes_current_state_back(self):
+        from django_fsm.admin import FlowAdminMixin
+
+        class Admin(DurableActions, FlowAdminMixin, ModelAdmin):
+            pass
+
+        admin = Admin(Report, AdminSite())
+        with patch.object(ModelAdmin, "save_model") as save:
+            admin.save_model(self.request, self.report, None, change=False)
+        save.assert_called_once()
+
+    @skipUnless(
+        find_spec("viewflow") and find_spec("viewflow.urls"), "requires django-viewflow"
+    )
     def test_viewflow(self):
         from viewflow.urls import DetailViewMixin, ModelViewset
         from django_fsm.viewset import FlowViewsMixin

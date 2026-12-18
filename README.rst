@@ -179,6 +179,9 @@ Transition names identify saved operations. Before renaming or removing a
 method, stop new claims and resolve open ones, including those under manual review.
 Persistent transitions are synchronous. Declaring an ``async def`` transition
 on a persistent ``State`` raises ``TypeError``, in either declaration order.
+Change a persistent state only through transitions. Outside a transition,
+``State.set`` accepts only the current value and raises ``RecoveryRequired``
+while an operation is active.
 Register ``@state.persist()`` once per shared ``State``. A subclass override
 does not replace the registered function. Registering again affects all
 classes sharing that state. For subclass-specific storage, have the hook
