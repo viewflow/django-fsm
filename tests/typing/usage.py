@@ -14,7 +14,6 @@ from django_fsm import (
     RETURN_VALUE,
     State,
     StateData,
-    PendingWrite,
     can_proceed,
     chart,
     has_transition_perm,
@@ -139,11 +138,14 @@ async def use_async(job: AsyncJob, user: Any) -> int:
 
 
 class Durable:
-    state = State(Stage, default=Stage.NEW)
+    state = State(Stage, default=Stage.NEW, persistent=True)
     record = StateData(Stage.NEW)
 
-    @state.persist()
-    def save(self, write: PendingWrite) -> None:
-        previous: StateData = write.previous
-        version: int = previous.version
-        phase: str = write.phase
+    @state.getter()
+    def load(self) -> StateData:
+        return self.record
+
+    @state.setter()
+    def save(self, previous: StateData, current: StateData, transition: str) -> None:
+        assert current.version == previous.version + 1
+        self.record = current

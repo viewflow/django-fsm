@@ -9,7 +9,7 @@ import django_fsm as fsm
 
 
 class Flow:
-    state = fsm.State(None, default="new")
+    state = fsm.State(None, default="new", persistent=True)
 
     def __init__(self, record=None):
         self.record = record or fsm.StateData("new")
@@ -21,15 +21,12 @@ class Flow:
         return self.record
 
     @state.setter()
-    def update(self, record):
-        self.record = record
-
-    @state.persist()
-    def save(self, write):
-        phase = write.phase
+    def save(self, previous, current, transition):
+        phase = "claim" if current.key is not None else "complete"
         self.events.append(phase)
         if self.reject and phase == "complete":
             raise LookupError("stale")
+        self.record = current
 
     @state.on_success()
     def notify(self, method, source, target, **kwargs):
@@ -181,10 +178,10 @@ class PersistentHooks(unittest.TestCase):
         entered, release = Event(), Event()
 
         class Worker:
-            state = fsm.State(None, default=0)
+            state = fsm.State(None, default=0, persistent=True)
 
-            @state.persist()
-            def save(self, write):
+            @state.setter()
+            def save(self, previous, current, transition):
                 pass
 
             @state.transition(source=0)

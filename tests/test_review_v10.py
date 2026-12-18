@@ -17,7 +17,7 @@ class Declined(Exception):
 
 def build(target="paid", nested_fail=False):
     class Payment:
-        state = State(None, default="pending")
+        state = State(None, default="pending", persistent=True)
 
         def __init__(self):
             self.record = StateData("pending")
@@ -33,12 +33,8 @@ def build(target="paid", nested_fail=False):
             return self.record
 
         @state.setter()
-        def store(self, record):
-            self.record = record
-
-        @state.persist()
-        def save(self, write):
-            pass
+        def save(self, previous, current, transition):
+            self.record = current
 
         @state.transition(source="pending", target=target)
         def charge(self, provider):
@@ -161,13 +157,11 @@ class Readers(unittest.TestCase):
 
 
 class VerifiedTargets(unittest.TestCase):
-    def test_pending_write_export(self):
+    def test_no_pending_write_export(self):
         import django_fsm
 
-        self.assertIn("PendingWrite", django_fsm.__all__)
-        self.assertIsInstance(
-            django_fsm.PendingWrite(StateData("new"), "go", "claim").previous, StateData
-        )
+        self.assertNotIn("PendingWrite", django_fsm.__all__)
+        self.assertFalse(hasattr(django_fsm, "PendingWrite"))
 
     def test_get_state_uses_verified_target_without_recomputing(self):
         from django_fsm import InvalidTargetState
@@ -238,7 +232,7 @@ class VerifiedTargets(unittest.TestCase):
 
 def build_invoice():
     class Invoice:
-        state = State(None, default="awaiting")
+        state = State(None, default="awaiting", persistent=True)
 
         def __init__(self):
             self.record = StateData("awaiting")
@@ -248,12 +242,8 @@ def build_invoice():
             return self.record
 
         @state.setter()
-        def store(self, record):
-            self.record = record
-
-        @state.persist()
-        def save(self, write):
-            pass
+        def save(self, previous, current, transition):
+            self.record = current
 
         @state.transition(source="awaiting", target="awaiting")
         def remind(self, mailer):

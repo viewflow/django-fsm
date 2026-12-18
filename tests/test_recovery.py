@@ -24,7 +24,7 @@ class Conflict(Exception):
 
 def payment_type():
     class Payment:
-        state = fsm.State(None, default="pending")
+        state = fsm.State(None, default="pending", persistent=True)
 
         def __init__(self, record=None):
             self.record = record or fsm.StateData("pending")
@@ -38,15 +38,12 @@ def payment_type():
             return self.record
 
         @state.setter()
-        def update(self, value):
-            self.record = value
-
-        @state.persist()
-        def save(self, write):
-            phase = write.phase
+        def save(self, previous, current, transition):
+            phase = "claim" if current.key is not None else "complete"
             if self.reject:
                 raise Conflict
             self.events.append(phase)
+            self.record = current
 
         @state.on_success()
         def notify(self, *args):
@@ -221,7 +218,7 @@ class Status(Enum):
 
 
 class Payment:
-    state = fsm.State(Status, default=Status.PENDING)
+    state = fsm.State(Status, default=Status.PENDING, persistent=True)
     amount = 1250
     allowed = True
     reject = False
@@ -235,14 +232,11 @@ class Payment:
         return self.record
 
     @state.setter()
-    def store(self, record):
-        self.record = record
-
-    @state.persist()
-    def save(self, write):
-        self.writes.append(write)
-        if self.reject and write.phase == "complete":
+    def save(self, previous, current, transition):
+        self.writes.append((previous, current, transition))
+        if self.reject and current.key is None:
             raise LookupError
+        self.record = current
 
     @state.transition(
         source=Status.PENDING,

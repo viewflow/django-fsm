@@ -38,7 +38,7 @@ class Status(str, Enum):
 
 def build(target="paid"):
     class Payment:
-        state = State(None, default="pending")
+        state = State(None, default="pending", persistent=True)
         amount = 1250
 
         def __init__(self, value="pending"):
@@ -53,16 +53,18 @@ def build(target="paid"):
             return self.record
 
         @state.setter()
-        def store(self, record):
-            self.record = record
-
-        @state.persist()
-        def save(self, write):
+        def save(self, previous, current, transition):
             if self.reject:
                 raise LookupError("stale")
             self.events.append(
-                (write.phase, write.transition, self.record.value, self.record.key)
+                (
+                    "claim" if current.key is not None else "complete",
+                    transition,
+                    current.value,
+                    current.key,
+                )
             )
+            self.record = current
 
         @state.on_success()
         def notify(self, method, source, target):

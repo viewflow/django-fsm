@@ -19,7 +19,7 @@ class Conflict(Exception):
 class PersistenceTests(unittest.TestCase):
     def setUp(self):
         self.assertTrue(hasattr(fsm, "StateData"), "AC7: missing django_fsm.StateData")
-        self.assertTrue(hasattr(fsm.State, "persist"), "AC9: missing State.persist")
+        self.assertFalse(hasattr(fsm.State, "persist"))
         self.flow = make_flow()
 
     def test_claim_complete(self):
@@ -28,7 +28,7 @@ class PersistenceTests(unittest.TestCase):
         key = p.run()
         UUID(key)
         self.assertEqual([r.version for _, r in p.writes], [1, 2])
-        self.assertEqual([w.previous.version for w in p.context], [0, 1])
+        self.assertEqual([previous.version for previous in p.context], [0, 1])
         claim, end = [r for _, r in p.writes]
         self.assertEqual(
             (claim.value, claim.transition, claim.key), ("idle", "run", key)
@@ -93,7 +93,7 @@ class PersistenceTests(unittest.TestCase):
         """A direct State.set skips the persist hook and the conditional write."""
 
         class Payment:
-            state = fsm.State(None, default="pending")
+            state = fsm.State(None, default="pending", persistent=True)
 
             def __init__(self):
                 self.record = fsm.StateData("pending")
@@ -104,12 +104,9 @@ class PersistenceTests(unittest.TestCase):
                 return self.record
 
             @state.setter()
-            def store(self, record):
-                self.record = record
-
-            @state.persist()
-            def save(self, write):
-                self.saved.append(self.record)
+            def save(self, previous, current, transition):
+                self.saved.append(current)
+                self.record = current
 
             @state.transition(source="pending", target="paid")
             def charge(self, provider):
@@ -140,28 +137,28 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(len(p.saved), 2)
 
     def test_async_transition_rejected_at_declaration(self):
-        """A persistent async transition could never run, so don't list it."""
-        for persist_first in (True, False):
-            with self.subTest(persist_first=persist_first):
-                state = fsm.State(None, default="idle")
+        state = fsm.State(None, default="idle", persistent=True)
 
-                def save(self, write):
-                    pass
+        async def charge(self):
+            pass
 
-                async def charge(self):
-                    pass
+        with self.assertRaises(TypeError):
+            state.transition(source="idle", target="paid")(charge)
+        with self.assertRaises(TypeError):
+            state.super()(charge)
+        with self.assertRaises(TypeError):
+            state.setter()(charge)
 
-                if persist_first:
-                    state.persist()(save)
-                    with self.assertRaises(TypeError):
-                        state.transition(source="idle", target="paid")(charge)
-                    with self.assertRaises(TypeError):
-                        state.super()(charge)
-                else:
-                    state.transition(source="idle", target="paid")(charge)
-                    with self.assertRaises(TypeError):
-                        state.persist()(save)
-                    self.assertIsNone(state._persistence)
+    def test_missing_setter_rejected_before_body(self):
+        class Missing:
+            state = fsm.State(None, default="idle", persistent=True)
+
+            @state.transition(source="idle", target="done")
+            def run(self):
+                raise AssertionError("body ran without a setter")
+
+        with self.assertRaisesRegex(TypeError, "setter"):
+            Missing().run()
 
     def test_async_transition_on_plain_state_still_works(self):
         class Job:
@@ -176,24 +173,65 @@ class PersistenceTests(unittest.TestCase):
         asyncio.run(job.finish())
         self.assertEqual(job.state, "done")
 
+    def test_persistent_setter_publishes_only_after_success(self):
+        class Payment:
+            state = fsm.State(None, default="pending", persistent=True)
+            record = fsm.StateData("pending")
+            reject = 1
+
+            @state.getter()
+            def load(self):
+                return self.record
+
+            @state.setter()
+            def save(self, previous, current, transition):
+                writes.append((self.record, previous, current, transition))
+                if current.version == self.reject:
+                    raise Conflict
+                self.record = current
+
+            @state.transition(source="pending", target="paid")
+            def charge(self):
+                sent.append(self.charge.key)
+
+        writes, sent = [], []
+        p = Payment()
+        Payment.state.set(p, "pending")
+        self.assertEqual(writes, [])
+        with self.assertRaises(Conflict):
+            p.charge()
+        self.assertEqual(sent, [])
+        self.assertEqual(p.record, fsm.StateData("pending"))
+        p.reject = 2
+        with self.assertRaises(Conflict):
+            p.charge()
+        self.assertEqual(sent, [p.record.key])
+        self.assertEqual(p.record.version, 1)
+        p.reject = None
+        p.charge.retry(sent[0])
+        self.assertEqual(sent, [sent[0], sent[0]])
+        self.assertEqual(p.record, fsm.StateData("paid", version=3))
+        self.assertEqual(p.state, "paid")
+        self.assertFalse(hasattr(p, Payment.state.propname))
+        for loaded, previous, current, transition in writes:
+            self.assertEqual(loaded, previous)
+            self.assertEqual(current.version, previous.version + 1)
+            self.assertEqual(transition, "charge")
+
     def test_in_memory_and_subclass(self):
         class Record(fsm.StateData):
             pass
 
         class Job:
-            state = fsm.State(None, default=0)
+            state = fsm.State(None, default=0, persistent=True)
 
-            @state.persist()
-            def save(self, write):
-                pass
+            @state.setter()
+            def save(self, previous, current, transition):
+                self.record = current
 
             @state.getter()
             def get(self):
                 return getattr(self, "record", Record(0))
-
-            @state.setter()
-            def put(self, record):
-                self.record = record
 
             @state.transition(source=0, target=1)
             def start(self):
@@ -250,7 +288,7 @@ class IntegrationTests(unittest.TestCase):
 
 def make_flow():
     class Job:
-        state = fsm.State(None, default="idle")
+        state = fsm.State(None, default="idle", persistent=True)
         reject = None
 
         def __init__(self, record=None):
@@ -264,15 +302,12 @@ def make_flow():
             return self.record
 
         @state.setter()
-        def write(self, record):
-            self.record = record
-
-        @state.persist()
-        def persist(self, write):
-            if self.record.version == self.reject:
+        def persist(self, previous, current, transition):
+            if current.version == self.reject:
                 raise Conflict
-            self.context.append(write)
-            self.writes.append((self.state, self.record))
+            self.context.append(previous)
+            self.writes.append((self.state, current))
+            self.record = current
 
         @state.transition(source="idle", target="running")
         def run(self, fail=False, nested=False, fail_inner=False):
@@ -308,7 +343,7 @@ def make_flow():
 
 
 class Job:
-    state = fsm.State(None, default=0)
+    state = fsm.State(None, default=0, persistent=True)
 
     def __init__(self, record=None):
         self.record = record
@@ -320,12 +355,9 @@ class Job:
         return self.record
 
     @state.setter()
-    def store(self, value):
-        self.record = value
-
-    @state.persist()
-    def persist(self, write):
-        self.saved.append(self.record)
+    def persist(self, previous, current, transition):
+        self.saved.append(current)
+        self.record = current
 
     @state.transition(source=0)
     def simple(self, fail=False):
@@ -349,19 +381,16 @@ class Job:
 
 
 class ObservedJob(Job):
-    state = fsm.State(None, default=0)
+    state = fsm.State(None, default=0, persistent=True)
 
     @state.getter()
     def load(self):
         return self.record
 
     @state.setter()
-    def store(self, value):
-        self.record = value
-
-    @state.persist()
-    def persist(self, write):
-        self.saved.append((write.phase, write.transition, write.previous, self.record))
+    def persist(self, previous, current, transition):
+        self.saved.append((previous, current, transition))
+        self.record = current
 
     @state.transition(source=0, target=1)
     def work(self):
@@ -399,18 +428,15 @@ class LazyClaimTests(unittest.TestCase):
         self.assertEqual(p.effects, [])
         self.assertEqual(p.saved, [])
 
-    def test_previous_and_phase(self):
+    def test_previous_current_and_transition(self):
         p = ObservedJob(fsm.StateData(0))
-        p.work()
-        self.assertEqual([w[0] for w in p.saved], ["claim", "complete"])
-        prior = fsm.StateData(0)
-        for phase, name, previous, record in p.saved:
-            self.assertEqual(name, "work")
-            self.assertEqual(previous, prior)
-            self.assertEqual(record.version - 1, previous.version)
-            prior = record
-        self.assertTrue(p.saved[-1][2].key)
-        self.assertIsNone(p.record.key)
+        key = p.work()
+        claim = fsm.StateData(0, version=1, key=key, transition="work")
+        done = fsm.StateData(1, version=2)
+        self.assertEqual(
+            p.saved, [(fsm.StateData(0), claim, "work"), (claim, done, "work")]
+        )
+        self.assertEqual(p.record, done)
 
     def test_key_cannot_be_read_from_a_different_method(self):
         class Flow(Job):

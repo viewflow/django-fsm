@@ -128,13 +128,13 @@ class SyncIntegrationTests(TestCase):
 
 
 class DurableReport:
-    state = State(str, default="new")
+    state = State(str, default="new", persistent=True)
 
     def __init__(self, report):
         self.report = report
 
-    @state.persist()
-    def save(self, write):
+    @state.setter()
+    def save(self, previous, current, transition):
         raise AssertionError("A request cannot commit a claim")
 
     def forbidden(self, *args):
