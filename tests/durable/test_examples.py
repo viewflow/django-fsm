@@ -1,6 +1,5 @@
 """Standalone examples run from both a checkout and a source distribution."""
 
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -11,12 +10,11 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class ExampleTests(unittest.TestCase):
     def run_example(self, name):
-        example = ROOT / "examples" / name
+        example = Path(__file__).with_name(name)
         self.assertTrue(example.is_file(), str(example))
         result = subprocess.run(
-            [sys.executable, "-S", str(example)],
+            [sys.executable, "-S", "-m", f"tests.durable.{example.stem}"],
             cwd=ROOT,
-            env=dict(os.environ, PYTHONPATH=str(ROOT)),
             text=True,
             capture_output=True,
             timeout=30,
@@ -40,4 +38,4 @@ class ExampleTests(unittest.TestCase):
 
     def test_sdist_ships_examples(self):
         manifest = (ROOT / "MANIFEST.in").read_text()
-        self.assertRegex(manifest, r"(?m)^(graft|recursive-include)\s+examples\b")
+        self.assertRegex(manifest, r"(?m)^(graft|recursive-include)\s+tests\b")

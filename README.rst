@@ -192,13 +192,13 @@ does not replace the registered function. Registering again affects all
 classes sharing that state. For subclass-specific storage, have the hook
 call an ordinary overridable method on ``self``.
 
-Run ``PYTHONPATH=. python -S examples/payment_recovery.py`` to see how a
+Run ``python -S -m tests.durable.payment_recovery`` to see how a
 confirmed decline survives a crash and a second worker scan.
-Run ``PYTHONPATH=. python -S examples/payment_flow.py`` from the checkout to
-see a worker resume after a crash. See the `SQLite store <examples/durable_payment.py>`_,
-`recovery decisions <examples/payment_recovery.py>`_,
-`payment and notification flow <examples/payment_flow.py>`_ and
-`Django marketplace <examples/marketplace/models.py>`_ for complete examples.
+Run ``python -S -m tests.durable.payment_flow`` from the checkout to
+see a worker resume after a crash. See the `SQLite store <tests/durable/durable_payment.py>`_,
+`recovery decisions <tests/durable/payment_recovery.py>`_,
+`payment and notification flow <tests/durable/payment_flow.py>`_ and
+`Django marketplace <tests/marketplace/models.py>`_ for complete examples.
 
 Django models
 -------------

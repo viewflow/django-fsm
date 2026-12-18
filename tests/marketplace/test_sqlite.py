@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-from examples.marketplace.demo import configure, Receiver
+from tests.marketplace.demo import configure, Receiver
 
 
 class Marketplace(unittest.TestCase):
@@ -23,12 +23,12 @@ class Marketplace(unittest.TestCase):
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.path = Path(cls.tmp.name)
         configure(cls.path)
-        from examples.marketplace.demo import initialize
+        from tests.marketplace.demo import initialize
 
         initialize(cls.path)
 
     def setUp(self):
-        from examples.marketplace.models import Order, Payout
+        from tests.marketplace.models import Order, Payout
 
         self.Order, self.Payout = Order, Payout
         Payout.objects.all().delete()
@@ -48,7 +48,7 @@ class Marketplace(unittest.TestCase):
 
     def crash(self):
         result = subprocess.run(
-            [sys.executable, "-m", "examples.marketplace.demo", str(self.path)],
+            [sys.executable, "-m", "tests.marketplace.demo", str(self.path)],
             cwd=Path(__file__).resolve().parents[2],
             env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
             timeout=20,
@@ -56,7 +56,7 @@ class Marketplace(unittest.TestCase):
         self.assertEqual(result.returncode, 17)
 
     def test_reconcile_after_crash(self):
-        from examples.marketplace.models import process_order
+        from tests.marketplace.models import process_order
 
         self.crash()
         p = self.order.payouts.get(seller="acct_3")
@@ -78,7 +78,7 @@ class Marketplace(unittest.TestCase):
         self.assertEqual(self.order.payouts.count(), 5)
 
     def test_authorized_retry(self):
-        from examples.marketplace.models import process_order
+        from tests.marketplace.models import process_order
 
         self.crash()
         self.order.refresh_from_db()
@@ -178,7 +178,7 @@ class Marketplace(unittest.TestCase):
         """
         from types import SimpleNamespace
 
-        from examples.marketplace.models import process_order
+        from tests.marketplace.models import process_order
 
         bank, stale, sent = self.bank, [], []
 
@@ -314,7 +314,7 @@ class Marketplace(unittest.TestCase):
         self.assertEqual(self.bank.calls(), 1)
 
     def test_worker_refreshes_parent_before_payout_scan(self):
-        from examples.marketplace.models import process_order
+        from tests.marketplace.models import process_order
 
         self.order.capture(self.bank)
         self.order.prepare_payouts()

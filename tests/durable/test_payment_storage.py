@@ -6,8 +6,8 @@ import json
 import sqlite3
 
 from django_fsm import RecoveryRequired, StateData
-from examples.payment_recovery import discover, load, recover
-from examples.durable_payment import Conflict, worker
+from tests.durable.payment_recovery import discover, load, recover
+from tests.durable.durable_payment import Conflict, worker
 
 from .database import PaymentDatabase
 
@@ -216,7 +216,7 @@ class WorkerTests(PaymentDatabase):
                 raise ConnectionError
             return "r2"
 
-        with self.assertLogs("examples.durable_payment", level="WARNING"):
+        with self.assertLogs("tests.durable.durable_payment", level="WARNING"):
             worker(self.path, provider)
         self.assertEqual(self.load(2).state, "paid")
         self.assertEqual(self.load(1).state, "pending")

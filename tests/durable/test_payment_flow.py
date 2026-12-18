@@ -4,8 +4,8 @@ from contextlib import closing
 import sqlite3
 
 from django_fsm import RecoveryConflict
-from examples.durable_payment import Conflict
-from examples.payment_flow import load
+from tests.durable.durable_payment import Conflict
+from tests.durable.payment_flow import load
 
 from .database import PaymentDatabase
 
@@ -60,7 +60,7 @@ class FlowStorageTests(PaymentDatabase):
 
 class WorkerBoundaries(PaymentDatabase):
     def test_no_implicit_notification_retry(self):
-        from examples.payment_flow import worker
+        from tests.durable.payment_flow import worker
 
         p = load(self.db)
         p.request(1250)
@@ -77,7 +77,7 @@ class WorkerBoundaries(PaymentDatabase):
         self.assertEqual(load(self.db).record, p.record)
 
     def test_receipt_immutable_after_notification(self):
-        from examples.payment_flow import Payment
+        from tests.durable.payment_flow import Payment
 
         class Archive(Payment):
             @Payment.state.transition(source="notified", target="archived")

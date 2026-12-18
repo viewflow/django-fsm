@@ -1,4 +1,4 @@
-"""Run with python -m examples.marketplace.demo. No network or Stripe credentials."""
+"""Run with python -m tests.marketplace.demo. No network or Stripe credentials."""
 
 from contextlib import closing
 import json
@@ -17,7 +17,7 @@ def configure(path):
     from django.conf import settings
 
     settings.configure(
-        INSTALLED_APPS=["examples.marketplace"],
+        INSTALLED_APPS=["tests.marketplace"],
         DEFAULT_AUTO_FIELD="django.db.models.AutoField",
         DATABASES={
             "default": {
@@ -114,7 +114,7 @@ def demo(path):
     order = Order.objects.create(intent="pi_1", shares=shares)
     stripe = Receiver(path)
     child = subprocess.run(
-        [sys.executable, "-m", "examples.marketplace.demo", str(path)]
+        [sys.executable, "-m", "tests.marketplace.demo", str(path)]
     )
     assert child.returncode == 17
     order.refresh_from_db()

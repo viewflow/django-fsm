@@ -19,7 +19,7 @@ from django_fsm import ConcurrentTransition
 )
 class ConcurrentPayoutTests(TransactionTestCase):
     def test_one_transfer_when_both_claims_wait_for_the_same_row(self):
-        from examples.marketplace.models import Order, Payout
+        from tests.marketplace.models import Order, Payout
 
         sent = Queue()
         sessions = Queue()

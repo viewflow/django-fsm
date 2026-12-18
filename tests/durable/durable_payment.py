@@ -1,4 +1,4 @@
-"""Run from the checkout with PYTHONPATH=. python -S examples/durable_payment.py.
+"""Run from the checkout with python -S -m tests.durable.durable_payment.
 
 The pending payment is its own work record. A separate outbox is useful if
 multiple messages must survive later updates to the same payment. The provider
@@ -162,7 +162,15 @@ def demo(directory):
     Payment(db, 1, initial, None, None).request(1250)
     for mode, code in [("crash", 17), ("retry", 0), ("completed", 0)]:
         process = subprocess.run(
-            [sys.executable, "-S", __file__, database, remote, mode]
+            [
+                sys.executable,
+                "-S",
+                "-m",
+                "tests.durable.durable_payment",
+                database,
+                remote,
+                mode,
+            ]
         )
         assert process.returncode == code
         if mode == "crash":

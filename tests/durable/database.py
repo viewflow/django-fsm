@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from django_fsm import StateData
-from examples.durable_payment import Payment
+from tests.durable.durable_payment import Payment
 
 
 class PaymentDatabase(unittest.TestCase):

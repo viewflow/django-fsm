@@ -1,4 +1,4 @@
-"""PYTHONPATH=. python -S examples/payment_flow.py
+"""python -S -m tests.durable.payment_flow
 
 The paid state and receipt are the checkpoint between charge and notify.
 This example can retry because both receivers deduplicate concurrent requests
@@ -16,7 +16,7 @@ import sys
 import tempfile
 
 from django_fsm import StateData
-from examples.durable_payment import Payment as StoredPayment
+from tests.durable.durable_payment import Payment as StoredPayment
 
 
 class Payment(StoredPayment):
@@ -105,7 +105,16 @@ def demo(directory, phase):
                                 CREATE TABLE effects(name, value, key PRIMARY KEY);""")
         load(db).request(1250)
         for mode, expected in [(phase, 17), ("resume", 0), ("completed", 0)]:
-            proc = subprocess.run([sys.executable, "-S", __file__, directory, mode])
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-m",
+                    "tests.durable.payment_flow",
+                    directory,
+                    mode,
+                ]
+            )
             assert proc.returncode == expected
             if mode == phase:
                 p = load(db)

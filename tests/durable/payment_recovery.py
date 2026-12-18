@@ -1,4 +1,4 @@
-"""PYTHONPATH=. python -S examples/payment_recovery.py
+"""python -S -m tests.durable.payment_recovery
 
 Reuse the SQLite persistence hooks from durable_payment. The application
 verifies the provider's guarantees for this particular request. A timeout,
@@ -21,7 +21,7 @@ import sys
 import tempfile
 
 from django_fsm import StateData
-from examples.durable_payment import Payment
+from tests.durable.durable_payment import Payment
 
 
 def recover(payment, provider, *, dedup_valid, lookup):
@@ -128,7 +128,15 @@ def demo(directory, mode):
         load(db).request(1250)
         for phase, expected in [("crash", 17), ("resume", 0), ("rescan", 0)]:
             proc = subprocess.run(
-                [sys.executable, "-S", __file__, directory, mode, phase]
+                [
+                    sys.executable,
+                    "-S",
+                    "-m",
+                    "tests.durable.payment_recovery",
+                    directory,
+                    mode,
+                    phase,
+                ]
             )
             assert proc.returncode == expected
             if phase == "crash":
