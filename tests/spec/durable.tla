@@ -1,7 +1,7 @@
 ---------------------------- MODULE durable ----------------------------
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Deduplicate, UnsafeRetry, MaxKeys, MaxRetries
+CONSTANTS Deduplicate, UnsafeRetry, CheckVersion, MaxKeys, MaxRetries
 
 Workers == {1, 2}
 Methods == {"charge", "decide", "remind"}
@@ -26,8 +26,9 @@ Init ==
     /\ requests = {}
     /\ ops = <<>>
 
+\* CheckVersion = FALSE drops the version from the conditional write.
 Matches(s) ==
-    /\ s.version = row.version
+    /\ CheckVersion => s.version = row.version
     /\ s.value = row.value
     /\ s.key = row.key
 

@@ -6,18 +6,19 @@ Requests can reach the provider after their sender has crashed.
 
 ## Run TLC
 
-From the repository root, use Java 21 and the
-[TLA+ 1.8.0 tools jar](https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar).
-Set `TLA_JAR` to its absolute path. Run in a temporary directory to keep
-TLC's state files and counterexample traces outside the checkout.
+Use Java 21 and the
+[TLA+ 1.8.0 tools jar](https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar)
+(SHA-256 `b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7`).
+TLC prints its build date, 2026-12-16, instead of the release number.
+From the repository root, run:
 
 ```sh
-work=$(mktemp -d)
-cp tests/spec/*.tla tests/spec/*.cfg "$work/"
-cd "$work"
-java -Xmx1g -jar "$TLA_JAR" -workers 2 -config dedup.cfg durable.tla
-java -Xmx1g -jar "$TLA_JAR" -workers 2 -config no-dedup.cfg durable.tla
+tests/spec/check.sh /path/to/tla2tools.jar
 ```
+
+The script works in a temporary directory, so TLC's state files and traces
+stay outside the checkout. It checks both configurations below and expects
+each negative control to find its counterexample. CI runs it on every push.
 
 Both configurations allow two successive keys and one retry per key.
 A return to `pending` lets the next operation start while an old worker
@@ -28,17 +29,17 @@ still holds a stale snapshot.
 | `dedup.cfg` | The receiver deduplicates concurrent and late requests by key | 44,312 | Passed |
 | `no-dedup.cfg` | No prior effect, worker able to send, or request in flight | 6,104 | Passed |
 
-Run the negative control separately. **Expect a nonzero exit** and a trace
-that violates `AtMostOneEffect`.
+Two negative controls show that the properties can fail.
 
-```sh
-java -Xmx1g -jar "$TLA_JAR" -workers 2 -config unsafe.cfg durable.tla
-```
-
-Here a worker sends a charge and restarts. The provider has no record of
+`unsafe.cfg` permits a retry without proof that no request is in flight. It
+must violate `AtMostOneEffect`. Here a worker sends a charge and restarts. The provider has no record of
 the request yet. The worker renews the claim and sends again. Both requests
 reach the provider, which applies the charge twice under the same key.
 The application must establish that a retry is safe before calling `retry`.
+
+`nocas.cfg` drops the version from the conditional write. It must violate
+`FreshWrites`: a retry renews the claim, which changes only the version,
+and the original worker then completes over it from its stale snapshot.
 
 ## Model and guarantees
 
