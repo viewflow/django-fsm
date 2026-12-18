@@ -280,3 +280,79 @@ class TornClaim(unittest.TestCase):
         claimed.set()
         thread.join(5)
         self.assertIsInstance(seen.get("error"), fsm.RecoveryRequired)
+
+
+class ReadIsolation(unittest.TestCase):
+    """A read is repeated only for an execution on the same instance."""
+
+    def payment_type(self, gate):
+        class Payment:
+            state = fsm.State(
+                PaymentStatus, default=PaymentStatus.PENDING, persistent=True
+            )
+
+            def __init__(self):
+                self.record = fsm.StateData(PaymentStatus.PENDING)
+                self.reads = 0
+                self.reader = None
+
+            @state.getter()
+            def read(self):
+                record = self.record
+                if threading.get_ident() == self.reader:
+                    self.reads += 1
+                    gate.wait(5)
+                return record
+
+            @state.setter()
+            def save(self, previous, current, transition):
+                self.record = current
+
+            @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.PAID)
+            def charge(self, provider):
+                provider(self.charge.key)
+
+        return Payment
+
+    def read_during(self, action):
+        gate, started = threading.Event(), threading.Event()
+        Payment = self.payment_type(gate)
+        payment = Payment()
+        seen = {}
+
+        def reader():
+            payment.reader = threading.get_ident()
+            started.set()
+            seen["state"] = payment.state
+
+        thread = threading.Thread(target=reader)
+        thread.start()
+        started.wait(5)
+        threading.Event().wait(0.1)
+        action(Payment, payment)
+        gate.set()
+        thread.join(5)
+        return payment, seen
+
+    def test_transitions_on_other_instances_do_not_repeat_a_read(self):
+        def others(Payment, payment):
+            for _ in range(20):
+                Payment().charge(lambda key: None)
+
+        payment, seen = self.read_during(others)
+        self.assertEqual(seen, {"state": "pending"})
+        self.assertEqual(payment.reads, 1)
+
+    def test_transition_on_the_same_instance_repeats_a_read(self):
+        def same(Payment, payment):
+            payment.charge(lambda key: None)
+
+        payment, seen = self.read_during(same)
+        self.assertEqual(seen, {"state": "paid"})
+        self.assertEqual(payment.reads, 2)
+
+    def test_no_bookkeeping_is_left_behind(self):
+        payment, seen = self.read_during(lambda Payment, payment: None)
+        persistence = type(payment).__dict__["state"]._persistence
+        self.assertEqual(persistence.active, {})
+        self.assertEqual(persistence.watched, {})
