@@ -4,9 +4,18 @@ Treat the authorized order (including its allocation in USD cents) as immutable.
 All writers use conditional updates. Discard stale instances after a conflict.
 """
 
+import logging
+
 from django.db import models, transaction
 
 from django_fsm import ConcurrentTransition, RecoveryConflict, State, StateData
+
+logger = logging.getLogger(__name__)
+
+
+def allocation(shares):
+    """SQLite compares JSON as text, so store and match one key order."""
+    return dict(sorted(shares.items()))
 
 
 def reference(value):
@@ -92,8 +101,12 @@ class Order(Operation):
             charge_id=self.charge_id,
         )
 
+    def save(self, *args, **kwargs):
+        self.shares = allocation(self.shares)
+        super().save(*args, **kwargs)
+
     def inputs(self):
-        return dict(intent=self.intent, shares=self.shares)
+        return dict(intent=self.intent, shares=allocation(self.shares))
 
     def matching_rows(self):
         return Order.objects.filter(**self.inputs())
@@ -241,9 +254,19 @@ def process_order(order, stripe):
     order.refresh_from_db()
     if order.state != Order.Status.SETTLING:
         return
+    failures = []
     for payout in order.payouts.filter(
         state=Payout.Status.PENDING, operation__key__isnull=True
     ).order_by("seller"):
-        payout.transfer(stripe)
+        try:
+            payout.transfer(stripe)
+        except ConcurrentTransition:
+            continue  # Another worker owns it. Drop the stale instance.
+        except Exception as error:
+            # The claim stays for recovery. Pay the other sellers first.
+            logger.exception("Transfer to %s failed", payout.seller)
+            failures.append(error)
+    if failures:
+        raise failures[0]
     if order.complete.can_proceed():
         order.complete()

@@ -103,6 +103,66 @@ class Marketplace(unittest.TestCase):
         self.assertEqual((payout.state, payout.transfer_id), ("transferred", "tr_" + key))
         self.assertEqual(self.bank.calls(payout.seller), 1)
 
+    def test_allocation_key_order_does_not_matter(self):
+        order = self.Order.objects.get(pk=self.order.pk)
+        order.shares = dict(reversed(list(order.shares.items())))
+        order.capture(self.bank)
+        order.prepare_payouts()
+        self.assertEqual(self.Order.objects.get(pk=order.pk).state, "settling")
+
+    def test_payout_taken_by_another_worker_does_not_stop_the_others(self):
+        from types import SimpleNamespace
+
+        from tests.marketplace.models import process_order
+
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        bank = self.bank
+
+        def transfer(key, **params):
+            if params["seller"] == "acct_1":
+                # Another worker pays acct_2 while this one holds a stale copy.
+                other = self.Payout.objects.get(order=self.order, seller="acct_2")
+                other.transfer(bank)
+            return bank.transfer(key, **params)
+
+        process_order(self.order, SimpleNamespace(capture=None, transfer=transfer))
+        self.assertEqual(self.order.state, "settled")
+        self.assertEqual(self.bank.calls("acct_2"), 1)
+        self.assertEqual(self.bank.calls(), 6)  # one capture, five transfers
+
+    def test_failed_transfer_does_not_stop_the_others(self):
+        from types import SimpleNamespace
+
+        from tests.marketplace.models import process_order
+
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        bank = self.bank
+
+        def transfer(key, **params):
+            if params["seller"] == "acct_2":
+                raise TimeoutError
+            return bank.transfer(key, **params)
+
+        with (
+            self.assertRaises(TimeoutError),
+            self.assertLogs("tests.marketplace.models", "ERROR"),
+        ):
+            process_order(self.order, SimpleNamespace(capture=None, transfer=transfer))
+        states = dict(self.order.payouts.values_list("seller", "state"))
+        self.assertEqual(
+            states,
+            {
+                "acct_1": "transferred",
+                "acct_2": "pending",
+                "acct_3": "transferred",
+                "acct_4": "transferred",
+                "acct_5": "transferred",
+            },
+        )
+        self.assertTrue(self.order.payouts.get(seller="acct_2").read().key)
+
     def test_order_and_payout_restore_their_own_status(self):
         self.order.capture(self.bank)
         self.order.prepare_payouts()
