@@ -20,13 +20,18 @@ import subprocess
 import sys
 import tempfile
 
-from django_fsm import StateData
+from django_fsm import RecoveryConflict, StateData
 from tests.durable.durable_payment import PaymentStatus, Payment
 
 
 def recover(payment, provider, *, dedup_valid, lookup):
     """Called on a freshly loaded interrupted payment, never on a stale object."""
-    key = payment.record.key
+    record = payment.record
+    # Another worker may have finished it, or the claim may belong to another
+    # operation. Never ask the provider about a key that is not this charge.
+    if record.transition != "charge" or not record.key:
+        raise RecoveryConflict("No interrupted charge to recover")
+    key = record.key
     if dedup_valid:
         # The receiver must deduplicate even simultaneous calls and return
         # the original receipt. A version check alone cannot guarantee this.

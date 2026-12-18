@@ -5,7 +5,7 @@ from dataclasses import asdict
 import json
 import sqlite3
 
-from django_fsm import RecoveryRequired, StateData
+from django_fsm import RecoveryConflict, RecoveryRequired, StateData
 from tests.durable.payment_recovery import discover, load, recover
 from tests.durable.durable_payment import Conflict, PaymentStatus, worker
 
@@ -230,3 +230,29 @@ class WorkerTests(PaymentDatabase):
         self.assertEqual(self.load(2).state, "paid")
         self.assertEqual(self.load(1).state, "pending")
         self.assertTrue(self.load(1).record.key)
+
+    def test_recover_rejects_a_finished_or_foreign_operation(self):
+        def lookup(key):
+            raise AssertionError("lookup must not be called")
+
+        def lost(key, amount):
+            raise TimeoutError
+
+        with self.assertRaises(TimeoutError):
+            self.load().charge(lost)
+        claimed = self.load().record
+        self.load().charge.retry(claimed.key, lambda key, amount: "r1")
+        finished = self.load()
+        self.assertIsNone(finished.record.key)
+        foreign = self.load()
+        foreign.record = StateData(
+            PaymentStatus.PENDING, finished.record.version, "other-key", "refund"
+        )
+        for payment in (finished, foreign):
+            for dedup_valid in (False, True):
+                with self.subTest(record=payment.record, dedup_valid=dedup_valid):
+                    with self.assertRaises(RecoveryConflict):
+                        recover(
+                            payment, self.fail, dedup_valid=dedup_valid, lookup=lookup
+                        )
+        self.assertEqual(self.load().record, finished.record)
