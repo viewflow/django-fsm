@@ -9,6 +9,28 @@ and discuss the proposed change with the maintainers before submitting a
 pull request. If an issue already exists, join the discussion there.
 Link the issue in your pull request.
 
+Before merging a pull request
+-----------------------------
+
+django-fsm is available under open source and commercial terms. Each
+external contributor must sign the `Contributor License Agreement
+<CLA.rst>`_ (CLA) for each pull request, including tests and documentation.
+You retain ownership and allow Mikhail Podgurskiy to license your work
+under both sets of terms. Reporting a bug or discussing an idea requires
+no signature.
+
+1. Identify any third-party material, its source, license and notices.
+   Confirm that you have any required employer or client permission.
+2. Open ``CLA.rst`` on the upstream ``master`` branch and press **y** on
+   GitHub to get a link pinned to that commit.
+3. Follow the acceptance instructions in the agreement. Each contributor
+   signs in a separate comment. A commit sign-off alone is insufficient.
+
+Maintainers manually verify each signature, the linked agreement version
+and any third-party permissions against the final changes before merging.
+Keep a copy of the signed comments, including their URLs, accounts,
+timestamps, agreement revision and the reviewed commit ID.
+
 Running Tests
 -------------
 
