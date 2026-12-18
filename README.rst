@@ -210,8 +210,11 @@ Catch ``RecoveryRequired`` and ``RecoveryConflict`` before their base class
 
 Transition names identify saved operations. Before renaming or removing a
 method, stop new claims and resolve open ones, including those under manual review.
-Persistent transitions are synchronous. Declaring an ``async def`` transition
-on a persistent ``State`` raises ``TypeError``.
+Persistent transitions are synchronous. Declaring an ``async def`` or
+generator transition on a persistent ``State`` raises ``TypeError``, and so
+does an ``async def`` getter, setter, success hook, condition or
+``GET_STATE`` resolver. Permissions may stay async for
+``ahas_transition_perm()``.
 Change a persistent state only through transitions. Outside a transition,
 ``State.set`` accepts only the current value and raises ``RecoveryRequired``
 while an operation is active.

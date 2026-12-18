@@ -379,3 +379,74 @@ class SetterSignatureTests(unittest.TestCase):
             pass
 
         self.assertIs(state.setter()(save), save)
+
+
+class SynchronousDeclarationTests(unittest.TestCase):
+    """A persistent State rejects any hook that would return before running."""
+
+    def state(self, persistent=True):
+        return fsm.State(PaymentStatus, default=PaymentStatus.PENDING, persistent=persistent)
+
+    def test_generator_transitions_are_rejected(self):
+        def charge(self):
+            yield
+
+        async def acharge(self):
+            yield
+
+        for func in (charge, acharge):
+            with self.subTest(func=func):
+                with self.assertRaisesRegex(TypeError, "synchronous transitions"):
+                    self.state().transition(source="pending", target="paid")(func)
+                with self.assertRaisesRegex(TypeError, "synchronous transitions"):
+                    self.state().super()(func)
+
+    def test_async_hooks_are_rejected(self):
+        async def hook(self, *args, **kwargs):
+            pass
+
+        for name in ("getter", "setter", "on_success"):
+            with self.subTest(hook=name):
+                with self.assertRaisesRegex(TypeError, "StateData requires a synchronous"):
+                    getattr(self.state(), name)()(hook)
+
+    def test_async_conditions_and_resolvers_are_rejected(self):
+        async def check(self):
+            return True
+
+        async def pick(self):
+            return PaymentStatus.PAID
+
+        state = self.state()
+        with self.assertRaisesRegex(TypeError, "synchronous condition"):
+            state.transition(source="pending", target="paid", conditions=[check])
+        with self.assertRaisesRegex(TypeError, "synchronous target resolver"):
+            state.transition(
+                source="pending", target=fsm.State.GET_STATE(pick, states=["paid"])
+            )
+
+    def test_async_permission_is_still_allowed(self):
+        async def allowed(instance, user):
+            return True
+
+        def charge(self):
+            pass
+
+        self.state().transition(source="pending", target="paid", permission=allowed)(
+            charge
+        )
+
+    def test_ordinary_state_keeps_async_hooks(self):
+        async def hook(self, *args, **kwargs):
+            pass
+
+        async def check(self):
+            return True
+
+        def charge(self):
+            yield
+
+        state = self.state(persistent=False)
+        state.on_success()(hook)
+        state.getter()(hook)
+        state.transition(source="pending", target="paid", conditions=[check])(charge)

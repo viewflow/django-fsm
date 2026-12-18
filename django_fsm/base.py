@@ -33,6 +33,15 @@ async def _await_if_needed(value: Any) -> Any:
     return await value if inspect.isawaitable(value) else value
 
 
+def _is_async_or_generator(func: Any) -> bool:
+    """A call that returns before running the body: awaitable or generator."""
+    return (
+        inspect.iscoroutinefunction(func)
+        or inspect.isasyncgenfunction(func)
+        or inspect.isgeneratorfunction(func)
+    )
+
+
 def _require_sync(value: Any, advice: str) -> Any:
     if inspect.isawaitable(value):
         if inspect.iscoroutine(value):
@@ -223,7 +232,8 @@ class Transition:
         target = self.target
         if isinstance(target, State.GET_STATE):
             resolved = _require_sync(
-                target.func(instance, *args, **kwargs), "an async transition"
+                target.func(instance, *args, **kwargs),
+                "a synchronous resolver or an async transition on an ordinary State",
             )
             self._check_allowed(resolved, target.states)
             return resolved
@@ -802,10 +812,25 @@ class State:
         execution.value = value
 
     def _check_transition(self, func: Any) -> None:
-        if self._persistence and inspect.iscoroutinefunction(func):
+        # A generator or coroutine function returns without running its body,
+        # so the target would be committed without the operation.
+        if self._persistence and _is_async_or_generator(func):
             raise TypeError(
                 f"StateData requires synchronous transitions: {func.__name__}"
             )
+
+    def _check_sync(self, func: Any, role: str) -> None:
+        if self._persistence and (
+            inspect.iscoroutinefunction(func) or inspect.isasyncgenfunction(func)
+        ):
+            raise TypeError(f"StateData requires a synchronous {role}")
+
+    def _check_transition_hooks(self, conditions: Any, target: Any) -> None:
+        for condition in conditions or ():
+            if not isinstance(condition, ThisObject):
+                self._check_sync(condition, "condition")
+        if isinstance(target, State.GET_STATE):
+            self._check_sync(target.func, "target resolver")
 
     def transition_succeed(
         self,
@@ -842,6 +867,8 @@ class State:
                 "target=None is ambiguous with 'no target'. Omit the target"
                 " argument entirely for a transition that doesn't change state."
             )
+
+        self._check_transition_hooks(conditions, target)
 
         def _wrapper(func: Any) -> Any:
             if isinstance(func, TransitionDescriptor):
@@ -881,9 +908,8 @@ class State:
         """Register a scalar setter or a persistent (previous, current, transition) setter."""
 
         def _wrapper(func: Any) -> Any:
+            self._check_sync(func, "setter")
             if self._persistence:
-                if inspect.iscoroutinefunction(func):
-                    raise TypeError("StateData requires a synchronous setter")
                 try:
                     inspect.signature(func).bind(None, None, None, None)
                 except TypeError:
@@ -899,6 +925,7 @@ class State:
 
     def getter(self) -> Any:
         def _wrapper(func: Any) -> Any:
+            self._check_sync(func, "getter")
             self._getter = func
             return func
 
@@ -906,6 +933,8 @@ class State:
 
     def on_success(self) -> Any:
         def _wrapper(func: Any) -> Any:
+            # The hook runs after the commit. Reject it before any operation.
+            self._check_sync(func, "success hook")
             self._on_success = func
             return func
 
