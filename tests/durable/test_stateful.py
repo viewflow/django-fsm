@@ -30,6 +30,10 @@ class Declined(Exception):
     pass
 
 
+class GetterError(Exception):
+    pass
+
+
 class Store:
     """The provider records the committed snapshot it sees at call time."""
 
@@ -57,6 +61,9 @@ class Payment:
 
     @state.getter()
     def load(self):
+        if self.fault == "getter":
+            self.fault = None
+            raise GetterError
         return self.record
 
     @state.setter()
@@ -347,12 +354,20 @@ class DurableMachine(RuleBasedStateMachine):
         else:
             Payment.state.set(self.worker, value)
 
+    @rule(name=methods)
+    def getter_fails(self, name):
+        # A failed load must release the instance for the next call.
+        self.worker.fault = "getter"
+        with raises(GetterError):
+            getattr(self.worker, name)("paid")
+
     @rule()
     def crash(self):
         self.worker = Payment(self.store)
 
     @invariant()
     def check(self):
+        assert not Payment.state._persistence.active
         assert self.store.events == self.expected
         assert self.store.results == self.results
         assert self.store.row == self.row == self.worker.record
