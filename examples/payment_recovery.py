@@ -4,7 +4,7 @@ Reuse the SQLite persistence hooks from durable_payment. The application
 verifies the provider's guarantees for this particular request. A timeout,
 an expired key or an inconclusive lookup never establishes absence.
 
-The worker excludes deferred rows. An authorized operator can load one by ID,
+The worker skips active claims. An authorized operator can load one by ID,
 verify the provider reference and amount, set payment.receipt and call charge.reconcile(key).
 This records an existing fact even if permission to initiate a new charge has
 expired. The application is responsible for authorizing that action.
@@ -33,9 +33,8 @@ def recover(payment, provider, *, dedup_valid, lookup):
         return payment.charge.retry(key, provider)
     confirmed = lookup(key)
     if confirmed is None:
-        # Exclude the row from automatic discovery. Retry only after proving
-        # absence AND that no attempt can still reach the receiver.
-        payment.charge.defer(key)
+        # Keep the claim. The application can route it to manual review.
+        # Absence also requires proving no attempt can still reach the receiver.
         return None
     amount, status, receipt = confirmed
     if amount != payment.amount:
@@ -43,7 +42,7 @@ def recover(payment, provider, *, dedup_valid, lookup):
     if status == "declined":
         return payment.charge.reconcile(key, via=payment.fail)
     if status != "paid" or not receipt:
-        return payment.charge.defer(key)
+        return None
     payment.receipt = receipt
     payment.charge.reconcile(key)
     return receipt
@@ -55,10 +54,9 @@ def load(db):
 
 
 def discover(db):
-    """An operator can still load a deferred payment directly by ID."""
+    """An operator can still load a claimed payment directly by ID."""
     rows = db.execute("""SELECT id, record, amount, receipt FROM payments
-           WHERE state='pending' AND active_key IS NULL
-             AND COALESCE(json_extract(record, '$.requires_review'), 0)=0""")
+           WHERE state='pending' AND active_key IS NULL""")
     return [Payment(db, *row) for row in rows]
 
 
@@ -146,7 +144,7 @@ def demo(directory, mode):
             assert p.record.key is None
         elif mode == "unresolved":
             assert p.state == "pending" and p.record.key == key and p.receipt is None
-            assert p.record.requires_review and not discover(db)
+            assert not discover(db)
         else:
             assert p.state == "paid" and p.receipt == "receipt-1"
             assert p.record.key is None

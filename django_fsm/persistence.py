@@ -21,19 +21,16 @@ class StateData:
     version: int = 0
     key: str | None = None
     transition: str | None = None
-    requires_review: bool = False
 
     def validate(self) -> None:
         if (
             type(self.version) is not int
             or self.version < 0
-            or type(self.requires_review) is not bool
             or any(
                 item is not None and (not isinstance(item, str) or not item.strip())
                 for item in (self.key, self.transition)
             )
             or (self.key is None) != (self.transition is None)
-            or (self.requires_review and not self.key)
         ):
             raise ValueError("Inconsistent StateData identity")
 
@@ -51,7 +48,6 @@ class PendingWrite:
 class Attempt:
     key: str
     reconcile: bool = False
-    defer: bool = False
     target: Any = DEFAULT
     via: TransitionBoundMethod | None = None
 
@@ -277,11 +273,6 @@ class Persistence:
                         f"Unfinished transition: {record.transition}"
                     )
                 raise RecoveryRequired("Verify the outcome before retrying")
-            if attempt and attempt.defer:
-                if not record.requires_review:
-                    self.write(obj, execution, "review", requires_review=True)
-                return None
-
             if attempt and attempt.reconcile and attempt.via is None:
                 self._reconcile(wrapper, attempt)
                 result = None
@@ -320,7 +311,6 @@ class Persistence:
                     value=execution.value,
                     key=None,
                     transition=None,
-                    requires_review=False,
                 )
         except BaseException:
             del execution.notifications[mark:]

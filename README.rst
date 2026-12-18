@@ -119,7 +119,7 @@ An enclosing transaction can roll back the claim after the provider receives
 the request. The built-in Admin, REST and Viewflow actions hide and reject
 persistent transitions. Have the application schedule work after commit.
 
-Scan pending rows with no active key and no review flag. Call
+Scan pending rows with no active key. Call
 ``payment.charge(provider)`` for each fresh row. A claimed row may belong to a
 live worker. A competing retry can advance the version and invalidate that
 worker's completion. Run recovery separately after establishing ownership,
@@ -152,8 +152,9 @@ the receiver's evidence.
   applies. For ``State.GET_STATE``, also pass the verified target. The
   resolver is skipped and the declared ``states`` are checked. A fixed
   target cannot be overridden this way.
-- If the outcome is unclear, call ``payment.charge.defer(key)``. Save the
-  ``review`` write so an operator can investigate before another attempt.
+- If the outcome is unclear, leave the claim active. The worker will skip
+  this row. Track manual review in your application and reload the row by ID
+  when the provider confirms the outcome.
 
 For a confirmed reminder declared as ``awaiting`` to ``awaiting`` or with
 no target, ``invoice.remind.reconcile(key)`` closes the operation and
@@ -161,11 +162,11 @@ leaves the invoice awaiting payment. Save a field such as the next reminder
 date in the same write so the worker can distinguish the next delivery.
 
 An outcome selected through ``via``, ``RETURN_VALUE`` or ``GET_STATE`` must
-leave the original state. Use ``defer(key)`` for an uncertain outcome.
+leave the original state.
 
-Only an active operation can be recovered. Completion clears the key,
-transition name and review flag. Calling ``retry``, ``reconcile`` or ``defer``
-with a closed or unknown key raises ``RecoveryConflict``, even when the
+Only an active operation can be recovered. Completion clears the key and
+transition name. Calling ``retry`` or ``reconcile`` with a closed or unknown
+key raises ``RecoveryConflict``, even when the
 reported outcome matches. Reload the row and check its state and receipt
 before deciding what to do. Local assignments survive a failed write.
 
@@ -175,7 +176,7 @@ Catch ``RecoveryRequired`` and ``RecoveryConflict`` before their base class
 ``TransitionNotAllowed`` so workers can flag incidents for review.
 
 Transition names identify saved operations. Before renaming or removing a
-method, stop new claims and resolve open ones, including deferred rows.
+method, stop new claims and resolve open ones, including those under manual review.
 Persistent transitions are synchronous. Declaring an ``async def`` transition
 on a persistent ``State`` raises ``TypeError``, in either declaration order.
 Register ``@state.persist()`` once per shared ``State``. A subclass override

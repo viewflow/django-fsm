@@ -577,10 +577,6 @@ class _PersistentMethod(TransitionBoundMethod):
         """Commit a verified outcome or run a local alternative transition."""
         self._run(Attempt(key, reconcile=True, target=target, via=via))
 
-    def defer(self, key: str) -> None:
-        """Park an unresolved attempt for manual review."""
-        self._run(Attempt(key, defer=True))
-
     @property
     def key(self) -> str:
         """Claim one operation on first access, before sending its request."""

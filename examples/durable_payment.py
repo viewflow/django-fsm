@@ -111,8 +111,7 @@ def worker(database, provider):
     try:
         rows = db.execute(
             """SELECT id, record, amount, receipt FROM payments
-               WHERE state='pending' AND active_key IS NULL
-                 AND COALESCE(json_extract(record, '$.requires_review'), 0)=0"""
+               WHERE state='pending' AND active_key IS NULL"""
         ).fetchall()
         for row in rows:
             payment = Payment(db, *row)

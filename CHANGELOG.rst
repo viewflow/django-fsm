@@ -6,7 +6,7 @@ Unreleased
 
 - Opt into durable synchronous transitions with ``StateData`` and
   ``@state.persist()``. Use a stable operation key for a provider request.
-  Retry, reconcile or defer interrupted operations after checking the outcome.
+  Retry or reconcile interrupted operations after checking the outcome.
 - Include runnable SQLite and Django marketplace examples in the source
   distribution.
 

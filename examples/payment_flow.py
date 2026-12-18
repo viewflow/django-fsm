@@ -32,7 +32,7 @@ def load(db):
 
 def worker(payment, provider, notify):
     """Run fresh work only. A claimed row may still have a live owner."""
-    if payment.record.requires_review or payment.record.key:
+    if payment.record.key:
         return
     if payment.state == "pending":
         payment.charge(provider)
@@ -79,11 +79,7 @@ def attempt(directory, phase):
 
         # The parent waited for the previous process to exit. Only this
         # explicit recovery path relies on the receiver's deduplication.
-        if (
-            phase == "resume"
-            and payment.record.key
-            and not payment.record.requires_review
-        ):
+        if phase == "resume" and payment.record.key:
             if payment.record.transition == "charge":
                 payment.charge.retry(payment.record.key, provider)
             elif payment.record.transition == "notify":
