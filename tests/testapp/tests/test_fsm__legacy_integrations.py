@@ -239,6 +239,10 @@ class TestTransitionSignals(TestCase):
                     getattr(job, method)("invalid")
                 self.assertEqual(job.calls, expected_calls)
                 self.assertEqual(job.status, "failed")
+                self.assertEqual(
+                    [event[0] for event in self.events],
+                    [pre_transition, post_transition],
+                )
                 self.assertEqual(self.events[-1][2]["target"], "failed")
                 self.assertIs(self.events[-1][2]["exception"], caught.exception)
 

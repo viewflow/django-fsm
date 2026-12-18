@@ -216,12 +216,7 @@ class _FSMTransitionBoundMethod(TransitionBoundMethod):
         async def aafter_transition(self):
             await post_transition.asend(**self.success_signal())
 
-        def commit(self, result):
-            try:
-                super().commit(result)
-            except BaseException as exception:
-                self.abort(exception)
-                raise
+        def after_transition(self):
             post_transition.send(**self.success_signal())
 
 

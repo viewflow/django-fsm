@@ -417,8 +417,8 @@ class TransitionBoundMethod:
         def restore(self) -> None:
             self.parent._state.set(self.parent._instance, self.initial_state)
 
-        def commit(self, result: Any) -> None:
-            _require_sync(self.finish(result), "an async transition")
+        def after_transition(self) -> None:
+            """Dispatch post-transition callbacks after a successful commit."""
 
         def finish(self, result: Any) -> Any:
             if isinstance(self.transition.target, State.RETURN_VALUE):
@@ -510,12 +510,13 @@ class TransitionBoundMethod:
         wrapper.begin()
         try:
             result = self._func(self._instance, *args, **kwargs)
+            _require_sync(wrapper.finish(result), "an async transition")
         except BaseException as exception:
             wrapper.abort(exception)
             raise
-        else:
-            wrapper.commit(result)
-            return result
+
+        wrapper.after_transition()
+        return result
 
     def get_transitions(self) -> Iterable[Transition]:
         return self._descriptor.get_transitions()
