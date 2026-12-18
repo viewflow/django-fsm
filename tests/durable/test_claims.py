@@ -308,6 +308,89 @@ class ClaimValidationTests(unittest.TestCase):
         self.assertIs(p.record, original)
 
 
+class Interrupt(BaseException):
+    """Like KeyboardInterrupt, it escapes a plain ``except Exception``."""
+
+
+class InterruptionTests(unittest.TestCase):
+    """Failures outside the happy path leave the instance usable and safe."""
+
+    def flow(self):
+        class Flow:
+            state = fsm.State(None, default="pending", persistent=True)
+
+            def __init__(self):
+                self.record = fsm.StateData("pending")
+                self.getter_error = None
+                self.setter_error = None
+                self.hooks = []
+
+            @state.getter()
+            def read(self):
+                if self.getter_error:
+                    error, self.getter_error = self.getter_error, None
+                    raise error
+                return self.record
+
+            @state.setter()
+            def save(self, previous, current, transition):
+                if self.setter_error:
+                    error, self.setter_error = self.setter_error, None
+                    raise error
+                self.record = current
+
+            @state.on_success()
+            def notify(self, method, source, target, /, **kwargs):
+                self.hooks.append((source, target))
+
+            @state.transition(source="pending", target="paid")
+            def charge(self, provider):
+                try:
+                    key = self.charge.key
+                except:  # noqa: E722 - a careless body catches everything
+                    key = "none"
+                provider(key)
+
+            @state.transition(source="pending", target="failed")
+            def fail(self):
+                try:
+                    self.close()
+                except:  # noqa: E722
+                    pass
+
+            @state.transition(source="failed", target="closed")
+            def close(self):
+                raise Interrupt
+
+        return Flow()
+
+    def test_getter_failure_releases_the_instance(self):
+        flow = self.flow()
+        flow.getter_error = ConnectionError("database went away")
+        with self.assertRaises(ConnectionError):
+            flow.charge(lambda key: None)
+        self.assertEqual(flow.state, "pending")
+        calls = []
+        flow.charge(calls.append)
+        self.assertEqual(flow.state, "paid")
+        self.assertEqual(len(calls), 1)
+
+    def test_interrupted_claim_write_blocks_completion(self):
+        flow = self.flow()
+        flow.setter_error = Interrupt()
+        calls = []
+        with self.assertRaisesRegex(RuntimeError, "failed write"):
+            flow.charge(calls.append)
+        self.assertEqual(flow.record, fsm.StateData("pending"))
+        self.assertEqual(flow.hooks, [])
+
+    def test_interrupted_nested_transition_is_rolled_back(self):
+        flow = self.flow()
+        flow.fail()
+        self.assertEqual(flow.record, fsm.StateData("failed", 1))
+        self.assertEqual(flow.hooks, [("pending", "failed")])
+
+
 def preparing_job(inner_target=None, inner_conditions=(), outer_conditions=()):
     class Job:
         state = fsm.State(JobStatus, default=JobStatus.IDLE, persistent=True)
