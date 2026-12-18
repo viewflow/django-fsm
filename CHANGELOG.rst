@@ -1,6 +1,16 @@
 Changelog
 =========
 
+django-fsm 5.1.2 2026-12-18
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Recognize async transitions wrapped by transparent decorators that use
+  ``functools.wraps``. The transition starts when awaited and restores the
+  original state if the body raises (#319).
+- In a running event loop, reject synchronous Django transitions with
+  async signal receivers before sending signals or running the body.
+  Define these transitions with ``async def`` and await them (#320).
+
 django-fsm 5.1.1 2026-12-18
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
