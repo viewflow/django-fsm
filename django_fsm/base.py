@@ -43,22 +43,20 @@ def _is_async_or_generator(func: Any) -> bool:
     )
 
 
-def _truth(value: Any) -> Any:
-    """A condition returns a truth value. A generator object is always true."""
+def _reject_generator(value: Any) -> Any:
+    """A generator returns before running its body, and is always true."""
     if inspect.isgenerator(value) or inspect.isasyncgen(value):
-        raise TypeError("A condition must return a truth value, not a generator")
+        raise TypeError("Unexpected generator. Use a plain function.")
     return value
 
 
 def _require_sync(value: Any, advice: str) -> Any:
+    """The single run-time check of a hook, condition or transition result."""
     if inspect.isawaitable(value):
         if inspect.iscoroutine(value):
             value.close()
         raise TypeError(f"Unexpected awaitable. Use {advice}.")
-    if inspect.isgenerator(value) or inspect.isasyncgen(value):
-        # A generator returns before running its body.
-        raise TypeError("Unexpected generator. Use a plain function.")
-    return value
+    return _reject_generator(value)
 
 
 class TransitionNotAllowed(Exception):
@@ -220,7 +218,7 @@ class Transition:
         self, instance: object
     ) -> Optional[Tuple[Condition, Any]]:
         for condition in self._conditions(instance):
-            result = _truth(await _await_if_needed(condition(instance)))
+            result = _reject_generator(await _await_if_needed(condition(instance)))
             if not result:
                 return condition, result
         return None
@@ -825,9 +823,6 @@ class State:
         if self._persistence and _is_async_or_generator(func):
             raise TypeError(f"StateData requires a synchronous {role}")
 
-    def _check_transition(self, func: Any) -> None:
-        self._check_sync(func, f"transition: {func.__name__}")
-
     def _check_transition_hooks(self, conditions: Any, target: Any) -> None:
         if not self._persistence:
             return
@@ -884,7 +879,7 @@ class State:
                     raise ValueError("Stacked transitions must use the same State")
                 descriptor = func
             else:
-                self._check_transition(func)
+                self._check_sync(func, f"transition: {func.__name__}")
                 descriptor = TransitionDescriptor(self, func)
 
             source_list = source
@@ -909,7 +904,7 @@ class State:
 
     def super(self) -> Any:
         def _wrapper(func: Any) -> Any:
-            self._check_transition(func)
+            self._check_sync(func, f"transition: {func.__name__}")
             return SuperTransitionDescriptor(self, func)
 
         return _wrapper

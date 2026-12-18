@@ -188,7 +188,7 @@ class _FSMTransitionBoundMethod(TransitionBoundMethod):
             self.parent._instance.__class__ = self.initial_class
 
         def apply_error(self, exception):
-            self.parent._state._assign(self.parent._instance, self.transition.on_error)
+            self.parent._state.set(self.parent._instance, self.transition.on_error)
             self.signal_kwargs.update(
                 target=self.transition.on_error, exception=exception
             )

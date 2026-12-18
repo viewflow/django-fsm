@@ -273,6 +273,40 @@ class ClaimValidationTests(unittest.TestCase):
             p.charge(self.fail)
         self.assertIs(p.record, original)
 
+    def test_caught_claim_rejection_blocks_completion(self):
+        class Record(fsm.StateData):
+            def validate(self):
+                super().validate()
+                if self.key:
+                    raise ValueError("claim rejected")
+
+        class Payment:
+            state = fsm.State(None, default="pending", persistent=True)
+
+            def __init__(self):
+                self.record = Record("pending")
+
+            @state.getter()
+            def read(self):
+                return self.record
+
+            @state.setter()
+            def save(self, previous, current, transition):
+                self.record = current
+
+            @state.transition(source="pending", target="paid")
+            def charge(self):
+                try:
+                    self.charge.key
+                except ValueError:
+                    pass  # A careless body carries on without its claim.
+
+        p = Payment()
+        original = p.record
+        with self.assertRaisesRegex(RuntimeError, "failed write"):
+            p.charge()
+        self.assertIs(p.record, original)
+
 
 def preparing_job(inner_target=None, inner_conditions=(), outer_conditions=()):
     class Job:

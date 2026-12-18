@@ -74,9 +74,9 @@ class Persistence:
 
     def current(self, obj: Any) -> Execution | None:
         with self.lock:
-            if id(obj) not in self.active:
-                return None
-            execution = self.active[id(obj)]
+            execution = self.active.get(id(obj))
+        if execution is None:
+            return None
         if isinstance(execution, int):
             if execution == get_ident():
                 raise RuntimeError("Cannot reenter a state getter")
@@ -120,10 +120,11 @@ class Persistence:
         if execution.failed:
             raise RuntimeError("Cannot persist after a failed write")
         previous = execution.record
-        proposed = replace(previous, version=previous.version + 1, **changes)
-        proposed.validate()
         execution.writing = True
         try:
+            # A rejected record fails the execution like a failed setter.
+            proposed = replace(previous, version=previous.version + 1, **changes)
+            proposed.validate()
             setter = self.state._setter
             assert setter is not None
             _require_sync(
@@ -137,8 +138,8 @@ class Persistence:
             raise
         finally:
             execution.writing = False
-        with self.lock:
-            execution.record = proposed
+        # Only the owner thread reaches its execution.
+        execution.record = proposed
 
     def key(self, method: TransitionBoundMethod) -> str:
         from .base import TransitionNotAllowed
@@ -259,8 +260,7 @@ class Persistence:
             execution.nested = True
 
         if (
-            not outer
-            and execution.resolving
+            execution.resolving
             and method._func.__name__ == execution.record.transition
         ):
             raise RecoveryConflict("Cannot reenter the interrupted transition")
