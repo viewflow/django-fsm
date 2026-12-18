@@ -2,7 +2,8 @@ import asyncio
 from contextlib import closing
 import unittest
 from enum import Enum
-from functools import partial
+from functools import partial, wraps
+from unittest.mock import Mock
 import django_fsm as fsm
 
 
@@ -72,6 +73,49 @@ class StandaloneFSMTest(unittest.TestCase):
         review.archive()
         self.assertEqual(review.state, ReviewState.ARCHIVED)
 
+    def test_publish_can_be_retried_after_save_failure(self):
+        class Article:
+            state = fsm.State(ReviewState, default=ReviewState.DRAFT)
+
+            @state.transition(source=ReviewState.DRAFT, target=ReviewState.PUBLISHED)
+            def publish(self):
+                return "published"
+
+            @state.transition(
+                source=ReviewState.DRAFT,
+                target=fsm.State.RETURN_VALUE(
+                    ReviewState.PUBLISHED, ReviewState.ARCHIVED
+                ),
+            )
+            def decide(self):
+                return ReviewState.ARCHIVED
+
+            @state.on_success()
+            def save(self, transition, source, target):
+                self.persist(source, target, self.state)
+
+        for name, target, result in (
+            ("publish", ReviewState.PUBLISHED, "published"),
+            ("decide", ReviewState.ARCHIVED, ReviewState.ARCHIVED),
+        ):
+            with self.subTest(name=name):
+                article = Article()
+                conflict = RuntimeError("stale article")
+                article.persist = Mock(side_effect=[conflict, None])
+                submit = getattr(article, name)
+                with self.assertRaises(RuntimeError) as failure:
+                    submit()
+                self.assertIs(failure.exception, conflict)
+                article.persist.assert_called_once_with(
+                    ReviewState.DRAFT, target, target
+                )
+                self.assertEqual(article.state, ReviewState.DRAFT)
+                self.assertEqual(submit(), result)
+                self.assertEqual(article.state, target)
+                self.assertEqual(article.persist.call_count, 2)
+                with self.assertRaises(fsm.TransitionNotAllowed):
+                    submit()
+
     def test_chart_generation(self):
         dot = fsm.chart(Review.state)
         # vertices and the edges between them use the same Enum value names
@@ -89,6 +133,55 @@ class TaskStatus(str, Enum):
 
 
 class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wrapped_async_transition_is_lazy_and_retryable(self):
+        calls = []
+
+        def trace(fn):
+            @wraps(fn)
+            def wrapper(*args, **kwargs):
+                calls.append(fn.__name__)
+                return fn(*args, **kwargs)
+
+            return wrapper
+
+        class Flow:
+            state = fsm.State(str, default="new")
+
+            @state.transition(source="new", target="running")
+            @trace
+            async def start(self, error=None):
+                if error:
+                    raise error
+
+            @state.transition(source="running", target=fsm.RETURN_VALUE("done"))
+            @trace
+            async def finish(self):
+                return "done"
+
+            @state.transition(source="done")
+            @trace
+            def inspect(self):
+                return self.state
+
+            @state.on_success()
+            def changed(self, method, source, target):
+                calls.append((source, target))
+
+        flow = Flow()
+        error = ValueError("failed")
+        with closing(flow.start(error)) as pending:
+            self.assertEqual((flow.state, calls), ("new", []))
+            with self.assertRaises(ValueError) as caught:
+                await pending
+        self.assertIs(caught.exception, error)
+        self.assertEqual((flow.state, calls), ("new", ["start"]))
+        await flow.start()
+        self.assertEqual(await flow.finish(), "done")
+        self.assertEqual(
+            calls, ["start", "start", ("new", "running"), "finish", ("running", "done")]
+        )
+        self.assertEqual(flow.inspect(), "done")
+
     async def test_ac1_lazy_inherited_transition(self):
         calls = []
 

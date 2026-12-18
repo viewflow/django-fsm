@@ -375,6 +375,12 @@ On both Django models and plain Python classes, the transition starts
 when you await it. Here it sets ``post.state`` to ``'published'`` in memory
 before the method runs, so ``asave()`` writes the new state.
 
+If a Django transition has async pre- or post-transition receivers and
+you call it inside an event loop, define it with ``async def`` and await it.
+This includes transitions called from another transition. A synchronous
+call in this situation raises ``RuntimeError`` before sending signals or
+running the transition body.
+
 This helper checks the user's permission and the 300-character rule.
 
 .. code-block:: python

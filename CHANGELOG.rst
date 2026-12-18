@@ -10,6 +10,24 @@ Unreleased
 - Include runnable SQLite and Django marketplace examples in the source
   distribution.
 
+django-fsm 5.1.2 2026-12-18
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Recognize async transitions wrapped by transparent decorators that use
+  ``functools.wraps``. The transition starts when awaited and restores the
+  original state if the body raises (#319).
+- In a running event loop, reject synchronous Django transitions with
+  async signal receivers before sending signals or running the body.
+  Define these transitions with ``async def`` and await them (#320).
+
+django-fsm 5.1.1 2026-12-18
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Restore the original state when a synchronous ``@state.on_success()``
+  hook raises, including for ``RETURN_VALUE`` targets (#312). The original
+  exception propagates and the transition can be retried. Only the FSM
+  state is restored. Other side effects of the transition remain.
+
 django-fsm 5.1.0 2026-12-16
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

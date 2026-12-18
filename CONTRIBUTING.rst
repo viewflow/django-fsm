@@ -1,6 +1,14 @@
 Development and Contributing
 ============================
 
+Before opening a pull request
+-----------------------------
+
+Please open a `GitHub issue <https://github.com/viewflow/django-fsm/issues>`_
+and discuss the proposed change with the maintainers before submitting a
+pull request. If an issue already exists, join the discussion there.
+Link the issue in your pull request.
+
 Running Tests
 -------------
 

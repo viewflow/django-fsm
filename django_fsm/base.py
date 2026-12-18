@@ -456,8 +456,8 @@ class TransitionBoundMethod:
         def restore(self) -> None:
             self.parent._state._assign(self.parent._instance, self.initial_state)
 
-        def commit(self, result: Any) -> None:
-            _require_sync(self.finish(result), "an async transition")
+        def after_transition(self) -> None:
+            """Dispatch post-transition callbacks after a successful commit."""
 
         def finish(self, result: Any) -> Any:
             self.resolve_result(result)
@@ -536,7 +536,11 @@ class TransitionBoundMethod:
 
     @property
     def is_async(self) -> bool:
-        return inspect.iscoroutinefunction(self._func)
+        # Classify transparent decorators without bypassing them at call time.
+        func = self._func
+        if hasattr(func, "__wrapped__"):
+            func = inspect.unwrap(func, stop=inspect.iscoroutinefunction)
+        return inspect.iscoroutinefunction(func)
 
     @property
     def is_persistent(self) -> bool:
@@ -573,12 +577,13 @@ class TransitionBoundMethod:
         wrapper.begin()
         try:
             result = self._func(self._instance, *args, **kwargs)
+            _require_sync(wrapper.finish(result), "an async transition")
         except BaseException as exception:
             wrapper.abort(exception)
             raise
-        else:
-            wrapper.commit(result)
-            return result
+
+        wrapper.after_transition()
+        return result
 
     def get_transitions(self) -> Iterable[Transition]:
         return self._descriptor.get_transitions()

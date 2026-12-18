@@ -14,6 +14,7 @@ from django.http import Http404
 from django.test import RequestFactory, TestCase
 
 from django_fsm import State
+from . import passthrough
 from .test_fsm__model import Report
 
 
@@ -37,6 +38,7 @@ class ReportFlow:
     @state.transition(
         source=ReportStatus.NEW, target=ReportStatus.DONE, permission=None
     )
+    @passthrough
     async def submit(self):
         pass
 
