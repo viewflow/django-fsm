@@ -73,15 +73,15 @@ Recovering after a crash
 A provider can accept a payment just before your worker stops. To recover,
 save the pending payment and its amount before scheduling work. Give each
 external operation its own synchronous transition. The first read of
-``self.charge.key`` calls your persistence hook before the provider receives
+``self.charge.key`` calls your setter before the provider receives
 the request.
 
 .. code-block:: python
 
-    from django_fsm import PendingWrite, State, StateData
+    from django_fsm import State, StateData
 
     class Payment:
-        state = State(None, default='pending')
+        state = State(None, default='pending', persistent=True)
 
         def __init__(self, store, pk, amount, record, receipt=None):
             self.store, self.pk = store, pk
@@ -92,29 +92,34 @@ the request.
             return self.record
 
         @state.setter()
-        def write(self, record):
-            self.record = record
-
-        @state.persist()
-        def save(self, write: PendingWrite):
-            self.store.save(self, write)
+        def save(self, previous: StateData, current: StateData, transition: str):
+            self.store.save(self, previous, current, transition)
+            self.record = current
 
         @state.transition(source='pending', target='paid')
         def charge(self, provider):
             self.receipt = provider(self.charge.key, self.amount)
 
-Initialize a new row with ``StateData('pending')``. Implement ``store.save``
-as a conditional update. Match the row ID, immutable amount and the
-``value``, ``version`` and ``key`` in ``write.previous``. Raise on conflict.
-Save ``self.record`` on every write. **Use self.record.value for the database
-state column.** During a claim, ``self.state`` can already be ``'paid'`` in the
-calling thread while the durable value is still ``'pending'``. Other threads
-see the last committed state. Commit the claim before returning the key.
-Write the receipt only when ``write.phase == 'complete'`` and
-``write.transition == 'charge'``, together with the successful final state.
+Initialize a new row with ``StateData('pending')``. With ``persistent=True``
+the setter receives two immutable snapshots and the transition name.
+Ordinary states keep their existing ``setter(self, value)`` signature.
+
+- Match the row ID, immutable amount and the ``value``, ``version`` and
+  ``key`` from ``previous``. Raise on conflict.
+- Save ``current`` on every write. Use ``current.value`` for the database
+  state column. The live ``self.state`` can already be ``'paid'`` while
+  ``current.value`` is still ``'pending'``.
+- When ``current.key is not None``, commit the claim before returning.
+  On completion ``current.key is None``. Save the receipt in the same
+  transaction as a successful ``'charge'`` completion.
+
+With a custom getter, update its backing record only after the commit
+succeeds. A failed setter is never called again to undo the write.
+Without a getter, the library caches the snapshot on the instance after
+the setter returns. Use a getter to load existing records after restart.
 
 In Django, start the worker in autocommit mode outside request transactions.
-Use ``transaction.atomic(durable=True)`` inside each persistence callback.
+Use ``transaction.atomic(durable=True)`` inside the setter.
 An enclosing transaction can roll back the claim after the provider receives
 the request. The built-in Admin, REST and Viewflow actions hide and reject
 persistent transitions. Have the application schedule work after commit.
@@ -144,7 +149,7 @@ the receiver's evidence.
   The method must take no additional arguments and perform no external work.
   It may call nested local transitions. They commit together and cannot
   claim another key or reenter the interrupted operation.
-  The save hook receives ``write.transition == 'fail'``. Only save a new
+  The setter receives ``transition == 'fail'``. Only save a new
   receipt on successful payment.
 - If ``charge`` uses ``target=State.RETURN_VALUE('paid', 'failed')``, pass
   the verified outcome directly, for example
@@ -171,18 +176,18 @@ reported outcome matches. Reload the row and check its state and receipt
 before deciding what to do. Local assignments survive a failed write.
 
 If you need an audit trail or duplicate job detection, save the key from
-``write.previous.key`` alongside the outcome in the completion transaction.
+``previous.key`` alongside the outcome in the completion transaction.
 Catch ``RecoveryRequired`` and ``RecoveryConflict`` before their base class
 ``TransitionNotAllowed`` so workers can flag incidents for review.
 
 Transition names identify saved operations. Before renaming or removing a
 method, stop new claims and resolve open ones, including those under manual review.
 Persistent transitions are synchronous. Declaring an ``async def`` transition
-on a persistent ``State`` raises ``TypeError``, in either declaration order.
+on a persistent ``State`` raises ``TypeError``.
 Change a persistent state only through transitions. Outside a transition,
 ``State.set`` accepts only the current value and raises ``RecoveryRequired``
 while an operation is active.
-Register ``@state.persist()`` once per shared ``State``. A subclass override
+Register ``@state.setter()`` once per shared ``State``. A subclass override
 does not replace the registered function. Registering again affects all
 classes sharing that state. For subclass-specific storage, have the hook
 call an ordinary overridable method on ``self``.

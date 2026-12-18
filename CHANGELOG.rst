@@ -4,8 +4,8 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
-- Opt into durable synchronous transitions with ``StateData`` and
-  ``@state.persist()``. Use a stable operation key for a provider request.
+- Enable durable synchronous transitions with ``State(..., persistent=True)``.
+  Use a getter for ``StateData`` and a setter for conditional writes.
   Retry or reconcile interrupted operations after checking the outcome.
 - Include runnable SQLite and Django marketplace examples in the source
   distribution.

@@ -35,7 +35,7 @@ class Conflict(Exception):
 
 
 class Payment:
-    state = State(None, default="new")
+    state = State(None, default="new", persistent=True)
 
     def __init__(self, db, pk, record, amount, receipt):
         self.db, self.pk = db, pk
@@ -47,15 +47,10 @@ class Payment:
         return self.record
 
     @state.setter()
-    def write(self, record):
-        self.record = record
-
-    @state.persist()
-    def save(self, write):
-        # No DB transaction spans a network call. Only final writes publish
-        # the business fields. The live self.state may already be the target.
-        r = self.record
-        complete = write.phase == "complete"
+    def save(self, previous, current, transition):
+        # Only completion publishes business fields. The live self.state
+        # may already be the target while current.value is still pending.
+        complete = current.key is None
         with self.db:
             updated = self.db.execute(
                 """UPDATE payments SET record=?, version=?, state=?, active_key=?,
@@ -65,24 +60,25 @@ class Payment:
                      AND (state='new' OR amount IS ?)
                      AND (receipt IS NULL OR receipt IS ?)""",
                 (
-                    json.dumps(asdict(r)),
-                    r.version,
-                    r.value,
-                    r.key,
-                    complete and write.transition == "request",
+                    json.dumps(asdict(current)),
+                    current.version,
+                    current.value,
+                    current.key,
+                    complete and transition == "request",
                     self.amount,
-                    complete and write.transition == "charge" and r.value == "paid",
+                    complete and transition == "charge" and current.value == "paid",
                     self.receipt,
                     self.pk,
-                    write.previous.version,
-                    write.previous.value,
-                    write.previous.key,
+                    previous.version,
+                    previous.value,
+                    previous.key,
                     self.amount,
                     self.receipt,
                 ),
             )
             if updated.rowcount != 1:
                 raise Conflict
+        self.record = current
 
     @state.transition(source="new", target="pending")
     def request(self, amount):
@@ -109,10 +105,8 @@ def worker(database, provider):
 
     db = sqlite3.connect(database)
     try:
-        rows = db.execute(
-            """SELECT id, record, amount, receipt FROM payments
-               WHERE state='pending' AND active_key IS NULL"""
-        ).fetchall()
+        rows = db.execute("""SELECT id, record, amount, receipt FROM payments
+               WHERE state='pending' AND active_key IS NULL""").fetchall()
         for row in rows:
             payment = Payment(db, *row)
             try:

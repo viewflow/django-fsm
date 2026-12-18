@@ -4,8 +4,6 @@ Treat the authorized order (including its allocation in USD cents) as immutable.
 All writers use conditional updates. Discard stale instances after a conflict.
 """
 
-from dataclasses import asdict
-
 from django.db import models, transaction
 
 from django_fsm import ConcurrentTransition, RecoveryConflict, State, StateData
@@ -16,7 +14,7 @@ class Operation(models.Model):
 
     version = models.PositiveIntegerField(default=0)
     operation = models.JSONField(default=dict)
-    fsm = State(None)
+    fsm = State(None, persistent=True)
 
     class Meta:
         abstract = True
@@ -26,38 +24,40 @@ class Operation(models.Model):
         return StateData(self.state, self.version, **self.operation)
 
     @fsm.setter()
-    def write(self, record):
-        data = asdict(record)
-        self.state = data.pop("value")
-        self.version = data.pop("version")
-        self.operation = {k: v for k, v in data.items() if v}
-
-    @fsm.persist()
-    def persist(self, write):
+    def save_state(self, previous, current, transition):
         if not transaction.get_autocommit():
             raise RuntimeError("Run the worker outside a database transaction")
-        old = write.previous
         rows = self.matching_rows().filter(
-            pk=self.pk, state=old.value, version=old.version
+            pk=self.pk, state=previous.value, version=previous.version
         )
-        if old.key:
-            rows = rows.filter(operation__key=old.key)
+        if previous.key:
+            rows = rows.filter(operation__key=previous.key)
         else:
             rows = rows.filter(operation__key__isnull=True)
-        changes = dict(state=self.state, version=self.version, operation=self.operation)
+        operation = {}
+        if current.key is not None:
+            operation = {"key": current.key, "transition": current.transition}
+        changes = dict(
+            state=current.value, version=current.version, operation=operation
+        )
         result = {self.result_field: getattr(self, self.result_field)}
-        if write.transition != self.result_transition:
+        if transition != self.result_transition:
             # Later transitions depend on the original provider reference.
             rows = rows.filter(**result)
-        elif write.phase == "complete":
+        elif current.key is None:
             changes.update(result)
 
         # Commit the claim before returning the key. Never span a provider call.
         with transaction.atomic(durable=True):
             if rows.update(**changes) != 1:
                 raise ConcurrentTransition
-            if write.phase == "complete":
-                self.commit_related(write.transition)
+            if current.key is None:
+                self.commit_related(transition)
+        self.state, self.version, self.operation = (
+            current.value,
+            current.version,
+            operation,
+        )
 
     def commit_related(self, transition):
         pass

@@ -36,15 +36,6 @@ class StateData:
 
 
 @dataclass(frozen=True)
-class PendingWrite:
-    """Transient comparison data for the application's conditional write."""
-
-    previous: StateData
-    transition: str
-    phase: str
-
-
-@dataclass(frozen=True)
 class Attempt:
     key: str
     reconcile: bool = False
@@ -70,9 +61,8 @@ class Execution:
 class Persistence:
     """Coordinate the record exposed by the ordinary State getter and setter."""
 
-    def __init__(self, state: State, callback: Callable[..., Any]):
+    def __init__(self, state: State):
         self.state = state
-        self.callback = callback
         # The owner thread ID reserves the instance during the initial getter.
         self.active: dict[int, Execution | int] = {}
         self.lock = Lock()
@@ -125,7 +115,7 @@ class Persistence:
         record.validate()
         return record
 
-    def write(self, obj: Any, execution: Execution, phase: str, **changes: Any) -> None:
+    def write(self, obj: Any, execution: Execution, **changes: Any) -> None:
         from .base import _require_sync
 
         if execution.failed or execution.writing:
@@ -136,12 +126,16 @@ class Persistence:
         proposed.validate()
         execution.writing = True
         try:
-            self.state._store(obj, proposed)
-            write = PendingWrite(previous, execution.transition, phase)
-            _require_sync(self.callback(obj, write), "a synchronous persist hook")
+            setter = self.state._setter
+            assert setter is not None
+            _require_sync(
+                setter(obj, previous, proposed, execution.transition),
+                "a synchronous state setter",
+            )
+            if self.state._getter is None:
+                setattr(obj, self.state.propname, proposed)
         except BaseException:
             execution.failed = True
-            self.state._store(obj, previous)
             raise
         finally:
             execution.writing = False
@@ -167,7 +161,6 @@ class Persistence:
             self.write(
                 obj,
                 run,
-                "claim",
                 key=run.record.key or uuid4().hex,
                 transition=run.transition,
             )
@@ -224,6 +217,8 @@ class Persistence:
             _require_sync,
         )
 
+        if self.state._setter is None:
+            raise TypeError("A persistent State requires a setter")
         obj = method._instance
         execution = self.current(obj)
         outer = execution is None
@@ -307,7 +302,6 @@ class Persistence:
                 self.write(
                     obj,
                     execution,
-                    "complete",
                     value=execution.value,
                     key=None,
                     transition=None,

@@ -71,10 +71,10 @@ def attempt(directory, phase):
         if phase == "after":
             # Run this in a separate process. The hook exits only after SQLite
             # commits the receipt and before the next effect is attempted.
-            @Payment.state.persist()
-            def stop_after_receipt(obj, write):
-                obj.save(write)
-                if write.phase == "complete" and obj.record.value == "paid":
+            @Payment.state.setter()
+            def stop_after_receipt(obj, previous, current, transition):
+                obj.save(previous, current, transition)
+                if current.key is None and current.value == "paid":
                     os._exit(17)
 
         # The parent waited for the previous process to exit. Only this

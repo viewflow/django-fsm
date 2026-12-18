@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from dataclasses import replace
 from typing import Any, Dict, Mapping, Iterable, List, Optional, Tuple, Type, TypeVar
 
 from .persistence import Attempt, Persistence
@@ -723,10 +722,11 @@ class State:
 
     ANY = MARKER("ANY")
 
-    def __init__(self, states: Any, default: StateValue = None):
+    def __init__(
+        self, states: Any, default: StateValue = None, *, persistent: bool = False
+    ):
         self._owners: Dict[int, Optional[asyncio.Task]] = {}
-        self._persistence: Persistence | None = None
-        self._async_transitions: List[str] = []
+        self._persistence = Persistence(self) if persistent else None
         self._default = default
         self._setter = None
         self._getter = None
@@ -775,24 +775,17 @@ class State:
                 raise TransitionNotAllowed(
                     "Change a persistent state through a transition"
                 )
-            value = replace(record, value=value)
-        self._store(instance, value)
-
-    def _register_func(self, func: Any) -> None:
-        # Persistent transitions must commit a claim before I/O, so they are
-        # synchronous. Check both declaration orders inside a class body.
-        if inspect.iscoroutinefunction(func):
-            if self._persistence:
-                raise TypeError(
-                    f"StateData requires synchronous transitions: {func.__name__}"
-                )
-            self._async_transitions.append(func.__name__)
-
-    def _store(self, instance: object, value: Any) -> None:
+            return
         if self._setter:
             _require_sync(self._setter(instance, value), "a synchronous state setter")
         else:
             setattr(instance, self.propname, value)
+
+    def _check_transition(self, func: Any) -> None:
+        if self._persistence and inspect.iscoroutinefunction(func):
+            raise TypeError(
+                f"StateData requires synchronous transitions: {func.__name__}"
+            )
 
     def transition_succeed(
         self,
@@ -831,7 +824,7 @@ class State:
             if isinstance(func, TransitionDescriptor):
                 descriptor = func
             else:
-                self._register_func(func)
+                self._check_transition(func)
                 descriptor = TransitionDescriptor(self, func)
 
             source_list = source
@@ -856,25 +849,17 @@ class State:
 
     def super(self) -> Any:
         def _wrapper(func: Any) -> Any:
-            self._register_func(func)
+            self._check_transition(func)
             return SuperTransitionDescriptor(self, func)
 
         return _wrapper
 
-    def persist(self) -> Any:
-        """Opt into StateData. The callback receives the previous record and phase."""
-
-        def register(func: Any) -> Any:
-            if self._async_transitions:
-                names = ", ".join(self._async_transitions)
-                raise TypeError(f"StateData requires synchronous transitions: {names}")
-            self._persistence = Persistence(self, func)
-            return func
-
-        return register
-
     def setter(self) -> Any:
+        """Register a scalar setter or a persistent (previous, current, transition) setter."""
+
         def _wrapper(func: Any) -> Any:
+            if self._persistence and inspect.iscoroutinefunction(func):
+                raise TypeError("StateData requires a synchronous setter")
             self._setter = func
             return func
 
