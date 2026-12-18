@@ -5,6 +5,7 @@ from uuid import UUID
 
 import django_fsm as fsm
 
+from .jobs import JobStatus, Stage
 from .payment import payment_type
 
 
@@ -14,11 +15,11 @@ class Conflict(Exception):
 
 def make_flow():
     class Job:
-        state = fsm.State(None, default="idle", persistent=True)
+        state = fsm.State(JobStatus, default=JobStatus.IDLE, persistent=True)
         reject = None
 
         def __init__(self, record=None):
-            self.record = record or fsm.StateData("idle")
+            self.record = record or fsm.StateData(JobStatus.IDLE)
             self.writes = []
             self.context = []
             self.effects = []
@@ -35,7 +36,7 @@ def make_flow():
             self.writes.append((self.state, current))
             self.record = current
 
-        @state.transition(source="idle", target="running")
+        @state.transition(source=JobStatus.IDLE, target=JobStatus.RUNNING)
         def run(self, fail=False, nested=False, fail_inner=False):
             if nested:
                 try:
@@ -48,20 +49,20 @@ def make_flow():
                 raise ValueError
             return self.record.key
 
-        @state.transition(source="running", target="inside")
+        @state.transition(source=JobStatus.RUNNING, target=JobStatus.INSIDE)
         def inner(self, fail):
             if fail:
                 raise ValueError
 
-        @state.transition(source="running", target="idle")
+        @state.transition(source=JobStatus.RUNNING, target=JobStatus.IDLE)
         def reset(self):
             pass
 
-        @state.transition(source="idle", target="other")
+        @state.transition(source=JobStatus.IDLE, target=JobStatus.OTHER)
         def other(self):
             raise AssertionError
 
-        @state.transition(source="idle", conditions=[lambda obj: False])
+        @state.transition(source=JobStatus.IDLE, conditions=[lambda obj: False])
         def blocked(self):
             raise AssertionError
 
@@ -151,7 +152,7 @@ class ClaimTests(unittest.TestCase):
 
 
 class Job:
-    state = fsm.State(None, default=0, persistent=True)
+    state = fsm.State(Stage, default=Stage.IDLE, persistent=True)
 
     def __init__(self, record=None):
         self.record = record
@@ -167,29 +168,29 @@ class Job:
         self.saved.append(current)
         self.record = current
 
-    @state.transition(source=0)
+    @state.transition(source=Stage.IDLE)
     def simple(self, fail=False):
         if fail:
             raise ValueError
         return len(self.saved)
 
-    @state.transition(source=0, target=1)
+    @state.transition(source=Stage.IDLE, target=Stage.RUNNING)
     def keyed(self):
         count = len(self.saved)
         key = self.keyed.key
         return count, key, self.record.key, len(self.saved)
 
-    @state.transition(source=0, target=1)
+    @state.transition(source=Stage.IDLE, target=Stage.RUNNING)
     def outer(self):
         self.inner()
 
-    @state.transition(source=1, target=2)
+    @state.transition(source=Stage.RUNNING, target=Stage.DONE)
     def inner(self):
         self.effects.append(self.inner.key)
 
 
 class ObservedJob(Job):
-    state = fsm.State(None, default=0, persistent=True)
+    state = fsm.State(Stage, default=Stage.IDLE, persistent=True)
 
     @state.getter()
     def load(self):
@@ -200,7 +201,7 @@ class ObservedJob(Job):
         self.saved.append((previous, current, transition))
         self.record = current
 
-    @state.transition(source=0, target=1)
+    @state.transition(source=Stage.IDLE, target=Stage.RUNNING)
     def work(self):
         return self.work.key
 
@@ -248,7 +249,7 @@ class LazyClaimTests(unittest.TestCase):
 
     def test_key_cannot_be_read_from_a_different_method(self):
         class Flow(Job):
-            @Job.state.transition(source=0, target=1)
+            @Job.state.transition(source=Stage.IDLE, target=Stage.RUNNING)
             def wrong(self):
                 return self.keyed.key
 
@@ -275,10 +276,10 @@ class ClaimValidationTests(unittest.TestCase):
 
 def preparing_job(inner_target=None, inner_conditions=(), outer_conditions=()):
     class Job:
-        state = fsm.State(None, default="idle", persistent=True)
+        state = fsm.State(JobStatus, default=JobStatus.IDLE, persistent=True)
 
         def __init__(self):
-            self.record = fsm.StateData("idle")
+            self.record = fsm.StateData(JobStatus.IDLE)
             self.events = []
 
         @state.getter()
@@ -294,20 +295,22 @@ def preparing_job(inner_target=None, inner_conditions=(), outer_conditions=()):
             self.events.append((method._func.__name__, source, target))
 
         @state.transition(
-            source="idle", target="running", conditions=list(outer_conditions)
+            source=JobStatus.IDLE,
+            target=JobStatus.RUNNING,
+            conditions=list(outer_conditions),
         )
         def outer(self):
             self.inner()
 
         @state.transition(
-            source="running",
-            target=inner_target or "done",
+            source=JobStatus.RUNNING,
+            target=inner_target or JobStatus.DONE,
             conditions=list(inner_conditions),
         )
         def inner(self):
             pass
 
-        @state.transition(source="running", target="aborted")
+        @state.transition(source=JobStatus.RUNNING, target=JobStatus.ABORTED)
         def abort_run(self):
             pass
 
@@ -322,7 +325,7 @@ class PreparationTests(unittest.TestCase):
     """
 
     def assert_untouched(self, job):
-        self.assertEqual(job.record, fsm.StateData("idle"))
+        self.assertEqual(job.record, fsm.StateData(JobStatus.IDLE))
         self.assertEqual(job.events, [])
 
     def test_nested_condition_cannot_run_a_transition(self):
@@ -335,9 +338,9 @@ class PreparationTests(unittest.TestCase):
     def test_nested_target_resolver_cannot_run_a_transition(self):
         def resolve(job):
             job.abort_run()
-            return "done"
+            return JobStatus.DONE
 
-        Job = preparing_job(inner_target=fsm.State.GET_STATE(resolve, ["done"]))
+        Job = preparing_job(inner_target=fsm.State.GET_STATE(resolve, [JobStatus.DONE]))
         job = Job()
         with self.assertRaises(fsm.TransitionNotAllowed):
             job.outer()

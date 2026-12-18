@@ -1,6 +1,5 @@
 """Resolving uncertain payments with verified outcomes and local transitions."""
 
-from enum import Enum
 import unittest
 
 from django_fsm import (
@@ -12,22 +11,19 @@ from django_fsm import (
     TransitionConditionsUnmet,
 )
 
+from .payment import Status
+
 
 class Declined(Exception):
     pass
 
 
-class Status(str, Enum):
-    PENDING = "pending"
-    PAID = "paid"
-
-
-def payment_type(target="paid"):
+def payment_type(target=Status.PAID):
     class Payment:
-        state = State(None, default="pending", persistent=True)
+        state = State(Status, default=Status.PENDING, persistent=True)
         amount = 1250
 
-        def __init__(self, value="pending"):
+        def __init__(self, value=Status.PENDING):
             self.record = StateData(value)
             self.receipt = None
             self.events = []
@@ -56,23 +52,25 @@ def payment_type(target="paid"):
         def notify(self, method, source, target):
             self.events.append(("success", source, target))
 
-        @state.transition(source="pending", target=target)
+        @state.transition(source=Status.PENDING, target=target)
         def charge(self, provider):
             result = provider(self.charge.key, self.amount)
             if result != "declined":
                 self.receipt = result
-                return "paid"
-            if target == "paid":
+                return Status.PAID
+            if target == Status.PAID:
                 raise Declined
-            return "failed"
+            return Status.FAILED
 
         @state.transition(
-            source="pending", target="failed", conditions=[lambda p: p.allow_failure]
+            source=Status.PENDING,
+            target=Status.FAILED,
+            conditions=[lambda p: p.allow_failure],
         )
         def fail(self):
             self.events.append("fail")
 
-        @state.transition(source="pending", target="cancelled")
+        @state.transition(source=Status.PENDING, target=Status.CANCELLED)
         def other_effect(self):
             _ = self.other_effect.key
 
@@ -113,11 +111,11 @@ class VerifiedOutcomes(unittest.TestCase):
         self.assertIsNone(payment.record.key)
 
     def test_return_value_target_can_be_reconciled(self):
-        payment = payment_type(State.RETURN_VALUE("paid", "failed"))()
+        payment = payment_type(State.RETURN_VALUE(Status.PAID, Status.FAILED))()
         with self.assertRaises(TimeoutError):
             payment.charge(lost)
         payment.receipt = "r1"  # the operator verified the charge
-        payment.charge.reconcile(payment.record.key, "paid")
+        payment.charge.reconcile(payment.record.key, Status.PAID)
         self.assertEqual(payment.state, "paid")
         self.assertIsNone(payment.record.key)
 
@@ -148,10 +146,10 @@ class VerifiedOutcomes(unittest.TestCase):
             p.charge(lost)
         key = p.record.key
         for params in (
-            dict(target="failed"),
+            dict(target=Status.FAILED),
             dict(via=p.charge),
             dict(via=payment_type()().fail),
-            dict(via=p.fail, target="failed"),
+            dict(via=p.fail, target=Status.FAILED),
             dict(via=p.other_effect),
         ):
             with self.subTest(params=params), self.assertRaises(TransitionNotAllowed):
@@ -162,19 +160,19 @@ class VerifiedOutcomes(unittest.TestCase):
         self.assertEqual(p.events, [("claim", "charge", "pending", key)])
 
     def test_return_value_checks_the_declared_targets(self):
-        p = payment_type(State.RETURN_VALUE("paid", "failed"))()
+        p = payment_type(State.RETURN_VALUE(Status.PAID, Status.FAILED))()
         with self.assertRaises(TimeoutError):
             p.charge(lost)
         key = p.record.key
         with self.assertRaises(RecoveryConflict):
             p.charge.reconcile(key)
         with self.assertRaises(InvalidTargetState):
-            p.charge.reconcile(key, "cancelled")
+            p.charge.reconcile(key, Status.CANCELLED)
         self.assertEqual(p.record.key, key)
-        p.charge.reconcile(key, "failed")
+        p.charge.reconcile(key, Status.FAILED)
         self.assertEqual(p.state, "failed")
         with self.assertRaises(RecoveryConflict):
-            p.charge.reconcile(key, "paid")
+            p.charge.reconcile(key, Status.PAID)
 
 
 class RetryTests(unittest.TestCase):
@@ -200,10 +198,10 @@ class RetryTests(unittest.TestCase):
 
 def redeclared_payment(fail_body=None):
     class Base:
-        state = State(None, default="pending", persistent=True)
+        state = State(Status, default=Status.PENDING, persistent=True)
 
         def __init__(self):
-            self.record = StateData("pending")
+            self.record = StateData(Status.PENDING)
             self.calls = []
 
         @state.getter()
@@ -214,22 +212,22 @@ def redeclared_payment(fail_body=None):
         def save(self, previous, current, transition):
             self.record = current
 
-        @state.transition(source=["pending", "failed"], target="paid")
+        @state.transition(source=[Status.PENDING, Status.FAILED], target=Status.PAID)
         def charge(self, provider=None):
             self.calls.append("base charge")
 
-        @state.transition(source="pending", target="failed")
+        @state.transition(source=Status.PENDING, target=Status.FAILED)
         def fail(self):
             if fail_body:
                 fail_body(self)
 
-        @state.transition(source="failed", target="closed")
+        @state.transition(source=Status.FAILED, target=Status.CLOSED)
         def close(self):
             self.calls.append("close")
 
     class Sub(Base):
         # Redeclared with a new descriptor under the same stored name.
-        @Base.state.transition(source="pending", target="paid")
+        @Base.state.transition(source=Status.PENDING, target=Status.PAID)
         def charge(self, provider):
             provider(self.charge.key)
 
@@ -274,5 +272,5 @@ class RedeclaredTransitionTests(unittest.TestCase):
         Sub = redeclared_payment(lambda payment: payment.close())
         payment, key = self.interrupted(Sub)
         payment.charge.reconcile(key, via=payment.fail)
-        self.assertEqual(payment.record, StateData("closed", version=2))
+        self.assertEqual(payment.record, StateData(Status.CLOSED, version=2))
         self.assertEqual(payment.calls, ["close"])

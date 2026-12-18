@@ -6,6 +6,8 @@ import unittest
 
 import django_fsm as fsm
 
+from .jobs import Stage
+from .payment import Status as PaymentStatus
 from .payment import payment_type, succeeded
 
 
@@ -14,13 +16,13 @@ class ThreadOwnershipTests(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
 
         class Worker:
-            state = fsm.State(None, default=0, persistent=True)
+            state = fsm.State(Stage, default=Stage.IDLE, persistent=True)
 
             @state.setter()
             def save(self, previous, current, transition):
                 pass
 
-            @state.transition(source=0)
+            @state.transition(source=Stage.IDLE)
             def work(self, pause=False):
                 if pause:
                     entered.set()
@@ -113,7 +115,9 @@ class TornRead(unittest.TestCase):
         in_setter, owner_done = threading.Event(), threading.Event()
 
         class Payment:
-            state = fsm.State(None, default="pending", persistent=True)
+            state = fsm.State(
+                PaymentStatus, default=PaymentStatus.PENDING, persistent=True
+            )
 
             def __init__(self):
                 self.value, self.version = "pending", 0
@@ -136,7 +140,7 @@ class TornRead(unittest.TestCase):
                 self.value, self.version = current.value, current.version
                 self.key, self.transition = current.key, current.transition
 
-            @state.transition(source="pending", target="paid")
+            @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.PAID)
             def charge(self, provider):
                 provider(self.charge.key)
 
@@ -156,6 +160,5 @@ class TornRead(unittest.TestCase):
         payment.charge(lambda key: None)
         owner_done.set()
         thread.join(5)
-        self.assertEqual(payment.read(), fsm.StateData("paid", 2))
+        self.assertEqual(payment.read(), fsm.StateData(PaymentStatus.PAID, 2))
         self.assertEqual(seen["state"], "paid")
-

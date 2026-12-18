@@ -9,6 +9,8 @@ from enum import Enum
 
 import django_fsm as fsm
 
+from .payment import Status as PaymentStatus
+
 
 class Lost(Exception):
     pass
@@ -20,10 +22,10 @@ class Conflict(Exception):
 
 def payment_type():
     class Payment:
-        state = fsm.State(None, default="pending", persistent=True)
+        state = fsm.State(PaymentStatus, default=PaymentStatus.PENDING, persistent=True)
 
         def __init__(self, record=None):
-            self.record = record or fsm.StateData("pending")
+            self.record = record or fsm.StateData(PaymentStatus.PENDING)
             self.amount = 1250
             self.receipt = None
             self.events = []
@@ -50,8 +52,8 @@ def payment_type():
             return True
 
         @state.transition(
-            source="pending",
-            target="paid",
+            source=PaymentStatus.PENDING,
+            target=PaymentStatus.PAID,
             conditions=[allowed],
             permission=None,
         )
@@ -60,7 +62,7 @@ def payment_type():
             self.receipt = provider(self.charge.key, deepcopy(self.amount))
             return self.receipt
 
-        @state.transition(source="paid", target="pending")
+        @state.transition(source=PaymentStatus.PAID, target=PaymentStatus.PENDING)
         def reset(self):
             pass
 
@@ -257,12 +259,12 @@ class PersistentAPITests(unittest.TestCase):
         self.assertEqual(len(p.writes), 2)
 
     def test_no_extra_declarations(self):
-        state = fsm.State(None, default="pending")
+        state = fsm.State(PaymentStatus, default=PaymentStatus.PENDING)
         for name in ("payload", "result", "revision", "steps"):
             with self.assertRaises(TypeError):
-                state.transition(source="pending", target="paid", **{name: 1})(
-                    lambda obj: None
-                )
+                state.transition(
+                    source=PaymentStatus.PENDING, target=PaymentStatus.PAID, **{name: 1}
+                )(lambda obj: None)
 
     def test_no_pending_write_export(self):
         self.assertNotIn("PendingWrite", fsm.__all__)
@@ -295,7 +297,7 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual((p.state, p.receipt), (Status.PAID, "r"))
 
     def test_source_required(self):
-        self.p.record = replace(self.p.record, value="cancelled")
+        self.p.record = replace(self.p.record, value=PaymentStatus.CANCELLED)
         with self.assertRaises(fsm.NoTransition):
             self.p.charge.reconcile(self.key)
         self.assertFalse(self.p.events)
@@ -344,5 +346,5 @@ class ReconciliationTests(unittest.TestCase):
         fresh = self.Payment(self.p.record)
         fresh.receipt = "verified"
         fresh.charge.reconcile(self.key)
-        self.assertEqual(fresh.record, fsm.StateData("paid", version=2))
+        self.assertEqual(fresh.record, fsm.StateData(PaymentStatus.PAID, version=2))
         self.assertEqual(fresh.events, ["complete", ("success", "verified")])

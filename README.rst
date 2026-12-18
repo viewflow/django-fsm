@@ -46,22 +46,27 @@ Plain Python
 
 Suppose your blog lets authors publish a draft just once. Use ``State``
 to track each post and ``@state.transition`` to declare when it can
-move to the next state. With ``states=None``, you can use strings directly.
+move to the next state. Define the possible states with Python's ``Enum``.
 
 .. code-block:: python
 
+    from enum import Enum
     from django_fsm import State
 
-    class Post:
-        state = State(states=None, default='draft')
+    class PostStatus(Enum):
+        DRAFT = 'draft'
+        PUBLISHED = 'published'
 
-        @state.transition(source='draft', target='published')
+    class Post:
+        state = State(PostStatus, default=PostStatus.DRAFT)
+
+        @state.transition(source=PostStatus.DRAFT, target=PostStatus.PUBLISHED)
         def publish(self):
             pass
 
     post = Post()
     post.publish()
-    assert post.state == 'published'
+    assert post.state is PostStatus.PUBLISHED
 
 The decorator handles the state change, so the method body can be empty.
 Call ``post.publish()`` again and you'll get ``NoTransition``
@@ -78,10 +83,16 @@ the request.
 
 .. code-block:: python
 
+    from enum import Enum
     from django_fsm import State, StateData
 
+    class PaymentStatus(str, Enum):
+        PENDING = 'pending'
+        PAID = 'paid'
+        FAILED = 'failed'
+
     class Payment:
-        state = State(None, default='pending', persistent=True)
+        state = State(PaymentStatus, default=PaymentStatus.PENDING, persistent=True)
 
         def __init__(self, store, pk, amount, record, receipt=None):
             self.store, self.pk = store, pk
@@ -96,19 +107,25 @@ the request.
             self.store.save(self, previous, current, transition)
             self.record = current
 
-        @state.transition(source='pending', target='paid')
+        @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.PAID)
         def charge(self, provider):
             self.receipt = provider(self.charge.key, self.amount)
 
-Initialize a new row with ``StateData('pending')``. With ``persistent=True``
-the setter receives two immutable snapshots and the transition name.
+        @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.FAILED)
+        def fail(self):
+            pass
+
+Initialize a new row with ``StateData(PaymentStatus.PENDING)``. When loading
+a row, convert the stored string back with ``PaymentStatus(row.state)``.
+With ``persistent=True``, the setter receives two immutable snapshots and
+the transition name.
 Ordinary states keep their existing ``setter(self, value)`` signature.
 
 - Match the row ID, immutable amount and the ``value``, ``version`` and
   ``key`` from ``previous``. Raise on conflict.
 - Save ``current`` on every write. Use ``current.value`` for the database
-  state column. The live ``self.state`` can already be ``'paid'`` while
-  ``current.value`` is still ``'pending'``.
+  state column. The live ``self.state`` can already be ``PaymentStatus.PAID`` while
+  ``current.value`` is still ``PaymentStatus.PENDING``.
 - When ``current.key is not None``, commit the claim before returning.
   On completion ``current.key is None``. Save the receipt in the same
   transaction as a successful ``'charge'`` completion.
@@ -148,8 +165,7 @@ the receiver's evidence.
   and recipient. Assign ``payment.receipt`` and call
   ``payment.charge.reconcile(key)``. This commits a fixed target without
   running the body or rechecking admission conditions.
-- For a definitive decline, declare a local transition on the same state
-  from ``pending`` to ``failed``, then call
+- For a definitive decline, call
   ``payment.charge.reconcile(key, via=payment.fail)``. Its conditions and
   method run before a single write records the failure and clears the claim.
   The method must take no additional arguments and perform no external work.
@@ -157,9 +173,9 @@ the receiver's evidence.
   claim another key or reenter the interrupted operation.
   The setter receives ``transition == 'fail'``. Only save a new
   receipt on successful payment.
-- If ``charge`` uses ``target=State.RETURN_VALUE('paid', 'failed')``, pass
+- If ``charge`` uses ``State.RETURN_VALUE(PaymentStatus.PAID, PaymentStatus.FAILED)``, pass
   the verified outcome directly, for example
-  ``payment.charge.reconcile(key, 'failed')``. The usual target validation
+  ``payment.charge.reconcile(key, PaymentStatus.FAILED)``. The usual target validation
   applies. For ``State.GET_STATE``, also pass the verified target. The
   resolver is skipped and the declared ``states`` are checked. A fixed
   target cannot be overridden this way.
@@ -220,15 +236,20 @@ methods defined later in the class.
     from django_fsm import FSMField, transition, this
 
     class BlogPost(models.Model):
-        state = FSMField(default='draft', protected=True)
+        class Status(models.TextChoices):
+            DRAFT = 'draft'
+            PUBLISHED = 'published'
+            HIDDEN = 'hidden'
+
+        state = FSMField(choices=Status.choices, default=Status.DRAFT, protected=True)
         text = models.TextField()
 
-        @transition(field=state, source='draft', target='published',
+        @transition(field=state, source=Status.DRAFT, target=Status.PUBLISHED,
                     conditions=[this.can_publish])
         def publish(self):
             pass
 
-        @transition(field=state, source='published', target='hidden',
+        @transition(field=state, source=Status.PUBLISHED, target=Status.HIDDEN,
                     permission=this.can_hide)
         def hide(self):
             pass
@@ -257,7 +278,7 @@ The example assumes your app is called ``articles``.
     assert can_proceed(post.publish)
     post.publish()
     post.save()
-    assert BlogPost.objects.get(pk=post.pk).state == 'published'
+    assert BlogPost.objects.get(pk=post.pk).state == BlogPost.Status.PUBLISHED
 
 ``publish()`` changes the state in memory. ``save()`` writes it to the database.
 
@@ -287,7 +308,7 @@ and its decorator with this async version.
 
 .. code-block:: python
 
-    @transition(field=state, source='draft', target='published',
+    @transition(field=state, source=Status.DRAFT, target=Status.PUBLISHED,
                 conditions=[this.can_publish],
                 permission='articles.change_blogpost')
     async def publish(self):

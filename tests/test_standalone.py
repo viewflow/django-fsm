@@ -64,14 +64,20 @@ class StandaloneFSMTest(unittest.TestCase):
         self.assertNotIn("ReviewState", dot)
 
 
+class TaskStatus(str, Enum):
+    NEW = "new"
+    RUNNING = "running"
+    DONE = "done"
+
+
 class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
     async def test_ac1_lazy_inherited_transition(self):
         calls = []
 
         class Base:
-            state = fsm.State(str, default="new")
+            state = fsm.State(TaskStatus, default=TaskStatus.NEW)
 
-            @state.transition(source="new", target="done")
+            @state.transition(source=TaskStatus.NEW, target=TaskStatus.DONE)
             async def finish(self):
                 calls.append(("base", self.state))
                 return 42
@@ -121,9 +127,9 @@ class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
                 calls = []
 
                 class Flow:
-                    state = fsm.State(str, default="new")
+                    state = fsm.State(TaskStatus, default=TaskStatus.NEW)
 
-                    @state.transition(source="new", target="done")
+                    @state.transition(source=TaskStatus.NEW, target=TaskStatus.DONE)
                     async def finish(self):
                         calls.append("body")
                         return 7
@@ -169,7 +175,7 @@ class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
         user = object()
 
         class Flow:
-            state = fsm.State(str, default="new")
+            state = fsm.State(TaskStatus, default=TaskStatus.NEW)
             ready = False
 
             def first(self):
@@ -189,8 +195,8 @@ class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
                 return False
 
             @state.transition(
-                source="new",
-                target="done",
+                source=TaskStatus.NEW,
+                target=TaskStatus.DONE,
                 conditions=[first, fsm.this.second, last],
                 permission=fsm.this.allowed,
             )
@@ -228,9 +234,9 @@ class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
         calls = []
 
         class Flow:
-            state = fsm.State(str, default="new")
+            state = fsm.State(TaskStatus, default=TaskStatus.NEW)
 
-            @state.transition(source="new", target="done")
+            @state.transition(source=TaskStatus.NEW, target=TaskStatus.DONE)
             async def finish(self):
                 entered.set()
                 await release.wait()
@@ -258,17 +264,17 @@ class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ac7_ac8_sync_result_and_same_task_nesting(self):
         class Flow:
-            state = fsm.State(str, default="new")
+            state = fsm.State(TaskStatus, default=TaskStatus.NEW)
 
-            @state.transition(source="new", target="running")
+            @state.transition(source=TaskStatus.NEW, target=TaskStatus.RUNNING)
             async def run(self):
                 return await self.finish()
 
-            @state.transition(source="running", target="done")
+            @state.transition(source=TaskStatus.RUNNING, target=TaskStatus.DONE)
             async def finish(self):
                 return self.inspect()
 
-            @state.transition(source="done")
+            @state.transition(source=TaskStatus.DONE)
             def inspect(self):
                 return self.state
 

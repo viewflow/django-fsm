@@ -1,16 +1,25 @@
 """Success notifications, nested transitions and eligibility checks."""
 
 import asyncio
+from enum import Enum
 import unittest
 
 import django_fsm as fsm
 
 
+class Status(str, Enum):
+    NEW = "new"
+    MIDDLE = "middle"
+    FINAL = "final"
+    LEAF = "leaf"
+    DONE = "done"
+
+
 class Flow:
-    state = fsm.State(None, default="new", persistent=True)
+    state = fsm.State(Status, default=Status.NEW, persistent=True)
 
     def __init__(self, record=None):
-        self.record = record or fsm.StateData("new")
+        self.record = record or fsm.StateData(Status.NEW)
         self.events = []
         self.reject = self.hook_error = False
 
@@ -32,8 +41,10 @@ class Flow:
         if self.hook_error:
             raise ValueError("after commit")
 
-    @state.transition(source="new", target=fsm.RETURN_VALUE("done"), permission=None)
-    def run(self, result="done"):
+    @state.transition(
+        source=Status.NEW, target=fsm.RETURN_VALUE(Status.DONE), permission=None
+    )
+    def run(self, result=Status.DONE):
         _ = self.run.key
         return result
 
@@ -43,10 +54,10 @@ class Flow:
 
     def resolve(self):
         self.events.append("resolve")
-        return "done"
+        return Status.DONE
 
     @state.transition(
-        source="new",
+        source=Status.NEW,
         target=fsm.GET_STATE(resolve),
         conditions=[condition],
         permission=None,
@@ -54,7 +65,7 @@ class Flow:
     def other(self):
         self.events.append(self.state)
 
-    @state.transition(source="new", target="middle")
+    @state.transition(source=Status.NEW, target=Status.MIDDLE)
     def outer(self, abort=False, catch=False):
         try:
             self.inner(fail=catch)
@@ -63,13 +74,13 @@ class Flow:
         if abort:
             raise LookupError
 
-    @state.transition(source="middle", target="final")
+    @state.transition(source=Status.MIDDLE, target=Status.FINAL)
     def inner(self, fail=False):
         if fail:
             self.leaf()
             raise ArithmeticError
 
-    @state.transition(source="final", target="leaf")
+    @state.transition(source=Status.FINAL, target=Status.LEAF)
     def leaf(self):
         pass
 
@@ -88,7 +99,7 @@ class PersistentHooks(unittest.TestCase):
         with self.assertRaises(fsm.InvalidTargetState):
             p.run(result="bad")
         self.assertEqual(p.events, ["claim"])
-        p.run.retry(p.record.key, result="done")
+        p.run.retry(p.record.key, result=Status.DONE)
         self.assertEqual(
             p.events[2:],
             ["complete", ("new", "done", "done", None, {"result": "done"})],

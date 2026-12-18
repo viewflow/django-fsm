@@ -6,6 +6,9 @@ import unittest
 
 import django_fsm as fsm
 
+from .jobs import JobStatus, Stage
+from .payment import Status as PaymentStatus
+
 
 class Conflict(Exception):
     pass
@@ -14,22 +17,22 @@ class Conflict(Exception):
 class PersistentStateTests(unittest.TestCase):
     def test_bound_transition_execution_flags(self):
         class Flow:
-            local = fsm.State(None, default="idle")
-            durable = fsm.State(None, default="idle", persistent=True)
+            local = fsm.State(JobStatus, default=JobStatus.IDLE)
+            durable = fsm.State(JobStatus, default=JobStatus.IDLE, persistent=True)
 
             @durable.getter()
             def load(self):
                 raise AssertionError("Inspecting a transition must not load state")
 
-            @local.transition(source="idle")
+            @local.transition(source=JobStatus.IDLE)
             def run(self):
                 pass
 
-            @local.transition(source="idle")
+            @local.transition(source=JobStatus.IDLE)
             async def fetch(self):
                 pass
 
-            @durable.transition(source="idle")
+            @durable.transition(source=JobStatus.IDLE)
             def charge(self):
                 pass
 
@@ -45,10 +48,12 @@ class PersistentStateTests(unittest.TestCase):
         """Direct assignment cannot bypass the conditional write."""
 
         class Payment:
-            state = fsm.State(None, default="pending", persistent=True)
+            state = fsm.State(
+                PaymentStatus, default=PaymentStatus.PENDING, persistent=True
+            )
 
             def __init__(self):
-                self.record = fsm.StateData("pending")
+                self.record = fsm.StateData(PaymentStatus.PENDING)
                 self.saved = []
 
             @state.getter()
@@ -60,7 +65,7 @@ class PersistentStateTests(unittest.TestCase):
                 self.saved.append(current)
                 self.record = current
 
-            @state.transition(source="pending", target="paid")
+            @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.PAID)
             def charge(self, provider):
                 provider(self.charge.key)
 
@@ -69,10 +74,10 @@ class PersistentStateTests(unittest.TestCase):
 
         fresh = Payment()
         Payment.state.set(fresh, "pending")  # admin writes the current value back
-        self.assertEqual(fresh.record, fsm.StateData("pending"))
+        self.assertEqual(fresh.record, fsm.StateData(PaymentStatus.PENDING))
         with self.assertRaises(fsm.TransitionNotAllowed):
             Payment.state.set(fresh, "paid")
-        self.assertEqual(fresh.record, fsm.StateData("pending"))
+        self.assertEqual(fresh.record, fsm.StateData(PaymentStatus.PENDING))
 
         p = Payment()
         with self.assertRaises(TimeoutError):
@@ -89,13 +94,13 @@ class PersistentStateTests(unittest.TestCase):
         self.assertEqual(len(p.saved), 2)
 
     def test_async_transition_rejected_at_declaration(self):
-        state = fsm.State(None, default="idle", persistent=True)
+        state = fsm.State(JobStatus, default=JobStatus.IDLE, persistent=True)
 
         async def charge(self):
             pass
 
         with self.assertRaises(TypeError):
-            state.transition(source="idle", target="paid")(charge)
+            state.transition(source=JobStatus.IDLE, target=JobStatus.DONE)(charge)
         with self.assertRaises(TypeError):
             state.super()(charge)
         with self.assertRaises(TypeError):
@@ -103,9 +108,9 @@ class PersistentStateTests(unittest.TestCase):
 
     def test_missing_setter_rejected_before_body(self):
         class Missing:
-            state = fsm.State(None, default="idle", persistent=True)
+            state = fsm.State(JobStatus, default=JobStatus.IDLE, persistent=True)
 
-            @state.transition(source="idle", target="done")
+            @state.transition(source=JobStatus.IDLE, target=JobStatus.DONE)
             def run(self):
                 raise AssertionError("body ran without a setter")
 
@@ -114,9 +119,9 @@ class PersistentStateTests(unittest.TestCase):
 
     def test_async_transition_on_plain_state_still_works(self):
         class Job:
-            state = fsm.State(None, default="idle")
+            state = fsm.State(JobStatus, default=JobStatus.IDLE)
 
-            @state.transition(source="idle", target="done")
+            @state.transition(source=JobStatus.IDLE, target=JobStatus.DONE)
             async def finish(self):
                 pass
 
@@ -127,8 +132,10 @@ class PersistentStateTests(unittest.TestCase):
 
     def test_persistent_setter_publishes_only_after_success(self):
         class Payment:
-            state = fsm.State(None, default="pending", persistent=True)
-            record = fsm.StateData("pending")
+            state = fsm.State(
+                PaymentStatus, default=PaymentStatus.PENDING, persistent=True
+            )
+            record = fsm.StateData(PaymentStatus.PENDING)
             reject = 1
 
             @state.getter()
@@ -142,7 +149,7 @@ class PersistentStateTests(unittest.TestCase):
                     raise Conflict
                 self.record = current
 
-            @state.transition(source="pending", target="paid")
+            @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.PAID)
             def charge(self):
                 sent.append(self.charge.key)
 
@@ -153,7 +160,7 @@ class PersistentStateTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             p.charge()
         self.assertEqual(sent, [])
-        self.assertEqual(p.record, fsm.StateData("pending"))
+        self.assertEqual(p.record, fsm.StateData(PaymentStatus.PENDING))
         p.reject = 2
         with self.assertRaises(Conflict):
             p.charge()
@@ -162,7 +169,7 @@ class PersistentStateTests(unittest.TestCase):
         p.reject = None
         p.charge.retry(sent[0])
         self.assertEqual(sent, [sent[0], sent[0]])
-        self.assertEqual(p.record, fsm.StateData("paid", version=3))
+        self.assertEqual(p.record, fsm.StateData(PaymentStatus.PAID, version=3))
         self.assertEqual(p.state, "paid")
         self.assertFalse(hasattr(p, Payment.state.propname))
         for loaded, previous, current, transition in writes:
@@ -175,7 +182,7 @@ class PersistentStateTests(unittest.TestCase):
             pass
 
         class Job:
-            state = fsm.State(None, default=0, persistent=True)
+            state = fsm.State(Stage, default=Stage.IDLE, persistent=True)
 
             @state.setter()
             def save(self, previous, current, transition):
@@ -185,7 +192,7 @@ class PersistentStateTests(unittest.TestCase):
             def get(self):
                 return getattr(self, "record", Record(0))
 
-            @state.transition(source=0, target=1)
+            @state.transition(source=Stage.IDLE, target=Stage.RUNNING)
             def start(self):
                 return self.start.key
 
@@ -223,9 +230,9 @@ class ScalarStateTests(unittest.TestCase):
 
     def test_no_persistent_members_on_scalar(self):
         class Plain:
-            state = fsm.State(None, default=0)
+            state = fsm.State(Stage, default=Stage.IDLE)
 
-            @state.transition(source=0)
+            @state.transition(source=Stage.IDLE)
             def run(self):
                 pass
 

@@ -113,9 +113,7 @@ def demo(path):
     shares = {f"acct_{i}": i * 100 for i in range(1, 6)}
     order = Order.objects.create(intent="pi_1", shares=shares)
     stripe = Receiver(path)
-    child = subprocess.run(
-        [sys.executable, "-m", "tests.marketplace.demo", str(path)]
-    )
+    child = subprocess.run([sys.executable, "-m", "tests.marketplace.demo", str(path)])
     assert child.returncode == 17
     order.refresh_from_db()
     process_order(order, stripe)
@@ -125,7 +123,9 @@ def demo(path):
     )
     order.payouts.get(seller="acct_3").verify(stripe)
     process_order(order, stripe)
-    assert order.state == "settled" and stripe.calls() == stripe.effects() == 6
+    assert (
+        order.state == Order.Status.SETTLED and stripe.calls() == stripe.effects() == 6
+    )
     print("Settled, 1 capture and 5 transfers")
 
 

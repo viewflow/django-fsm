@@ -4,7 +4,7 @@ import unittest
 
 from django_fsm import RecoveryConflict, State
 
-from .payment import Declined, declined, payment_type
+from .payment import Declined, Status, declined, payment_type
 
 
 def finish_charge(payment):
@@ -48,9 +48,9 @@ class CompletedKeyTests(unittest.TestCase):
 
     def test_completed_argument_validation(self):
         for target, args in [
-            ("paid", ("paid",)),
-            (State.RETURN_VALUE("paid"), ()),
-            (State.GET_STATE(lambda *_: "paid"), ()),
+            (Status.PAID, (Status.PAID,)),
+            (State.RETURN_VALUE(Status.PAID), ()),
+            (State.GET_STATE(lambda *_: Status.PAID), ()),
         ]:
             with self.subTest(target=target):
                 p = payment_type(target)()

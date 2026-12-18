@@ -7,6 +7,7 @@ from unittest.mock import patch
 from django.contrib.admin import AdminSite, ModelAdmin
 from django.contrib.auth.models import User
 from django.core.exceptions import PermissionDenied
+from django.db.models import TextChoices
 from django.forms.models import BaseModelForm
 from django.http import Http404
 from django.test import RequestFactory, TestCase
@@ -15,17 +16,26 @@ from django_fsm import State
 from .test_fsm__model import Report
 
 
+class ReportStatus(TextChoices):
+    NEW = "new"
+    DONE = "done"
+
+
 class ReportFlow:
-    state = State(str, default="new")
+    state = State(ReportStatus, default=ReportStatus.NEW)
 
     def __init__(self, report):
         self.report = report
 
-    @state.transition(source="new", target="done", permission=None)
+    @state.transition(
+        source=ReportStatus.NEW, target=ReportStatus.DONE, permission=None
+    )
     def publish(self):
         pass
 
-    @state.transition(source="new", target="done", permission=None)
+    @state.transition(
+        source=ReportStatus.NEW, target=ReportStatus.DONE, permission=None
+    )
     async def submit(self):
         pass
 
@@ -128,7 +138,7 @@ class SyncIntegrationTests(TestCase):
 
 
 class DurableReport:
-    state = State(str, default="new", persistent=True)
+    state = State(ReportStatus, default=ReportStatus.NEW, persistent=True)
 
     def __init__(self, report):
         self.report = report
@@ -141,7 +151,10 @@ class DurableReport:
         raise AssertionError("Generic actions must skip durable predicates")
 
     @state.transition(
-        source="new", target="done", conditions=[forbidden], permission=forbidden
+        source=ReportStatus.NEW,
+        target=ReportStatus.DONE,
+        conditions=[forbidden],
+        permission=forbidden,
     )
     def publish(self):
         raise AssertionError("A request cannot execute this transition")

@@ -12,6 +12,7 @@ Reload after failures. Only the FSM record is restored automatically.
 
 from contextlib import closing
 from dataclasses import asdict
+from enum import Enum
 import json
 import logging
 import os
@@ -34,12 +35,23 @@ class Conflict(Exception):
     """Discard the stale instance and reload before deciding what to do."""
 
 
+class PaymentStatus(str, Enum):
+    NEW = "new"
+    PENDING = "pending"
+    PAID = "paid"
+    FAILED = "failed"
+    NOTIFIED = "notified"
+    ARCHIVED = "archived"
+
+
 class Payment:
-    state = State(None, default="new", persistent=True)
+    state = State(PaymentStatus, default=PaymentStatus.NEW, persistent=True)
 
     def __init__(self, db, pk, record, amount, receipt):
         self.db, self.pk = db, pk
-        self.record = StateData(**json.loads(record))
+        data = json.loads(record)
+        data["value"] = PaymentStatus(data["value"])
+        self.record = StateData(**data)
         self.amount, self.receipt = amount, receipt
 
     @state.getter()
@@ -66,7 +78,9 @@ class Payment:
                     current.key,
                     complete and transition == "request",
                     self.amount,
-                    complete and transition == "charge" and current.value == "paid",
+                    complete
+                    and transition == "charge"
+                    and current.value == PaymentStatus.PAID,
                     self.receipt,
                     self.pk,
                     previous.version,
@@ -80,16 +94,16 @@ class Payment:
                 raise Conflict
         self.record = current
 
-    @state.transition(source="new", target="pending")
+    @state.transition(source=PaymentStatus.NEW, target=PaymentStatus.PENDING)
     def request(self, amount):
         self.amount = amount
 
-    @state.transition(source="pending", target="paid")
+    @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.PAID)
     def charge(self, provider):
         self.receipt = provider(self.charge.key, self.amount)
         return self.receipt
 
-    @state.transition(source="pending", target="failed")
+    @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.FAILED)
     def fail(self):
         """Record a definitive decline without contacting the provider."""
 
@@ -154,7 +168,7 @@ def demo(directory):
     """)
     db.execute("""CREATE TABLE payments(
         id INTEGER PRIMARY KEY, record, version, state, active_key, amount, receipt)""")
-    initial = json.dumps(asdict(StateData("new")))
+    initial = json.dumps(asdict(StateData(PaymentStatus.NEW)))
     with db:
         db.execute(
             "INSERT INTO payments VALUES (1,?,0,'new',NULL,NULL,NULL)", (initial,)
@@ -177,13 +191,13 @@ def demo(directory):
             state, key, receipt = db.execute(
                 "SELECT state,active_key,receipt FROM payments"
             ).fetchone()
-            assert state == "pending" and key and receipt is None
+            assert state == PaymentStatus.PENDING and key and receipt is None
     assert provider.execute("SELECT * FROM calls").fetchall() == [(key, 1250)] * 2
     assert provider.execute("SELECT * FROM charges").fetchall() == [
         (key, 1250, "receipt-" + key)
     ]
     assert db.execute("SELECT state,active_key,receipt FROM payments").fetchall() == [
-        ("paid", None, "receipt-" + key)
+        (PaymentStatus.PAID, None, "receipt-" + key)
     ]
     db.close()
     provider.close()

@@ -1,10 +1,11 @@
 """Explicit targets, nested failure transitions and declared self-loops."""
 
+from enum import Enum
 import unittest
 
 from django_fsm import RecoveryConflict, State, StateData
 
-from .payment import Declined, declined, lost, payment_type
+from .payment import Declined, Status, declined, lost, payment_type
 
 
 class RecoveryTargetTests(unittest.TestCase):
@@ -25,12 +26,14 @@ class RecoveryTargetTests(unittest.TestCase):
 
     def test_return_value_reconcile_cannot_stay_in_source(self):
         """The same rule as via: never leave an unclaimed source row."""
-        payment = payment_type(State.RETURN_VALUE("paid", "failed", "pending"))()
+        payment = payment_type(
+            State.RETURN_VALUE(Status.PAID, Status.FAILED, Status.PENDING)
+        )()
         with self.assertRaises(TimeoutError):
             payment.charge(lost)
         key = payment.record.key
         with self.assertRaises(RecoveryConflict):
-            payment.charge.reconcile(key, "pending")
+            payment.charge.reconcile(key, Status.PENDING)
         self.assertEqual(payment.state, "pending")
         self.assertEqual(payment.record.key, key)
 
@@ -40,7 +43,8 @@ class RecoveryTargetTests(unittest.TestCase):
         calls = []
         p = payment_type(
             State.GET_STATE(
-                lambda *_: calls.append(1) or "paid", states=["paid", "failed"]
+                lambda *_: calls.append(1) or Status.PAID,
+                states=[Status.PAID, Status.FAILED],
             )
         )()
         with self.assertRaises(TimeoutError):
@@ -51,19 +55,24 @@ class RecoveryTargetTests(unittest.TestCase):
         with self.assertRaises(InvalidTargetState):
             p.charge.reconcile(key, "bogus")
         self.assertEqual(p.record.key, key)
-        p.charge.reconcile(key, "failed")
+        p.charge.reconcile(key, Status.FAILED)
         self.assertEqual(p.state, "failed")
         with self.assertRaises(RecoveryConflict):
-            p.charge.reconcile(key, "failed")
+            p.charge.reconcile(key, Status.FAILED)
         self.assertEqual(calls, [1])
+
+
+class InvoiceStatus(str, Enum):
+    AWAITING = "awaiting"
+    PAID = "paid"
 
 
 def build_invoice():
     class Invoice:
-        state = State(None, default="awaiting", persistent=True)
+        state = State(InvoiceStatus, default=InvoiceStatus.AWAITING, persistent=True)
 
         def __init__(self):
-            self.record = StateData("awaiting")
+            self.record = StateData(InvoiceStatus.AWAITING)
 
         @state.getter()
         def read(self):
@@ -73,15 +82,15 @@ def build_invoice():
         def save(self, previous, current, transition):
             self.record = current
 
-        @state.transition(source="awaiting", target="awaiting")
+        @state.transition(source=InvoiceStatus.AWAITING, target=InvoiceStatus.AWAITING)
         def remind(self, mailer):
             mailer(self.remind.key)  # one reminder email per key
 
-        @state.transition(source="awaiting", target="awaiting")
+        @state.transition(source=InvoiceStatus.AWAITING, target=InvoiceStatus.AWAITING)
         def snooze(self):
             pass
 
-        @state.transition(source="awaiting", target="paid")
+        @state.transition(source=InvoiceStatus.AWAITING, target=InvoiceStatus.PAID)
         def pay(self):
             pass
 

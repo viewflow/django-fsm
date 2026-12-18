@@ -7,15 +7,13 @@ import sqlite3
 
 from django_fsm import RecoveryRequired, StateData
 from tests.durable.payment_recovery import discover, load, recover
-from tests.durable.durable_payment import Conflict, worker
+from tests.durable.durable_payment import Conflict, PaymentStatus, worker
 
 from .database import PaymentDatabase
 
 
 class SQLiteTests(PaymentDatabase):
     def test_payment_status_survives_reload(self):
-        from .durable_payment import PaymentStatus
-
         payment = self.load()
         self.assertIs(payment.state, PaymentStatus.NEW)
         payment.request(1250)

@@ -4,7 +4,7 @@ from contextlib import closing
 import sqlite3
 
 from django_fsm import RecoveryConflict
-from tests.durable.durable_payment import Conflict
+from tests.durable.durable_payment import Conflict, PaymentStatus
 from tests.durable.payment_flow import load
 
 from .database import PaymentDatabase
@@ -80,7 +80,9 @@ class WorkerBoundaries(PaymentDatabase):
         from tests.durable.payment_flow import Payment
 
         class Archive(Payment):
-            @Payment.state.transition(source="notified", target="archived")
+            @Payment.state.transition(
+                source=PaymentStatus.NOTIFIED, target=PaymentStatus.ARCHIVED
+            )
             def archive(self):
                 pass
 

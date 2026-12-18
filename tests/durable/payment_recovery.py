@@ -21,7 +21,7 @@ import sys
 import tempfile
 
 from django_fsm import StateData
-from tests.durable.durable_payment import Payment
+from tests.durable.durable_payment import PaymentStatus, Payment
 
 
 def recover(payment, provider, *, dedup_valid, lookup):
@@ -121,7 +121,7 @@ def demo(directory, mode):
         with db:
             db.execute(
                 "INSERT INTO payments VALUES (1,?,0,'new',NULL,NULL,NULL)",
-                (json.dumps(asdict(StateData("new"))),),
+                (json.dumps(asdict(StateData(PaymentStatus.NEW))),),
             )
         remote.executescript("""CREATE TABLE calls(reference, amount, status);
                                 CREATE TABLE charges(reference, amount, receipt);""")
@@ -148,15 +148,25 @@ def demo(directory, mode):
         charges = remote.execute("SELECT * FROM charges").fetchall()
         assert charges == ([] if mode == "declined" else [(key, 1250, "receipt-1")])
         if mode == "declined":
-            assert p.state == "failed" and p.receipt is None and not discover(db)
+            assert (
+                p.state == PaymentStatus.FAILED
+                and p.receipt is None
+                and not discover(db)
+            )
             assert p.record.key is None
         elif mode == "unresolved":
-            assert p.state == "pending" and p.record.key == key and p.receipt is None
+            assert (
+                p.state == PaymentStatus.PENDING
+                and p.record.key == key
+                and p.receipt is None
+            )
             assert not discover(db)
         else:
-            assert p.state == "paid" and p.receipt == "receipt-1"
+            assert p.state == PaymentStatus.PAID and p.receipt == "receipt-1"
             assert p.record.key is None
-        print(f"{mode}: calls={len(calls)} charges={len(charges)} state={p.state}")
+        print(
+            f"{mode}: calls={len(calls)} charges={len(charges)} state={p.state.value}"
+        )
 
 
 if __name__ == "__main__":

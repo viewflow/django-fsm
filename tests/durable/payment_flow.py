@@ -16,11 +16,13 @@ import sys
 import tempfile
 
 from django_fsm import StateData
-from tests.durable.durable_payment import Payment as StoredPayment
+from tests.durable.durable_payment import PaymentStatus, Payment as StoredPayment
 
 
 class Payment(StoredPayment):
-    @StoredPayment.state.transition(source="paid", target="notified")
+    @StoredPayment.state.transition(
+        source=PaymentStatus.PAID, target=PaymentStatus.NOTIFIED
+    )
     def notify(self, deliver):
         deliver(self.notify.key, self.receipt)
 
@@ -34,9 +36,9 @@ def worker(payment, provider, notify):
     """Run fresh work only. A claimed row may still have a live owner."""
     if payment.record.key:
         return
-    if payment.state == "pending":
+    if payment.state == PaymentStatus.PENDING:
         payment.charge(provider)
-    if payment.state == "paid":
+    if payment.state == PaymentStatus.PAID:
         payment.notify(notify)
 
 
@@ -74,7 +76,7 @@ def attempt(directory, phase):
             @Payment.state.setter()
             def stop_after_receipt(obj, previous, current, transition):
                 obj.save(previous, current, transition)
-                if current.key is None and current.value == "paid":
+                if current.key is None and current.value == PaymentStatus.PAID:
                     os._exit(17)
 
         # The parent waited for the previous process to exit. Only this
@@ -99,7 +101,7 @@ def demo(directory, phase):
         with db:
             db.execute(
                 "INSERT INTO payments VALUES (1,?,0,'new',NULL,NULL,NULL)",
-                (json.dumps(asdict(StateData("new"))),),
+                (json.dumps(asdict(StateData(PaymentStatus.NEW))),),
             )
         remote.executescript("""CREATE TABLE calls(name, value, key);
                                 CREATE TABLE effects(name, value, key PRIMARY KEY);""")
@@ -119,17 +121,17 @@ def demo(directory, phase):
             if mode == phase:
                 p = load(db)
                 if phase == "before":
-                    assert p.state == "pending" and p.receipt is None
+                    assert p.state == PaymentStatus.PENDING and p.receipt is None
                     key = p.record.key
                 else:
-                    assert p.state == "paid" and p.receipt == "receipt-1"
+                    assert p.state == PaymentStatus.PAID and p.receipt == "receipt-1"
                     assert p.record.key is None
                     (key,) = remote.execute(
                         "SELECT key FROM calls WHERE name='charge'"
                     ).fetchone()
                 assert key
         paid = load(db)
-        assert paid.state == "notified" and paid.receipt == "receipt-1"
+        assert paid.state == PaymentStatus.NOTIFIED and paid.receipt == "receipt-1"
         calls = remote.execute(
             "SELECT name,value,key FROM calls ORDER BY rowid"
         ).fetchall()

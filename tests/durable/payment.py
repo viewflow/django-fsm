@@ -1,18 +1,28 @@
 """In-memory payment with a configurable target and an optional blocking getter."""
 
+from enum import Enum
+
 from django_fsm import State, StateData
+
+
+class Status(str, Enum):
+    PENDING = "pending"
+    PAID = "paid"
+    FAILED = "failed"
+    CLOSED = "closed"
+    CANCELLED = "cancelled"
 
 
 class Declined(Exception):
     pass
 
 
-def payment_type(target="paid", nested_fail=False):
+def payment_type(target=Status.PAID, nested_fail=False):
     class Payment:
-        state = State(None, default="pending", persistent=True)
+        state = State(Status, default=Status.PENDING, persistent=True)
 
         def __init__(self):
-            self.record = StateData("pending")
+            self.record = StateData(Status.PENDING)
             self.block_next_read = None
 
         @state.getter()
@@ -28,20 +38,20 @@ def payment_type(target="paid", nested_fail=False):
         def save(self, previous, current, transition):
             self.record = current
 
-        @state.transition(source="pending", target=target)
+        @state.transition(source=Status.PENDING, target=target)
         def charge(self, provider):
             if provider(self.charge.key) == "declined":
-                if target == "paid":
+                if target == Status.PAID:
                     raise Declined
-                return "failed"
-            return "paid"
+                return Status.FAILED
+            return Status.PAID
 
-        @state.transition(source="pending", target="failed")
+        @state.transition(source=Status.PENDING, target=Status.FAILED)
         def fail(self):
             if nested_fail:
                 self.close()  # local bookkeeping, no external work
 
-        @state.transition(source="failed", target="closed")
+        @state.transition(source=Status.FAILED, target=Status.CLOSED)
         def close(self):
             pass
 
