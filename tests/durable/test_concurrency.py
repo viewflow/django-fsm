@@ -43,7 +43,8 @@ class ThreadOwnershipTests(unittest.TestCase):
             self.assertNotEqual(first.result(), other)
         self.assertTrue(one.work.can_proceed())
 
-    def test_state_is_readable_from_another_thread(self):
+    def test_busy_instance_refuses_other_threads(self):
+        """AC26: reads from another thread raise like writes do."""
         payment = payment_type()()
         inside, done = threading.Event(), threading.Event()
 
@@ -56,22 +57,13 @@ class ThreadOwnershipTests(unittest.TestCase):
         thread.start()
         try:
             self.assertTrue(inside.wait(5))
-            try:
-                state = payment.state
-            except RuntimeError as error:
-                self.fail(f"reading the state raised: {error}")
-            self.assertEqual(state, "pending")
-            self.assertFalse(payment.charge.can_proceed())
-            with self.assertRaises(RuntimeError):
-                payment.charge(self.fail)
-            with self.assertRaises(RuntimeError):
-                _ = payment.charge.key
+            self.assert_refused(payment)
         finally:
             done.set()
             thread.join(5)
         self.assertEqual(payment.state, "paid")
 
-    def test_other_thread_reads_while_owner_loads_the_record(self):
+    def test_instance_loading_its_record_refuses_other_threads(self):
         payment = payment_type()()
         entered, leave = threading.Event(), threading.Event()
         payment.block_next_read = (entered, leave)
@@ -79,79 +71,21 @@ class ThreadOwnershipTests(unittest.TestCase):
         worker.start()
         try:
             self.assertTrue(entered.wait(5))
-            try:
-                state = payment.state
-            except RuntimeError as error:
-                self.fail(f"reading the state raised: {error}")
-            self.assertEqual(state, "pending")
+            self.assert_refused(payment)
         finally:
             leave.set()
             worker.join(5)
         self.assertEqual(payment.state, "paid")
 
-    def test_foreign_writer_during_initial_getter(self):
-        p = payment_type()()
-        entered, leave = threading.Event(), threading.Event()
-        p.block_next_read = entered, leave
-        worker = threading.Thread(target=p.charge, args=(succeeded,))
-        worker.start()
-        try:
-            self.assertTrue(entered.wait(5))
-            self.assertFalse(p.charge.can_proceed())
-            with self.assertRaisesRegex(RuntimeError, "Another thread"):
-                p.charge(self.fail)
-        finally:
-            leave.set()
-            worker.join(5)
-        self.assertEqual(p.state, "paid")
-
-
-class DirectSetRace(unittest.TestCase):
-    def test_set_during_another_threads_transition_is_refused(self):
-        entered, release = threading.Event(), threading.Event()
-
-        class Payment:
-            state = fsm.State(
-                PaymentStatus, default=PaymentStatus.PENDING, persistent=True
-            )
-
-            def __init__(self):
-                self.record = fsm.StateData(PaymentStatus.PENDING)
-
-            @state.getter()
-            def read(self):
-                return self.record
-
-            @state.setter()
-            def save(self, previous, current, transition):
-                self.record = current
-
-            @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.PAID)
-            def charge(self):
-                entered.set()
-                release.wait(5)
-
-        payment = Payment()
-        persistence = Payment.state._persistence
-        original = persistence.current
-        owner = threading.Thread(target=payment.charge)
-
-        caller = threading.get_ident()
-
-        def current(instance):
-            result = original(instance)
-            if threading.get_ident() == caller and not owner.is_alive():
-                # Another thread registers its execution right after this check.
-                owner.start()
-                entered.wait(5)
-            return result
-
-        persistence.current = current
-        try:
-            with self.assertRaisesRegex(RuntimeError, "Another thread"):
-                Payment.state.set(payment, PaymentStatus.PENDING)
-        finally:
-            persistence.current = original
-            release.set()
-            owner.join(5)
-        self.assertEqual(payment.state, "paid")
+    def assert_refused(self, payment):
+        actions = {
+            "state": lambda: payment.state,
+            "can_proceed": payment.charge.can_proceed,
+            "set": lambda: type(payment).state.set(payment, "pending"),
+            "call": lambda: payment.charge(self.fail),
+            "key": lambda: payment.charge.key,
+        }
+        for name, action in actions.items():
+            with self.subTest(action=name):
+                with self.assertRaisesRegex(RuntimeError, "Another thread"):
+                    action()

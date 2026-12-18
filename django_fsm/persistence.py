@@ -83,27 +83,16 @@ class Persistence:
         return execution
 
     def inspect(self, obj: Any) -> tuple[Any, StateData | None]:
-        """Only the owner sees the live target and may enter nested calls.
+        """Return the state and the record of an unfinished operation.
 
-        An instance belongs to one thread. Another thread sees the record of
-        a running execution, but a read that overlaps one is not repeated.
+        The owner sees its live target. An instance belongs to one thread,
+        so current() refuses other threads while it executes.
         """
-        with self.lock:
-            active = self.active.get(id(obj))
-            if isinstance(active, Execution):
-                if active.owner != get_ident():
-                    return active.record.value, active.record
-                return active.value, None
-            if active == get_ident():
-                raise RuntimeError("Cannot reenter a state getter")
-        # No snapshot yet. Read independently, outside the registry lock.
+        execution = self.current(obj)
+        if execution:
+            return execution.value, None
         record = self.read(obj)
-        with self.lock:
-            current = self.active.get(id(obj))
-            if isinstance(current, Execution):
-                return current.record.value, current.record
-        busy = current is not None or record.transition is not None
-        return record.value, record if busy else None
+        return record.value, record if record.transition is not None else None
 
     def read(self, obj: Any) -> StateData:
         from .base import _require_sync

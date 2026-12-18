@@ -781,24 +781,13 @@ class State:
     def set(self, instance: object, value: StateValue) -> None:
         """Get the state of the underline class instance."""
         if self._persistence:
-            execution = self._persistence.current(instance)
-            if execution:
-                # Only the transition's own target reaches the record.
-                if value != execution.value:
-                    raise TransitionNotAllowed(
-                        "Change a persistent state through a transition target"
-                    )
-                return
-            # Outside a transition nothing calls the persist hook. Only allow
-            # writing the current value back, as admin does on creation.
-            current, record = self._persistence.inspect(instance)
-            if record is not None and record.key is not None:
+            # Only transitions change it. Writing the current value back is
+            # allowed, as admin does on creation.
+            current, unfinished = self._persistence.inspect(instance)
+            if unfinished is not None:
                 raise RecoveryRequired(
-                    f"Resolve the active operation {record.transition} first"
+                    f"Resolve the active operation {unfinished.transition} first"
                 )
-            if record is not None:
-                # It started after the check above, before claiming a key.
-                raise RuntimeError("Another thread is executing this state")
             if value != current:
                 raise TransitionNotAllowed(
                     "Change a persistent state through a transition"
