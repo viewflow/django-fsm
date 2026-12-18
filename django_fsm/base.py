@@ -766,12 +766,12 @@ class State:
                 return
             # Outside a transition nothing calls the persist hook. Only allow
             # writing the current value back, as admin does on creation.
-            record = self._persistence.read(instance)
-            if record.key is not None:
+            current, record = self._persistence.inspect(instance)
+            if record is not None and record.key is not None:
                 raise RecoveryRequired(
                     f"Resolve the active operation {record.transition} first"
                 )
-            if value != record.value:
+            if value != current:
                 raise TransitionNotAllowed(
                     "Change a persistent state through a transition"
                 )

@@ -98,7 +98,9 @@ class Persistence:
                     raise RuntimeError("Cannot reenter a state getter")
                 generation = self.generation
             # No snapshot yet. Read independently, outside the registry lock.
-            record = self.read(obj)
+            # Validate only a read that no execution overlapped: a torn mix of
+            # fields from before and after a claim is no evidence of damage.
+            record = self.load(obj)
             with self.lock:
                 current = self.active.get(id(obj))
                 if isinstance(current, Execution):
@@ -106,10 +108,16 @@ class Persistence:
                 if self.generation == generation:
                     break
             # An execution started and ended during the read. Read again.
+        record.validate()
         busy = current is not None or record.transition is not None
         return record.value, record if busy else None
 
     def read(self, obj: Any) -> StateData:
+        record = self.load(obj)
+        record.validate()
+        return record
+
+    def load(self, obj: Any) -> StateData:
         from .base import _require_sync
 
         getter = self.state._getter
@@ -122,7 +130,6 @@ class Persistence:
             return StateData(value=self.state._default)
         if not isinstance(record, StateData):
             raise TypeError("State getter must return the configured StateData type")
-        record.validate()
         return record
 
     def write(self, obj: Any, execution: Execution, **changes: Any) -> None:

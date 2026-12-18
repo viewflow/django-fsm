@@ -162,3 +162,121 @@ class TornRead(unittest.TestCase):
         thread.join(5)
         self.assertEqual(payment.read(), fsm.StateData(PaymentStatus.PAID, 2))
         self.assertEqual(seen["state"], "paid")
+
+
+class TornClaim(unittest.TestCase):
+    """A reader that mixes fields from before and after a claim must read
+    again instead of validating the mix."""
+
+    def payment(self, claimed):
+        class Payment:
+            state = fsm.State(
+                PaymentStatus, default=PaymentStatus.PENDING, persistent=True
+            )
+
+            def __init__(self):
+                self.value, self.version = "pending", 0
+                self.key = self.transition = None
+                self.reader = None
+
+            @state.getter()
+            def read(self):
+                value, version, key = self.value, self.version, self.key
+                if threading.get_ident() == self.reader:
+                    # Preempted between the key and the transition.
+                    self.reader = None
+                    claimed.wait(5)
+                return fsm.StateData(value, version, key, self.transition)
+
+            @state.setter()
+            def save(self, previous, current, transition):
+                self.value, self.version = current.value, current.version
+                self.key, self.transition = current.key, current.transition
+
+            @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.PAID)
+            def charge(self, provider):
+                provider(self.charge.key)
+
+        return Payment()
+
+    def start_reader(self, payment, read):
+        seen = {}
+        started = threading.Event()
+
+        def reader():
+            payment.reader = threading.get_ident()
+            started.set()
+            try:
+                seen["result"] = read()
+            except Exception as error:
+                seen["error"] = error
+
+        thread = threading.Thread(target=reader)
+        thread.start()
+        started.wait(5)
+        # Let the reader take its first registry snapshot before the owner runs.
+        threading.Event().wait(0.1)
+        return thread, seen
+
+    def test_interrupted_claim_is_read_again(self):
+        claimed = threading.Event()
+        payment = self.payment(claimed)
+        thread, seen = self.start_reader(payment, lambda: payment.state)
+
+        def provider(key):
+            raise TimeoutError
+
+        with self.assertRaises(TimeoutError):
+            payment.charge(provider)
+        claimed.set()
+        thread.join(5)
+        self.assertEqual(seen, {"result": "pending"})
+        self.assertEqual(payment.read().transition, "charge")
+
+    def test_interrupted_claim_blocks_can_proceed(self):
+        claimed = threading.Event()
+        payment = self.payment(claimed)
+        thread, seen = self.start_reader(payment, payment.charge.can_proceed)
+
+        def provider(key):
+            raise TimeoutError
+
+        with self.assertRaises(TimeoutError):
+            payment.charge(provider)
+        claimed.set()
+        thread.join(5)
+        self.assertEqual(seen, {"result": False})
+
+    def test_claim_of_running_owner_is_not_validated(self):
+        claimed, release = threading.Event(), threading.Event()
+        payment = self.payment(claimed)
+        thread, seen = self.start_reader(payment, lambda: payment.state)
+
+        def provider(key):
+            claimed.set()
+            release.wait(5)
+
+        owner = threading.Thread(target=payment.charge, args=(provider,))
+        owner.start()
+        thread.join(5)
+        release.set()
+        owner.join(5)
+        self.assertEqual(seen, {"result": "pending"})
+        self.assertEqual(payment.state, "paid")
+
+    def test_direct_set_sees_the_interrupted_claim(self):
+        claimed = threading.Event()
+        payment = self.payment(claimed)
+        state = type(payment).__dict__["state"]
+        thread, seen = self.start_reader(
+            payment, lambda: state.set(payment, PaymentStatus.PENDING)
+        )
+
+        def provider(key):
+            raise TimeoutError
+
+        with self.assertRaises(TimeoutError):
+            payment.charge(provider)
+        claimed.set()
+        thread.join(5)
+        self.assertIsInstance(seen.get("error"), fsm.RecoveryRequired)
