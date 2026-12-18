@@ -109,7 +109,10 @@ the request.
 
         @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.PAID)
         def charge(self, provider):
-            self.receipt = provider(self.charge.key, self.amount)
+            receipt = provider(self.charge.key, self.amount)
+            if not receipt:
+                raise ValueError('No receipt. Keep the operation for recovery')
+            self.receipt = receipt
 
         @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.FAILED)
         def fail(self):
@@ -129,6 +132,9 @@ Ordinary states keep their existing ``setter(self, value)`` signature.
 - When ``current.key is not None``, commit the claim before returning.
   On completion ``current.key is None``. Save the receipt in the same
   transaction as a successful ``'charge'`` completion.
+- Check the provider's result before the transition returns. Raising keeps
+  the key for ``retry`` or ``reconcile``. Returning completes the operation
+  with whatever the body stored, and nothing can reconcile it later.
 
 With a custom getter, update its backing record only after the commit
 succeeds. A failed setter is never called again to undo the write.
