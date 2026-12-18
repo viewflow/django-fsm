@@ -182,3 +182,32 @@ class PersistentHooks(unittest.TestCase):
                 ("new", "done", "done", None, {}),
             ],
         )
+
+
+class PersistentKeywordNames(unittest.TestCase):
+    def test_committed_transition_does_not_fail_on_keyword_names(self):
+        class Payment:
+            state = fsm.State(Status, default=Status.NEW, persistent=True)
+
+            def __init__(self):
+                self.record = fsm.StateData(Status.NEW)
+                self.sent = []
+
+            @state.getter()
+            def read(self):
+                return self.record
+
+            @state.setter()
+            def save(self, previous, current, transition):
+                self.record = current
+
+            @state.transition(source=Status.NEW, target=Status.DONE)
+            def charge(self, **params):
+                self.sent.append((self.charge.key, params))
+
+        for name in ("source", "target", "descriptor", "instance"):
+            with self.subTest(name=name):
+                payment = Payment()
+                payment.charge(**{name: "tok_visa"})
+                self.assertEqual(payment.record, fsm.StateData(Status.DONE, 2))
+                self.assertEqual(len(payment.sent), 1)

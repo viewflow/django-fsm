@@ -813,8 +813,11 @@ class State:
         descriptor: TransitionBoundMethod,
         source: State,
         target: State,
+        /,
         **kwargs: Any,
     ) -> Any:
+        # Positional-only: caller keyword arguments such as source= or
+        # target= must not collide after the state is already committed.
         if self._on_success:
             return self._on_success(instance, descriptor, source, target, **kwargs)
         return None

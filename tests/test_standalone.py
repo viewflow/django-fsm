@@ -285,3 +285,49 @@ class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TransitionKeywordNames(unittest.TestCase):
+    """Caller keyword arguments may reuse the success hook's parameter names."""
+
+    NAMES = ("source", "target", "descriptor", "instance")
+
+    def test_without_hook(self):
+        class Flow:
+            state = fsm.State(None, default="new")
+
+            @state.transition(source="new", target="done")
+            def go(self, **kwargs):
+                return kwargs
+
+        for name in self.NAMES:
+            with self.subTest(name=name):
+                flow = Flow()
+                self.assertEqual(flow.go(**{name: "x"}), {name: "x"})
+                self.assertEqual(flow.state, "done")
+
+    def test_hook_receives_them(self):
+        seen = []
+
+        class Flow:
+            state = fsm.State(None, default="new")
+
+            @state.transition(source="new", target="done")
+            def go(self, **kwargs):
+                pass
+
+            @state.on_success()
+            def changed(self, method, source, target, /, **kwargs):
+                seen.append((source, target, kwargs))
+
+        Flow().go(source="tok_visa", target="iban", descriptor="STATEMENT")
+        self.assertEqual(
+            seen,
+            [
+                (
+                    "new",
+                    "done",
+                    {"source": "tok_visa", "target": "iban", "descriptor": "STATEMENT"},
+                )
+            ],
+        )

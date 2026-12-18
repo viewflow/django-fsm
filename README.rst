@@ -224,6 +224,11 @@ registered function in place. Decorating a replacement on the same
 behavior in a subclass, have the hook call a method on ``self`` and
 override that method.
 
+The success hook receives the transition's keyword arguments. It runs after
+the commit, so declare its own parameters positional-only. Then a keyword
+argument named ``source`` or ``target`` cannot collide with them:
+``def changed(self, method, source, target, /, **kwargs)``.
+
 Run ``python -S -m tests.durable.payment_recovery`` to see how a
 confirmed decline survives a crash and a second worker scan.
 Run ``python -S -m tests.durable.payment_flow`` from the checkout to
