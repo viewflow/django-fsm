@@ -140,7 +140,6 @@ class VerifiedOutcomes(unittest.TestCase):
         with self.assertRaises(Declined):
             p.charge(declined)
         key = p.record.key
-        p.charge.defer(key)
         before = p.record
         p.allow_failure = False
         with self.assertRaises(TransitionConditionsUnmet):
@@ -154,7 +153,7 @@ class VerifiedOutcomes(unittest.TestCase):
         self.assertFalse(p.charge.can_proceed())
         p.reject = False
         p.charge.reconcile(key, via=p.fail)
-        self.assertFalse(p.record.requires_review)
+        self.assertIsNone(p.record.key)
         self.assertEqual(p.state, "failed")
 
     def test_fixed_target_cannot_be_overridden(self):
@@ -272,16 +271,14 @@ class Packaging(unittest.TestCase):
 
 
 class FixedFindings(unittest.TestCase):
-    def test_review_flag_survives_a_failed_retry(self):
-        """Review item 5: clear the marker only at successful completion."""
+    def test_active_claim_survives_a_failed_retry(self):
         payment = build()()
         with self.assertRaises(TimeoutError):
             payment.charge(lost)
         key = payment.record.key
-        payment.charge.defer(key)
         with self.assertRaises(TimeoutError):
             payment.charge.retry(key, lost)
-        self.assertTrue(payment.record.requires_review)
+        self.assertEqual(payment.record.transition, "charge")
         self.assertEqual(payment.record.key, key)
 
     def test_completed_retry_with_str_enum_value(self):

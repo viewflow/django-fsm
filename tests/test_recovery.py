@@ -185,15 +185,12 @@ class RecoveryTests(unittest.TestCase):
                 version=2,
                 key=None,
                 transition=None,
-                requires_review=False,
             ),
         )
         with self.assertRaises(fsm.RecoveryConflict):
             p.charge.retry(k, self.fail)
         with self.assertRaises(fsm.RecoveryConflict):
             p.charge.reconcile(k)
-        with self.assertRaises(fsm.RecoveryConflict):
-            p.charge.defer(k)
         with self.assertRaises(fsm.NoTransition):
             p.charge(self.fail)
         self.assertEqual(p.events, [])
@@ -379,28 +376,18 @@ class ReconciliationTests(unittest.TestCase):
             dict(key=2),
             dict(transition=None),
             dict(version=-1),
-            dict(requires_review=1),
         ]:
             with self.subTest(attrs=attrs), self.assertRaises(ValueError):
                 _ = self.Payment(replace(self.p.record, **attrs)).state
-        with self.assertRaises(ValueError):
-            _ = self.Payment(fsm.StateData("pending", requires_review=True)).state
 
-    def test_defer_and_resolve(self):
-        self.assertTrue(hasattr(self.p.charge, "defer"))
-        before = self.p.record
-        with self.assertRaises(fsm.RecoveryConflict):
-            self.p.charge.defer("wrong")
-        self.p.charge.defer(self.key)
-        self.p.charge.defer(self.key)
-        self.assertEqual(self.p.events, ["review"])
+    def test_active_claim_needs_no_review_marker(self):
+        self.assertFalse(hasattr(self.p.charge, "defer"))
         self.assertEqual(
-            self.p.record,
-            replace(before, version=before.version + 1, requires_review=True),
+            asdict(self.p.record),
+            dict(value="pending", version=1, key=self.key, transition="charge"),
         )
         fresh = self.Payment(self.p.record)
         fresh.receipt = "verified"
         fresh.charge.reconcile(self.key)
-        self.assertFalse(fresh.record.requires_review)
-        with self.assertRaises(fsm.RecoveryConflict):
-            fresh.charge.defer(self.key)
+        self.assertEqual(fresh.record, fsm.StateData("paid", version=2))
+        self.assertEqual(fresh.events, ["complete", ("success", "verified")])

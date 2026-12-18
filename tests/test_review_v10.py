@@ -331,7 +331,6 @@ class RetryAfterRecordedDecline(unittest.TestCase):
         for action in (
             invoice.remind.retry,
             invoice.remind.reconcile,
-            invoice.remind.defer,
         ):
             with self.assertRaises(RecoveryConflict):
                 action(keys[0])

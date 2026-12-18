@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from django_fsm import RecoveryRequired, StateData
-from examples.payment_recovery import load
+from examples.payment_recovery import discover, load, recover
 from examples.durable_payment import Conflict, Payment, worker
 
 
@@ -92,16 +92,13 @@ class SQLiteTests(PaymentDatabase):
         worker(self.path, self.fail)
         self.assertEqual(self.load().receipt, "r1")
 
-    def test_discovery_without_review_flag(self):
+    def test_discovery_selects_unclaimed_rows(self):
         self.load().request(1250)
-        with self.db:
-            self.db.execute(
-                "UPDATE payments SET record=json_remove(record,'$.requires_review')"
-            )
+        self.assertEqual([p.pk for p in discover(self.db)], [1])
         worker(self.path, lambda key, amount: "r1")
         self.assertEqual(self.load().receipt, "r1")
 
-    def test_discovery_excludes_review(self):
+    def test_unknown_outcome_preserves_claim_until_verified(self):
         self.load().request(1250)
 
         def lost(key, amount):
@@ -109,10 +106,29 @@ class SQLiteTests(PaymentDatabase):
 
         with self.assertRaises(TimeoutError):
             self.load().charge(lost)
+        before = self.load().record
+        writes = self.db.total_changes
+        for evidence in (None, (1250, "pending", None), (1250, "paid", None)):
+            with self.subTest(evidence=evidence):
+                recover(
+                    self.load(),
+                    self.fail,
+                    dedup_valid=False,
+                    lookup=lambda key: evidence,
+                )
+                self.assertEqual(self.db.total_changes, writes)
+                self.assertEqual(discover(self.db), [])
+                worker(self.path, self.fail)
+                self.assertEqual(self.load().record, before)
+        recover(
+            self.load(),
+            self.fail,
+            dedup_valid=False,
+            lookup=lambda key: (1250, "paid", "verified"),
+        )
         p = self.load()
-        p.charge.defer(p.record.key)
-        worker(self.path, lambda *args: self.fail())
-        self.assertEqual(self.load().record, p.record)
+        self.assertEqual(p.record, StateData("paid", version=before.version + 1))
+        self.assertEqual(p.receipt, "verified")
 
     def test_amount_checked_on_claim_retry_and_completion(self):
         self.load().request(1250)
