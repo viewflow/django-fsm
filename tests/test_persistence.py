@@ -87,9 +87,44 @@ class PersistenceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             _ = p.run.key
         self.assertFalse(hasattr(p.run, "step"))
-        with self.assertRaises(TypeError):
-            asyncio.run(p.async_call())
         self.assertFalse(p.writes)
+
+    def test_async_transition_rejected_at_declaration(self):
+        """A persistent async transition could never run, so don't list it."""
+        for persist_first in (True, False):
+            with self.subTest(persist_first=persist_first):
+                state = fsm.State(None, default="idle")
+
+                def save(self, write):
+                    pass
+
+                async def charge(self):
+                    pass
+
+                if persist_first:
+                    state.persist()(save)
+                    with self.assertRaises(TypeError):
+                        state.transition(source="idle", target="paid")(charge)
+                    with self.assertRaises(TypeError):
+                        state.super()(charge)
+                else:
+                    state.transition(source="idle", target="paid")(charge)
+                    with self.assertRaises(TypeError):
+                        state.persist()(save)
+                    self.assertIsNone(state._persistence)
+
+    def test_async_transition_on_plain_state_still_works(self):
+        class Job:
+            state = fsm.State(None, default="idle")
+
+            @state.transition(source="idle", target="done")
+            async def finish(self):
+                pass
+
+        job = Job()
+        self.assertTrue(job.finish.can_proceed())
+        asyncio.run(job.finish())
+        self.assertEqual(job.state, "done")
 
     def test_in_memory_and_subclass(self):
         class Record(fsm.StateData):
@@ -217,10 +252,6 @@ def make_flow():
 
         @state.transition(source="idle", conditions=[lambda obj: False])
         def blocked(self):
-            raise AssertionError
-
-        @state.transition(source="idle")
-        async def async_call(self):
             raise AssertionError
 
     return Job

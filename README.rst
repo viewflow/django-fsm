@@ -176,6 +176,8 @@ Catch ``RecoveryRequired`` and ``RecoveryConflict`` before their base class
 
 Transition names identify saved operations. Before renaming or removing a
 method, stop new claims and resolve open ones, including deferred rows.
+Persistent transitions are synchronous. Declaring an ``async def`` transition
+on a persistent ``State`` raises ``TypeError``, in either declaration order.
 Register ``@state.persist()`` once per shared ``State``. A subclass override
 does not replace the registered function. Registering again affects all
 classes sharing that state. For subclass-specific storage, have the hook

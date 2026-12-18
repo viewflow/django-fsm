@@ -730,6 +730,7 @@ class State:
     def __init__(self, states: Any, default: StateValue = None):
         self._owners: Dict[int, Optional[asyncio.Task]] = {}
         self._persistence: Persistence | None = None
+        self._async_transitions: List[str] = []
         self._default = default
         self._setter = None
         self._getter = None
@@ -769,6 +770,16 @@ class State:
                 return
             value = replace(self._persistence.read(instance), value=value)
         self._store(instance, value)
+
+    def _register_func(self, func: Any) -> None:
+        # Persistent transitions must commit a claim before I/O, so they are
+        # synchronous. Check both declaration orders inside a class body.
+        if inspect.iscoroutinefunction(func):
+            if self._persistence:
+                raise TypeError(
+                    f"StateData requires synchronous transitions: {func.__name__}"
+                )
+            self._async_transitions.append(func.__name__)
 
     def _store(self, instance: object, value: Any) -> None:
         if self._setter:
@@ -813,6 +824,7 @@ class State:
             if isinstance(func, TransitionDescriptor):
                 descriptor = func
             else:
+                self._register_func(func)
                 descriptor = TransitionDescriptor(self, func)
 
             source_list = source
@@ -837,6 +849,7 @@ class State:
 
     def super(self) -> Any:
         def _wrapper(func: Any) -> Any:
+            self._register_func(func)
             return SuperTransitionDescriptor(self, func)
 
         return _wrapper
@@ -845,6 +858,9 @@ class State:
         """Opt into StateData. The callback receives the previous record and phase."""
 
         def register(func: Any) -> Any:
+            if self._async_transitions:
+                names = ", ".join(self._async_transitions)
+                raise TypeError(f"StateData requires synchronous transitions: {names}")
             self._persistence = Persistence(self, func)
             return func
 
