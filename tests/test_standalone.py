@@ -2,6 +2,7 @@ import asyncio
 from contextlib import closing
 import unittest
 from enum import Enum
+from functools import wraps
 from unittest.mock import Mock
 import django_fsm as fsm
 
@@ -109,6 +110,55 @@ class StandaloneFSMTest(unittest.TestCase):
 
 
 class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wrapped_async_transition_is_lazy_and_retryable(self):
+        calls = []
+
+        def trace(fn):
+            @wraps(fn)
+            def wrapper(*args, **kwargs):
+                calls.append(fn.__name__)
+                return fn(*args, **kwargs)
+
+            return wrapper
+
+        class Flow:
+            state = fsm.State(str, default="new")
+
+            @state.transition(source="new", target="running")
+            @trace
+            async def start(self, error=None):
+                if error:
+                    raise error
+
+            @state.transition(source="running", target=fsm.RETURN_VALUE("done"))
+            @trace
+            async def finish(self):
+                return "done"
+
+            @state.transition(source="done")
+            @trace
+            def inspect(self):
+                return self.state
+
+            @state.on_success()
+            def changed(self, method, source, target):
+                calls.append((source, target))
+
+        flow = Flow()
+        error = ValueError("failed")
+        with closing(flow.start(error)) as pending:
+            self.assertEqual((flow.state, calls), ("new", []))
+            with self.assertRaises(ValueError) as caught:
+                await pending
+        self.assertIs(caught.exception, error)
+        self.assertEqual((flow.state, calls), ("new", ["start"]))
+        await flow.start()
+        self.assertEqual(await flow.finish(), "done")
+        self.assertEqual(
+            calls, ["start", "start", ("new", "running"), "finish", ("running", "done")]
+        )
+        self.assertEqual(flow.inspect(), "done")
+
     async def test_ac1_lazy_inherited_transition(self):
         calls = []
 

@@ -480,7 +480,11 @@ class TransitionBoundMethod:
 
     @property
     def is_async(self) -> bool:
-        return inspect.iscoroutinefunction(self._func)
+        # Classify transparent decorators without bypassing them at call time.
+        func = self._func
+        if hasattr(func, "__wrapped__"):
+            func = inspect.unwrap(func, stop=inspect.iscoroutinefunction)
+        return inspect.iscoroutinefunction(func)
 
     async def _acall(self, *args: Any, **kwargs: Any) -> Any:
         # Identity matters even for equal model instances. Only the outermost

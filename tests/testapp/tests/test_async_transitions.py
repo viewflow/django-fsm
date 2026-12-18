@@ -14,6 +14,8 @@ from guardian.shortcuts import assign_perm
 import django_fsm as fsm
 from django_fsm.signals import post_transition, pre_transition
 
+from . import passthrough
+
 
 class AsyncOrder(models.Model):
     state = fsm.FSMField(default="new", protected=True)
@@ -21,6 +23,7 @@ class AsyncOrder(models.Model):
     @fsm.transition(
         field=state, source="new", target="paid", permission="testapp.change_asyncorder"
     )
+    @passthrough
     async def pay(self, gateway, *, save=True):
         receipt = await gateway.charge(self.pk, idempotency_key=f"pay-{self.pk}")
         if save:
