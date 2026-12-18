@@ -215,18 +215,24 @@ on a persistent ``State`` raises ``TypeError``.
 Change a persistent state only through transitions. Outside a transition,
 ``State.set`` accepts only the current value and raises ``RecoveryRequired``
 while an operation is active.
-Register ``@state.setter()`` once per shared ``State``. A subclass override
-does not replace the registered function. Registering again affects all
-classes sharing that state. For subclass-specific storage, have the hook
-call an ordinary overridable method on ``self``.
+
+Register each hook once per shared ``State``. The decorators
+``@state.getter()``, ``@state.setter()`` and ``@state.on_success()`` each store
+a function on that ``State``. Overriding the method in a subclass leaves the
+registered function in place. Decorating a replacement on the same
+``State`` changes the hook for every class that shares it. To customize
+behavior in a subclass, have the hook call a method on ``self`` and
+override that method.
 
 Run ``python -S -m tests.durable.payment_recovery`` to see how a
 confirmed decline survives a crash and a second worker scan.
 Run ``python -S -m tests.durable.payment_flow`` from the checkout to
-see a worker resume after a crash. See the `SQLite store <tests/durable/durable_payment.py>`_,
-`recovery decisions <tests/durable/payment_recovery.py>`_,
-`payment and notification flow <tests/durable/payment_flow.py>`_ and
-`Django marketplace <tests/marketplace/models.py>`_ for complete examples.
+see a worker resume after a crash.
+
+See the `SQLite store <https://github.com/viewflow/django-fsm/blob/efda4db05cb0c46c03ca4faa8dbacbc97da1e340/tests/durable/durable_payment.py>`_,
+`recovery decisions <https://github.com/viewflow/django-fsm/blob/efda4db05cb0c46c03ca4faa8dbacbc97da1e340/tests/durable/payment_recovery.py>`_,
+`payment and notification flow <https://github.com/viewflow/django-fsm/blob/efda4db05cb0c46c03ca4faa8dbacbc97da1e340/tests/durable/payment_flow.py>`_ and
+`Django marketplace <https://github.com/viewflow/django-fsm/blob/efda4db05cb0c46c03ca4faa8dbacbc97da1e340/tests/marketplace/models.py>`_ for complete examples.
 
 Django models
 -------------
