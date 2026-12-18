@@ -271,3 +271,98 @@ class ClaimValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "claim rejected"):
             p.charge(self.fail)
         self.assertIs(p.record, original)
+
+
+def preparing_job(inner_target=None, inner_conditions=(), outer_conditions=()):
+    class Job:
+        state = fsm.State(None, default="idle", persistent=True)
+
+        def __init__(self):
+            self.record = fsm.StateData("idle")
+            self.events = []
+
+        @state.getter()
+        def read(self):
+            return self.record
+
+        @state.setter()
+        def save(self, previous, current, transition):
+            self.record = current
+
+        @state.on_success()
+        def succeeded(self, method, source, target, **kwargs):
+            self.events.append((method._func.__name__, source, target))
+
+        @state.transition(
+            source="idle", target="running", conditions=list(outer_conditions)
+        )
+        def outer(self):
+            self.inner()
+
+        @state.transition(
+            source="running",
+            target=inner_target or "done",
+            conditions=list(inner_conditions),
+        )
+        def inner(self):
+            pass
+
+        @state.transition(source="running", target="aborted")
+        def abort_run(self):
+            pass
+
+    return Job
+
+
+class PreparationTests(unittest.TestCase):
+    """Conditions and target resolvers of nested transitions run at depth 1.
+
+    They must not run another transition (the nested lookup already chose
+    its source) or claim the outer effect, the same as for outer ones.
+    """
+
+    def assert_untouched(self, job):
+        self.assertEqual(job.record, fsm.StateData("idle"))
+        self.assertEqual(job.events, [])
+
+    def test_nested_condition_cannot_run_a_transition(self):
+        Job = preparing_job(inner_conditions=[lambda job: job.abort_run() or True])
+        job = Job()
+        with self.assertRaises(fsm.TransitionNotAllowed):
+            job.outer()
+        self.assert_untouched(job)
+
+    def test_nested_target_resolver_cannot_run_a_transition(self):
+        def resolve(job):
+            job.abort_run()
+            return "done"
+
+        Job = preparing_job(inner_target=fsm.State.GET_STATE(resolve, ["done"]))
+        job = Job()
+        with self.assertRaises(fsm.TransitionNotAllowed):
+            job.outer()
+        self.assert_untouched(job)
+
+    def test_nested_condition_cannot_claim_the_outer_effect(self):
+        Job = preparing_job(inner_conditions=[lambda job: bool(job.outer.key)])
+        job = Job()
+        with self.assertRaises(fsm.TransitionNotAllowed):
+            job.outer()
+        self.assert_untouched(job)
+
+    def test_outer_condition_cannot_run_or_claim(self):
+        for condition in (lambda job: job.abort_run(), lambda job: job.outer.key):
+            with self.subTest(condition=condition):
+                job = preparing_job(outer_conditions=[condition])()
+                with self.assertRaises(fsm.TransitionNotAllowed):
+                    job.outer()
+                self.assert_untouched(job)
+
+    def test_nested_transitions_still_run_from_the_body(self):
+        job = preparing_job()()
+        job.outer()
+        self.assertEqual(job.state, "done")
+        self.assertEqual(
+            job.events,
+            [("inner", "running", "done"), ("outer", "idle", "running")],
+        )

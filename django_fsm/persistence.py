@@ -54,6 +54,8 @@ class Execution:
         self.record = record
         self.depth = 0
         self.resolving = False
+        # Conditions and target resolvers run while preparing a transition.
+        self.preparing = False
         self.notifications: list[Callable[[], Any]] = []
         self.writing = self.failed = self.claimed = False
 
@@ -155,6 +157,10 @@ class Persistence:
 
         obj = method._instance
         run = self.current(obj)
+        if run and run.preparing:
+            raise TransitionNotAllowed(
+                "Conditions and target resolvers cannot claim an effect"
+            )
         if run and run.resolving:
             raise TransitionNotAllowed("A recovery transition cannot claim an effect")
         if not run or not run.depth or run.writing or run.failed:
@@ -247,6 +253,10 @@ class Persistence:
                     del self.active[id(obj)]
                     self.generation += 1
                 raise
+        elif execution.preparing:
+            raise TransitionNotAllowed(
+                "Conditions and target resolvers cannot run transitions"
+            )
         elif not execution.depth or execution.writing or execution.failed:
             raise RuntimeError("Cannot nest a transition outside the active method")
 
@@ -288,7 +298,11 @@ class Persistence:
                     execution.transition = method._func.__name__
                     wrapper = method.Wrapper(method, (), {})
                     wrapper.lookup()
-                wrapper.prepare()
+                execution.preparing = True
+                try:
+                    wrapper.prepare()
+                finally:
+                    execution.preparing = False
                 execution.depth += 1
                 try:
                     result = _require_sync(
