@@ -13,6 +13,7 @@ from django_fsm import (
     GET_STATE,
     RETURN_VALUE,
     State,
+    StateData,
     can_proceed,
     chart,
     has_transition_perm,
@@ -134,3 +135,38 @@ async def use_async(job: AsyncJob, user: Any) -> int:
     ):
         return await job.complete()
     return 0
+
+
+class Durable:
+    state = State(Stage, default=Stage.NEW, persistent=True)
+    record = StateData(Stage.NEW)
+
+    @state.getter()
+    def load(self) -> StateData:
+        return self.record
+
+    @state.setter()
+    def save(self, previous: StateData, current: StateData, transition: str) -> None:
+        assert current.version == previous.version + 1
+        self.record = current
+
+    @state.transition(source=Stage.NEW, target=Stage.DONE)
+    def charge(self, provider: Any) -> str:
+        key: str = self.charge.key
+        return str(provider(key))
+
+    @state.transition(source=Stage.NEW, target=Stage.NEW)
+    def fail(self) -> None:
+        pass
+
+
+def recover_durable(job: Durable, provider: Any, confirmed: bool) -> None:
+    key = job.record.key
+    if key is None:
+        return
+    if confirmed:
+        job.charge.reconcile(key)
+    else:
+        job.charge.reconcile(key, via=job.fail)
+    job.charge.retry(key, provider)
+    job.charge.reconcile(key, Stage.DONE)

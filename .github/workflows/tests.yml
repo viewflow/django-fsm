@@ -18,7 +18,34 @@ jobs:
         with:
           python-version: '${{ matrix.python }}'
       - run: python -m pip install -e '.[test]' 'Django==${{ matrix.django }}'
+      - if: matrix.python == '3.12' && matrix.django == '5.2.*'
+        run: python -m pip install -e '.[rest]' 'django-viewflow>=2.5,<3' 'Django==5.2.*'
       - run: python tests/manage.py test testapp django_fsm.tests --noinput
+      - run: python -m unittest tests.marketplace.test_sqlite
+  marketplace-postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: marketplace_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e . 'Django==5.2.*' 'psycopg[binary]>=3.2'
+      - run: python -m django test tests.marketplace.test_postgres --settings=tests.marketplace.postgres_settings
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+          PGUSER: postgres
+          PGPASSWORD: marketplace_test
   standalone:
     # The pure-Python API must work without Django installed.
     runs-on: ubuntu-latest
@@ -30,8 +57,28 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '${{ matrix.python }}'
-      - run: python -m pip install .
-      - run: python tests/test_standalone.py
+      - run: python -m pip install . 'hypothesis>=6.100'
+      - run: python -m unittest tests.test_standalone
+      - run: python -m unittest discover -s tests/durable -t .
+        env:
+          DJANGO_FSM_STATEFUL_EXAMPLES: '200'
+  tla:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: |
+          curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
+      - run: tests/spec/check.sh "$RUNNER_TEMP/tla2tools.jar"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install 'hypothesis>=6.100'
+      - run: python -m tests.spec.trace.check "$RUNNER_TEMP/tla2tools.jar"
   typing:
     runs-on: ubuntu-latest
     steps:

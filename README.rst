@@ -46,26 +46,238 @@ Plain Python
 
 Suppose your blog lets authors publish a draft just once. Use ``State``
 to track each post and ``@state.transition`` to declare when it can
-move to the next state. With ``states=None``, you can use strings directly.
+move to the next state. Define the possible states with Python's ``Enum``.
 
 .. code-block:: python
 
+    from enum import Enum
     from django_fsm import State
 
-    class Post:
-        state = State(states=None, default='draft')
+    class PostStatus(Enum):
+        DRAFT = 'draft'
+        PUBLISHED = 'published'
 
-        @state.transition(source='draft', target='published')
+    class Post:
+        state = State(PostStatus, default=PostStatus.DRAFT)
+
+        @state.transition(source=PostStatus.DRAFT, target=PostStatus.PUBLISHED)
         def publish(self):
             pass
 
     post = Post()
     post.publish()
-    assert post.state == 'published'
+    assert post.state is PostStatus.PUBLISHED
 
 The decorator handles the state change, so the method body can be empty.
 Call ``post.publish()`` again and you'll get ``NoTransition``
 because the post is already published.
+
+Recovering after a crash
+------------------------
+
+A provider can accept a payment just before your worker stops. To recover,
+save the pending payment and its amount before scheduling work. Give each
+external operation its own synchronous transition. The first read of
+``self.charge.key`` calls your setter before the provider receives
+the request.
+
+.. code-block:: python
+
+    from enum import Enum
+    from django_fsm import State, StateData
+
+    class PaymentStatus(str, Enum):
+        PENDING = 'pending'
+        PAID = 'paid'
+        FAILED = 'failed'
+
+    class Payment:
+        state = State(PaymentStatus, default=PaymentStatus.PENDING, persistent=True)
+
+        def __init__(self, store, pk, amount, record, receipt=None):
+            self.store, self.pk = store, pk
+            self.amount, self.record, self.receipt = amount, record, receipt
+
+        @state.getter()
+        def read(self):
+            return self.record
+
+        @state.setter()
+        def save(self, previous: StateData, current: StateData, transition: str):
+            self.store.save(self, previous, current, transition)
+            self.record = current
+
+        @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.PAID)
+        def charge(self, provider):
+            self.receipt = provider(self.charge.key, self.amount)
+
+        @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.FAILED)
+        def fail(self):
+            pass
+
+Initialize a new row with ``StateData(PaymentStatus.PENDING)``. When loading
+a row, convert the stored string back with ``PaymentStatus(row.state)``.
+With ``persistent=True``, the setter receives two immutable snapshots and
+the transition name.
+Ordinary states keep their existing ``setter(self, value)`` signature.
+
+- Match the row ID, immutable amount and the ``value``, ``version`` and
+  ``key`` from ``previous``. Raise on conflict.
+- Save ``current`` on every write. Use ``current.value`` for the database
+  state column. It is the state itself, so a ``str`` enum such as
+  ``PaymentStatus`` stores its text. For a plain ``Enum``, store
+  ``current.value.value``. The live ``self.state`` can already be ``PaymentStatus.PAID`` while
+  ``current.value`` is still ``PaymentStatus.PENDING``.
+- When ``current.key is not None``, commit the claim before returning.
+  On completion ``current.key is None``. Save the receipt in the same
+  transaction as a successful ``'charge'`` completion.
+- Validate the result in the setter before the completion write, for
+  example that a successful ``'charge'`` has a receipt. The body, ``retry``
+  and ``reconcile`` all complete through it, and ``reconcile`` never runs the
+  body. Raising keeps the key for another attempt. A completed operation
+  cannot be reconciled later.
+
+With a custom getter, update its backing record only after the commit
+succeeds. A failed setter is never called again to undo the write.
+Without a getter, the library caches the snapshot on the instance after
+the setter returns. Use a getter to load existing records after restart.
+
+In Django, start the worker in autocommit mode outside request transactions.
+Use ``transaction.atomic(durable=True)`` inside the setter.
+An enclosing transaction can roll back the claim after the provider receives
+the request. The built-in Admin, REST and Viewflow actions hide and reject
+persistent transitions. Have the application schedule work after commit.
+
+Custom integrations can inspect a bound transition's ``is_async`` and
+``is_persistent`` flags without loading state. For example,
+``payment.charge.is_persistent`` reflects the state's ``persistent=True``
+setting. Use ``can_proceed()`` to check whether the current state and
+conditions allow the transition.
+
+Scan pending rows with no active key. Call
+``payment.charge(provider)`` for each fresh row. A claimed row may belong to a
+live worker. A competing retry can advance the version and invalidate that
+worker's completion. Run recovery separately after establishing ownership,
+for example after the original process exits. Expiry of a worker lease
+alone says nothing about the provider's outcome.
+
+Reload the row and read ``key = payment.record.key``. With an active key a
+direct call raises ``RecoveryRequired``. Use this stored key to identify the
+operation when calling ``retry`` or ``reconcile``.
+
+Inside ``charge()``, always read ``self.charge.key`` before sending the request,
+including on retry. The first read in each attempt calls the setter to claim
+or renew the key. Reading ``self.record.key`` skips that conditional write.
+If a retry never reads ``self.charge.key``, the library detects the omission
+only after the method returns, when the request may already have been sent.
+
+Choose a recovery action based on the receiver's evidence.
+
+- Call ``payment.charge.retry(key, provider)`` only if the receiver still
+  deduplicates that key or you have proved no attempt succeeded or can still
+  succeed. A timeout alone leaves the outcome unknown.
+- If the provider confirms the payment, verify the reference, amount, currency
+  and recipient. Assign ``payment.receipt`` and call
+  ``payment.charge.reconcile(key)``. This commits a fixed target without
+  running the body or rechecking admission conditions.
+- A missing lookup result can mean the request is still in flight. Only
+  for a definitive decline, call
+  ``payment.charge.reconcile(key, via=payment.fail)``. Its conditions and
+  method run before a single write records the failure and clears the claim.
+  The method must take no additional arguments and perform no external work.
+  It may call nested local transitions on the same ``State`` of this instance.
+  They commit together and cannot claim another key or reenter the
+  interrupted operation.
+  The setter receives ``transition == 'fail'``. Only save a new
+  receipt on successful payment.
+- If ``charge`` uses ``State.RETURN_VALUE(PaymentStatus.PAID, PaymentStatus.FAILED)``, pass
+  the verified outcome directly, for example
+  ``payment.charge.reconcile(key, PaymentStatus.FAILED)``. The usual target validation
+  applies. For ``State.GET_STATE``, also pass the verified target. The
+  resolver is skipped and the declared ``states`` are checked. A fixed
+  target cannot be overridden this way.
+- If the outcome is unclear, leave the claim active. The worker will skip
+  this row. Track manual review in your application and reload the row by ID
+  when the provider confirms the outcome.
+
+For a confirmed reminder declared as ``awaiting`` to ``awaiting`` or with
+no target, ``invoice.remind.reconcile(key)`` closes the operation and
+leaves the invoice awaiting payment. Save a field such as the next reminder
+date in the same write so the worker can distinguish the next delivery.
+
+The same holds for any outcome that stays in the original state, whether
+selected through ``via``, ``RETURN_VALUE`` or ``GET_STATE``. It closes the
+operation, and the row becomes eligible for new work again.
+
+Only an active operation can be recovered. Completion clears the key and
+transition name. Calling ``retry`` or ``reconcile`` with a closed or unknown
+key raises ``RecoveryConflict``, even when the
+reported outcome matches. Reload the row and check its state and receipt
+before deciding what to do. Local assignments survive a failed write.
+
+If you need an audit trail or duplicate job detection, save the key from
+``previous.key`` alongside the outcome in the completion transaction.
+Catch ``RecoveryRequired`` and ``RecoveryConflict`` before their base class
+``TransitionNotAllowed`` so workers can flag incidents for review.
+
+Transition names identify saved operations. Before renaming or removing a
+method, stop new claims and resolve open ones, including those under manual review.
+Persistent transitions are synchronous. Declaring an ``async def`` or
+generator transition on a persistent ``State`` raises ``TypeError``, also
+behind a ``functools.wraps`` decorator, and so does an ``async def`` or
+generator getter, setter, success hook, condition or ``GET_STATE`` resolver.
+A call that still returns an awaitable or a generator, such as a ``this.*``
+condition, raises ``TypeError`` before anything is written. Permissions may
+stay async for ``ahas_transition_perm()``.
+
+On the same instance and ``State``, a transition that claims a key cannot
+run nested transitions before or after the claim. ``reconcile`` commits
+only the declared target and cannot replay nested state changes.
+Local transitions can still nest and commit together, including during
+recovery with ``via``.
+
+Each persistent ``State`` on an object has its own operation key and commits
+independently. If ``charge()`` calls ``ship()`` on a different ``State`` and
+then fails, the shipment may already have committed. Retrying ``charge()``
+can start another shipment with a new key if ``ship()`` is still eligible.
+
+Coordinate these operations in the worker. After a restart, reload the
+order and check both states. For example, start shipping only when payment
+is committed as paid and delivery is still pending with no active key.
+
+Change a persistent state only through transitions. Outside a transition,
+``State.set`` accepts only the current value and raises ``RecoveryRequired``
+while an operation is active.
+A persistent instance belongs to one thread. Load a separate instance in
+each thread or worker, and let the conditional write coordinate them.
+While a transition runs, any access from another thread, reads included,
+raises ``RuntimeError``.
+
+Register each hook once per shared ``State``. The decorators
+``@state.getter()``, ``@state.setter()`` and ``@state.on_success()`` each store
+a function on that ``State``. Overriding the method in a subclass leaves the
+registered function in place. Decorating a replacement on the same
+``State`` changes the hook for every class that shares it. To customize
+behavior in a subclass, have the hook call a method on ``self`` and
+override that method.
+
+The success hook receives the transition's keyword arguments. It runs after
+the commit, so declare its own parameters positional-only. Then a keyword
+argument named ``source`` or ``target`` cannot collide with them:
+``def changed(self, method, source, target, /, **kwargs)``.
+Recovery calls the hook without the original keyword arguments, so give any
+it needs a default. When one hook raises, the others still run, and the first
+error is raised after them.
+
+Run ``python -S -m tests.durable.payment_recovery`` to see how a
+confirmed decline survives a crash and a second worker scan.
+Run ``python -S -m tests.durable.payment_flow`` from the checkout to
+see a worker resume after a crash.
+
+See the `SQLite store <https://github.com/viewflow/django-fsm/blob/efda4db05cb0c46c03ca4faa8dbacbc97da1e340/tests/durable/durable_payment.py>`_,
+`recovery decisions <https://github.com/viewflow/django-fsm/blob/efda4db05cb0c46c03ca4faa8dbacbc97da1e340/tests/durable/payment_recovery.py>`_,
+`payment and notification flow <https://github.com/viewflow/django-fsm/blob/efda4db05cb0c46c03ca4faa8dbacbc97da1e340/tests/durable/payment_flow.py>`_ and
+`Django marketplace <https://github.com/viewflow/django-fsm/blob/efda4db05cb0c46c03ca4faa8dbacbc97da1e340/tests/marketplace/models.py>`_ for complete examples.
 
 Django models
 -------------
@@ -81,15 +293,20 @@ methods defined later in the class.
     from django_fsm import FSMField, transition, this
 
     class BlogPost(models.Model):
-        state = FSMField(default='draft', protected=True)
+        class Status(models.TextChoices):
+            DRAFT = 'draft'
+            PUBLISHED = 'published'
+            HIDDEN = 'hidden'
+
+        state = FSMField(choices=Status.choices, default=Status.DRAFT, protected=True)
         text = models.TextField()
 
-        @transition(field=state, source='draft', target='published',
+        @transition(field=state, source=Status.DRAFT, target=Status.PUBLISHED,
                     conditions=[this.can_publish])
         def publish(self):
             pass
 
-        @transition(field=state, source='published', target='hidden',
+        @transition(field=state, source=Status.PUBLISHED, target=Status.HIDDEN,
                     permission=this.can_hide)
         def hide(self):
             pass
@@ -118,7 +335,7 @@ The example assumes your app is called ``articles``.
     assert can_proceed(post.publish)
     post.publish()
     post.save()
-    assert BlogPost.objects.get(pk=post.pk).state == 'published'
+    assert BlogPost.objects.get(pk=post.pk).state == BlogPost.Status.PUBLISHED
 
 ``publish()`` changes the state in memory. ``save()`` writes it to the database.
 
@@ -148,7 +365,7 @@ and its decorator with this async version.
 
 .. code-block:: python
 
-    @transition(field=state, source='draft', target='published',
+    @transition(field=state, source=Status.DRAFT, target=Status.PUBLISHED,
                 conditions=[this.can_publish],
                 permission='articles.change_blogpost')
     async def publish(self):

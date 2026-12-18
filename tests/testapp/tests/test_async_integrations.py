@@ -1,5 +1,6 @@
 """AC7. Exercise optional sync integrations with valid, writable submissions."""
 
+from enum import Enum
 from importlib.util import find_spec
 from unittest import skipUnless
 from unittest.mock import patch
@@ -7,6 +8,7 @@ from unittest.mock import patch
 from django.contrib.admin import AdminSite, ModelAdmin
 from django.contrib.auth.models import User
 from django.core.exceptions import PermissionDenied
+from django.db.models import TextChoices
 from django.forms.models import BaseModelForm
 from django.http import Http404
 from django.test import RequestFactory, TestCase
@@ -16,17 +18,26 @@ from . import passthrough
 from .test_fsm__model import Report
 
 
+class ReportStatus(TextChoices):
+    NEW = "new"
+    DONE = "done"
+
+
 class ReportFlow:
-    state = State(str, default="new")
+    state = State(ReportStatus, default=ReportStatus.NEW)
 
     def __init__(self, report):
         self.report = report
 
-    @state.transition(source="new", target="done", permission=None)
+    @state.transition(
+        source=ReportStatus.NEW, target=ReportStatus.DONE, permission=None
+    )
     def publish(self):
         pass
 
-    @state.transition(source="new", target="done", permission=None)
+    @state.transition(
+        source=ReportStatus.NEW, target=ReportStatus.DONE, permission=None
+    )
     @passthrough
     async def submit(self):
         pass
@@ -127,3 +138,145 @@ class SyncIntegrationTests(TestCase):
             return view.transition(self.request, **view.kwargs)
 
         self.check_rejection(invoke, Serializer, (APIException,))
+
+
+class DurableReport:
+    state = State(ReportStatus, default=ReportStatus.NEW, persistent=True)
+
+    def __init__(self, report):
+        self.report = report
+
+    @state.setter()
+    def save(self, previous, current, transition):
+        raise AssertionError("A request cannot commit a claim")
+
+    def forbidden(self, *args):
+        raise AssertionError("Generic actions must skip durable predicates")
+
+    @state.transition(
+        source=ReportStatus.NEW,
+        target=ReportStatus.DONE,
+        conditions=[forbidden],
+        permission=forbidden,
+    )
+    def publish(self):
+        raise AssertionError("A request cannot execute this transition")
+
+
+class DurableActions(ReportActions):
+    flow_state = DurableReport.state
+
+
+class PlainStatus(Enum):
+    NEW = "new"
+    DONE = "done"
+
+
+class PlainFlow:
+    state = State(PlainStatus, default=PlainStatus.NEW)
+
+    def __init__(self, report):
+        self.report = report
+
+    @state.transition(source=PlainStatus.DONE, target=PlainStatus.NEW)
+    def reopen(self):
+        pass
+
+
+class PlainEnumRESTTests(TestCase):
+    setUp = SyncIntegrationTests.setUp
+
+    @skipUnless(
+        find_spec("drf_spectacular") and find_spec("rest_framework"),
+        "requires rest extra",
+    )
+    def test_current_state_of_a_plain_enum_renders_as_json(self):
+        from rest_framework.renderers import JSONRenderer
+        from rest_framework.viewsets import ModelViewSet
+        from django_fsm.rest import FlowRESTMixin
+
+        class Views(FlowRESTMixin, ModelViewSet):
+            queryset = Report.objects.all()
+            flow_state = PlainFlow.state
+
+        view = Views()
+        view.request = self.request
+        view.kwargs = {"pk": self.report.pk}
+        data = view.transitions(self.request).data
+        self.assertEqual(
+            JSONRenderer().render(data), b'{"current_state":"new","transitions":[]}'
+        )
+
+
+class PersistentIntegrationTests(TestCase):
+    setUp = SyncIntegrationTests.setUp
+
+    @skipUnless(
+        find_spec("viewflow") and find_spec("viewflow.urls"), "requires django-viewflow"
+    )
+    def test_admin(self):
+        from django_fsm.admin import FlowAdminMixin
+
+        class Admin(DurableActions, FlowAdminMixin, ModelAdmin):
+            pass
+
+        admin = Admin(Report, AdminSite())
+        with self.assertRaises(PermissionDenied):
+            admin.transition_view(self.request, str(self.report.pk), "publish")
+        context = {}
+        with patch.object(ModelAdmin, "render_change_form"):
+            admin.render_change_form(
+                self.request, context, change=True, obj=self.report
+            )
+        self.assertEqual(context["transitions"], [])
+
+    @skipUnless(
+        find_spec("viewflow") and find_spec("viewflow.urls"), "requires django-viewflow"
+    )
+    def test_admin_create_writes_current_state_back(self):
+        from django_fsm.admin import FlowAdminMixin
+
+        class Admin(DurableActions, FlowAdminMixin, ModelAdmin):
+            pass
+
+        admin = Admin(Report, AdminSite())
+        with patch.object(ModelAdmin, "save_model") as save:
+            admin.save_model(self.request, self.report, None, change=False)
+        save.assert_called_once()
+
+    @skipUnless(
+        find_spec("viewflow") and find_spec("viewflow.urls"), "requires django-viewflow"
+    )
+    def test_viewflow(self):
+        from viewflow.urls import DetailViewMixin, ModelViewset
+        from django_fsm.viewset import FlowViewsMixin
+
+        class Views(DurableActions, FlowViewsMixin, DetailViewMixin, ModelViewset):
+            model = Report
+
+        views = Views()
+        view = Views.transition_view_class.as_view(model=Report, viewset=views)
+        with self.assertRaises(PermissionDenied):
+            view(self.request, pk=str(self.report.pk), slug="publish")
+        self.assertEqual(
+            views.get_detail_page_object_actions(self.request, self.report), ()
+        )
+
+    @skipUnless(
+        find_spec("drf_spectacular") and find_spec("rest_framework"),
+        "requires rest extra",
+    )
+    def test_rest(self):
+        from rest_framework.exceptions import PermissionDenied as Denied
+        from rest_framework.viewsets import ModelViewSet
+        from django_fsm.rest import FlowRESTMixin
+
+        class Views(DurableActions, FlowRESTMixin, ModelViewSet):
+            queryset = Report.objects.all()
+
+        view = Views()
+        view.request = self.request
+        view.kwargs = {"pk": self.report.pk, "slug": "publish"}
+        with self.assertRaises(Denied):
+            view.transition(self.request, **view.kwargs)
+        self.assertEqual(view.transitions(self.request).data["transitions"], [])

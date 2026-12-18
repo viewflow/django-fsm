@@ -38,7 +38,12 @@ setuptools.setup(
         "django": ["Django>=5.2"],
         "graphviz": ["graphviz>=0.20"],
         "rest": ["Django>=5.2", "djangorestframework>=3.11", "drf-spectacular>=0.26.2"],
-        "test": ["Django>=5.2", "django-guardian>=2.4", "graphviz>=0.20"],
+        "test": [
+            "Django>=5.2",
+            "django-guardian>=2.4",
+            "graphviz>=0.20",
+            "hypothesis>=6.100",
+        ],
         "typing": ["Django>=5.2", "mypy>=1.11", "pyright>=1.1.390", "django-stubs>=5.2"],
         "all": [
             "Django>=5.2",

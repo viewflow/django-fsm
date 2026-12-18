@@ -1,6 +1,15 @@
 Changelog
 =========
 
+Unreleased
+~~~~~~~~~~
+
+- Enable durable synchronous transitions with ``State(..., persistent=True)``.
+  Use a getter for ``StateData`` and a setter for conditional writes.
+  Retry or reconcile interrupted operations after checking the outcome.
+- Include runnable SQLite and Django marketplace examples in the source
+  distribution.
+
 django-fsm 5.1.2 2026-12-18
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -111,14 +120,14 @@ django-fsm 2.8.1 2022-08-15
 
 
 django-fsm 2.8.0 2021-11-05
-~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - Fix get_available_FIELD_transition on django>=3.2
 - Fix refresh_from_db for ConcurrentTransitionMixin
 
 
 django-fsm 2.7.1 2020-10-13
-~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - Fix warnings on Django 3.1+
 

@@ -4,6 +4,8 @@ from .base import (
     GET_STATE,
     InvalidTargetState,
     NoTransition,
+    RecoveryRequired,
+    RecoveryConflict,
     RETURN_VALUE,
     State,
     Transition,
@@ -14,6 +16,7 @@ from .base import (
     can_proceed,
     has_transition_perm,
 )
+from .persistence import StateData
 from .chart import chart
 from .this_object import this
 
@@ -38,9 +41,12 @@ except ImportError:
 __all__: tuple[str, ...] = (
     "TransitionNotAllowed",
     "NoTransition",
+    "RecoveryRequired",
+    "RecoveryConflict",
     "TransitionConditionsUnmet",
     "InvalidTargetState",
     "State",
+    "StateData",
     "this",
     "chart",
     "Transition",
@@ -53,7 +59,8 @@ __all__: tuple[str, ...] = (
 )
 
 if _DJANGO_AVAILABLE:
-    __all__ += (
+    # The public Django symbols depend on the optional runtime installation.
+    __all__ += (  # pyright: ignore[reportUnsupportedDunderAll]
         "FSMField",
         "FSMFieldMixin",
         "FSMIntegerField",

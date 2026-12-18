@@ -16,6 +16,7 @@ class PackageTests(SimpleTestCase):
     def test_star_import_without_django_exports_only_core_api(self):
         code = """
 import sys
+from enum import Enum
 from importlib.abc import MetaPathFinder
 
 class WithoutDjango(MetaPathFinder):
@@ -34,14 +35,17 @@ assert 'chart' in namespace
 assert 'can_proceed' in namespace
 assert 'has_transition_perm' in namespace
 assert set(django_fsm.__all__) == set(namespace) - {'__builtins__'}
+class Status(Enum):
+    NEW = "new"
+    DONE = "done"
 class Flow:
-    state = namespace['State'](None, default='new')
-    @state.transition('new', 'done')
+    state = namespace['State'](Status, default=Status.NEW)
+    @state.transition(Status.NEW, Status.DONE)
     def finish(self):
         pass
 flow = Flow()
 flow.finish()
-assert flow.state == 'done'
+assert flow.state is Status.DONE
 try:
     exec('from django_fsm import FSMField', {})
 except ImportError as exc:
@@ -81,17 +85,21 @@ else:
     def test_core_import_and_execution_need_no_settings_or_viewflow(self):
         code = """
 import sys
+from enum import Enum
 import django_fsm as fsm
+class Status(Enum):
+    NEW = "new"
+    DONE = "done"
 class Flow:
-    state = fsm.State(None, default='new')
-    @state.transition('new', 'done', conditions=[fsm.this.ready])
+    state = fsm.State(Status, default=Status.NEW)
+    @state.transition(Status.NEW, Status.DONE, conditions=[fsm.this.ready])
     def finish(self):
         pass
     def ready(self):
         return True
 flow = Flow()
 flow.finish()
-assert flow.state == 'done'
+assert flow.state is Status.DONE
 assert not any(name.split('.')[0] in {'viewflow', 'rest_framework', 'drf_spectacular'} for name in sys.modules)
 """
         result = subprocess.run(

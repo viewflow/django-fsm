@@ -2,7 +2,7 @@ import asyncio
 from contextlib import closing
 import unittest
 from enum import Enum
-from functools import wraps
+from functools import partial, wraps
 from unittest.mock import Mock
 import django_fsm as fsm
 
@@ -34,6 +34,23 @@ class Review:
 
 
 class StandaloneFSMTest(unittest.TestCase):
+    def test_transition_with_partial(self):
+        def record(events, instance):
+            events.append(instance)
+
+        events = []
+
+        class Flow:
+            state = fsm.State(ReviewState, default=ReviewState.DRAFT)
+            publish = state.transition(
+                source=ReviewState.DRAFT, target=ReviewState.PUBLISHED
+            )(partial(record, events))
+
+        flow = Flow()
+        flow.publish()
+        self.assertEqual(events, [flow])
+        self.assertEqual(flow.state, ReviewState.PUBLISHED)
+
     def test_state_flow(self):
         review = Review()
         self.assertEqual(review.state, ReviewState.DRAFT)
@@ -109,6 +126,12 @@ class StandaloneFSMTest(unittest.TestCase):
         self.assertNotIn("ReviewState", dot)
 
 
+class TaskStatus(str, Enum):
+    NEW = "new"
+    RUNNING = "running"
+    DONE = "done"
+
+
 class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
     async def test_wrapped_async_transition_is_lazy_and_retryable(self):
         calls = []
@@ -163,9 +186,9 @@ class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
         calls = []
 
         class Base:
-            state = fsm.State(str, default="new")
+            state = fsm.State(TaskStatus, default=TaskStatus.NEW)
 
-            @state.transition(source="new", target="done")
+            @state.transition(source=TaskStatus.NEW, target=TaskStatus.DONE)
             async def finish(self):
                 calls.append(("base", self.state))
                 return 42
@@ -215,9 +238,9 @@ class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
                 calls = []
 
                 class Flow:
-                    state = fsm.State(str, default="new")
+                    state = fsm.State(TaskStatus, default=TaskStatus.NEW)
 
-                    @state.transition(source="new", target="done")
+                    @state.transition(source=TaskStatus.NEW, target=TaskStatus.DONE)
                     async def finish(self):
                         calls.append("body")
                         return 7
@@ -263,7 +286,7 @@ class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
         user = object()
 
         class Flow:
-            state = fsm.State(str, default="new")
+            state = fsm.State(TaskStatus, default=TaskStatus.NEW)
             ready = False
 
             def first(self):
@@ -283,8 +306,8 @@ class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
                 return False
 
             @state.transition(
-                source="new",
-                target="done",
+                source=TaskStatus.NEW,
+                target=TaskStatus.DONE,
                 conditions=[first, fsm.this.second, last],
                 permission=fsm.this.allowed,
             )
@@ -322,9 +345,9 @@ class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
         calls = []
 
         class Flow:
-            state = fsm.State(str, default="new")
+            state = fsm.State(TaskStatus, default=TaskStatus.NEW)
 
-            @state.transition(source="new", target="done")
+            @state.transition(source=TaskStatus.NEW, target=TaskStatus.DONE)
             async def finish(self):
                 entered.set()
                 await release.wait()
@@ -352,23 +375,70 @@ class AsyncStandaloneTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ac7_ac8_sync_result_and_same_task_nesting(self):
         class Flow:
-            state = fsm.State(str, default="new")
+            state = fsm.State(TaskStatus, default=TaskStatus.NEW)
 
-            @state.transition(source="new", target="running")
+            @state.transition(source=TaskStatus.NEW, target=TaskStatus.RUNNING)
             async def run(self):
                 return await self.finish()
 
-            @state.transition(source="running", target="done")
+            @state.transition(source=TaskStatus.RUNNING, target=TaskStatus.DONE)
             async def finish(self):
                 return self.inspect()
 
-            @state.transition(source="done")
+            @state.transition(source=TaskStatus.DONE)
             def inspect(self):
                 return self.state
 
         flow = Flow()
         self.assertEqual(await flow.run(), "done")
         self.assertEqual(flow.inspect(), "done")
+
+
+
+class TransitionKeywordNames(unittest.TestCase):
+    """Caller keyword arguments may reuse the success hook's parameter names."""
+
+    NAMES = ("source", "target", "descriptor", "instance")
+
+    def test_without_hook(self):
+        class Flow:
+            state = fsm.State(None, default="new")
+
+            @state.transition(source="new", target="done")
+            def go(self, **kwargs):
+                return kwargs
+
+        for name in self.NAMES:
+            with self.subTest(name=name):
+                flow = Flow()
+                self.assertEqual(flow.go(**{name: "x"}), {name: "x"})
+                self.assertEqual(flow.state, "done")
+
+    def test_hook_receives_them(self):
+        seen = []
+
+        class Flow:
+            state = fsm.State(None, default="new")
+
+            @state.transition(source="new", target="done")
+            def go(self, **kwargs):
+                pass
+
+            @state.on_success()
+            def changed(self, method, source, target, /, **kwargs):
+                seen.append((source, target, kwargs))
+
+        Flow().go(source="tok_visa", target="iban", descriptor="STATEMENT")
+        self.assertEqual(
+            seen,
+            [
+                (
+                    "new",
+                    "done",
+                    {"source": "tok_visa", "target": "iban", "descriptor": "STATEMENT"},
+                )
+            ],
+        )
 
 
 if __name__ == "__main__":

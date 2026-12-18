@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 from typing import Any, Dict, Mapping, Iterable, List, Optional, Tuple, Type, TypeVar
+
+from .persistence import Attempt, Persistence
 from .this_object import ThisObject
 from .utils import DEFAULT, MARKER
 from .typing import (
@@ -31,12 +33,30 @@ async def _await_if_needed(value: Any) -> Any:
     return await value if inspect.isawaitable(value) else value
 
 
+def _is_async_or_generator(func: Any) -> bool:
+    """A call that returns before running the body: awaitable or generator."""
+    func = inspect.unwrap(func)
+    return (
+        inspect.iscoroutinefunction(func)
+        or inspect.isasyncgenfunction(func)
+        or inspect.isgeneratorfunction(func)
+    )
+
+
+def _reject_generator(value: Any) -> Any:
+    """A generator returns before running its body, and is always true."""
+    if inspect.isgenerator(value) or inspect.isasyncgen(value):
+        raise TypeError("Unexpected generator. Use a plain function.")
+    return value
+
+
 def _require_sync(value: Any, advice: str) -> Any:
+    """The single run-time check of a hook, condition or transition result."""
     if inspect.isawaitable(value):
         if inspect.iscoroutine(value):
             value.close()
         raise TypeError(f"Unexpected awaitable. Use {advice}.")
-    return value
+    return _reject_generator(value)
 
 
 class TransitionNotAllowed(Exception):
@@ -46,6 +66,14 @@ class TransitionNotAllowed(Exception):
     Catch this to handle any transition failure, or catch a subclass to
     distinguish why the transition was refused.
     """
+
+
+class RecoveryRequired(TransitionNotAllowed):
+    """An interrupted provider call needs an explicit recovery decision."""
+
+
+class RecoveryConflict(TransitionNotAllowed):
+    """The operation cannot be recovered from the supplied identity or state."""
 
 
 class NoTransition(TransitionNotAllowed):
@@ -178,7 +206,10 @@ class Transition:
         the first falsy result, same as :meth:`conditions_met`.
         """
         for condition in self._conditions(instance):
-            result = _require_sync(condition(instance), "acan_proceed()")
+            result = _require_sync(
+                condition(instance),
+                "a synchronous condition, or acan_proceed() on an ordinary State",
+            )
             if not result:
                 return condition, result
         return None
@@ -187,7 +218,7 @@ class Transition:
         self, instance: object
     ) -> Optional[Tuple[Condition, Any]]:
         for condition in self._conditions(instance):
-            result = await _await_if_needed(condition(instance))
+            result = _reject_generator(await _await_if_needed(condition(instance)))
             if not result:
                 return condition, result
         return None
@@ -213,24 +244,28 @@ class Transition:
         target = self.target
         if isinstance(target, State.GET_STATE):
             resolved = _require_sync(
-                target.func(instance, *args, **kwargs), "an async transition"
+                target.func(instance, *args, **kwargs),
+                "a synchronous resolver or an async transition on an ordinary State",
             )
-            self._check_allowed(resolved, target.states)
-            return resolved
+            return self._check_allowed(resolved, target.states)
         return target
 
     def resolve_return_value_target(self, result: Any) -> StateValue:
         """Resolve a ``State.RETURN_VALUE`` target from the method's return value."""
         target = self.target
         assert isinstance(target, State.RETURN_VALUE)
-        self._check_allowed(result, target.allowed_states)
-        return result
+        return self._check_allowed(result, target.allowed_states)
 
     def _check_allowed(
         self, value: StateValue, allowed_states: Iterable[StateValue]
-    ) -> None:
-        if allowed_states and value not in allowed_states:
-            raise InvalidTargetState(self, value, allowed_states)
+    ) -> StateValue:
+        """Return the declared state equal to value, so text becomes the enum member."""
+        if not allowed_states:
+            return value
+        for state in allowed_states:
+            if state == value:
+                return state
+        raise InvalidTargetState(self, value, allowed_states)
 
     def declared_targets(self) -> List[StateValue]:
         """Concrete states this transition can be known to lead to ahead of a call.
@@ -349,10 +384,13 @@ class TransitionBoundMethod:
         def apply_target(self, target: StateValue) -> None:
             self.target_state = target
             if target is not DEFAULT:
-                self.parent._state.set(self.parent._instance, target)
+                self.parent._state._assign(self.parent._instance, target)
 
         def begin(self) -> None:
             self.lookup()
+            self.prepare()
+
+        def prepare(self) -> None:
             self.check(self.transition.get_unmet_condition(self.parent._instance))
             self.before_transition()
             if isinstance(self.transition.target, State.RETURN_VALUE):
@@ -380,8 +418,9 @@ class TransitionBoundMethod:
                     resolved = await _await_if_needed(
                         target.func(instance, *self.caller_args, **self.caller_kwargs)
                     )
-                    self.transition._check_allowed(resolved, target.states)
-                    self.apply_target(resolved)
+                    self.apply_target(
+                        self.transition._check_allowed(resolved, target.states)
+                    )
                 elif not isinstance(target, State.RETURN_VALUE):
                     self.apply_target(target)
 
@@ -415,15 +454,20 @@ class TransitionBoundMethod:
             self.restore()
 
         def restore(self) -> None:
-            self.parent._state.set(self.parent._instance, self.initial_state)
+            self.parent._state._assign(self.parent._instance, self.initial_state)
 
         def after_transition(self) -> None:
             """Dispatch post-transition callbacks after a successful commit."""
 
         def finish(self, result: Any) -> Any:
+            self.resolve_result(result)
+            return self.notify_success()
+
+        def resolve_result(self, result: Any) -> None:
             if isinstance(self.transition.target, State.RETURN_VALUE):
                 self.apply_target(self.transition.resolve_return_value_target(result))
 
+        def notify_success(self) -> Any:
             return self.parent._state.transition_succeed(
                 self.parent._instance,
                 self.parent,
@@ -448,8 +492,18 @@ class TransitionBoundMethod:
         """Call the unwrapped class method."""
         return self._func(self._instance, *args, **kwargs)
 
-    def _current_transition(self) -> Optional[Transition]:
+    def _declared_transition(self) -> Optional[Transition]:
+        """The transition declared for the current state, available or not."""
         return self._descriptor.get_transition(self._state.get(self._instance))
+
+    def _current_transition(self) -> Optional[Transition]:
+        persistence = self._state._persistence
+        if persistence:
+            value, unfinished = persistence.inspect(self._instance)
+            if unfinished is not None:
+                return None
+            return self._descriptor.get_transition(value)
+        return self._declared_transition()
 
     def can_proceed(self, check_conditions: bool = True) -> bool:
         """Check is transition available."""
@@ -461,7 +515,9 @@ class TransitionBoundMethod:
         return False
 
     def has_perm(self, user: UserModel) -> bool:
-        transition = self._current_transition()
+        # Permission is independent of an active operation: operators check it
+        # before recovery. can_proceed() reports availability.
+        transition = self._declared_transition()
         if transition:
             return transition.has_perm(self._instance, user)
         return False
@@ -469,7 +525,7 @@ class TransitionBoundMethod:
     @property
     def label(self) -> str:
         """Transition human-readable label."""
-        transition = self._current_transition()
+        transition = self._declared_transition()
         if transition:
             return transition.label
         else:
@@ -485,6 +541,11 @@ class TransitionBoundMethod:
         if hasattr(func, "__wrapped__"):
             func = inspect.unwrap(func, stop=inspect.iscoroutinefunction)
         return inspect.iscoroutinefunction(func)
+
+    @property
+    def is_persistent(self) -> bool:
+        """Whether this transition belongs to a State with persistent=True."""
+        return self._state._persistence is not None
 
     async def _acall(self, *args: Any, **kwargs: Any) -> Any:
         # Identity matters even for equal model instances. Only the outermost
@@ -505,6 +566,8 @@ class TransitionBoundMethod:
             del owners[key]
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if self._state._persistence:
+            return self._state._persistence.run(self, args, kwargs)
         if self.is_async:
             return self._acall(*args, **kwargs)
         owner = self._state._owners.get(id(self._instance))
@@ -526,6 +589,36 @@ class TransitionBoundMethod:
         return self._descriptor.get_transitions()
 
 
+class _PersistentMethod(TransitionBoundMethod):
+    """Only bound methods on a persistent state expose effect operations."""
+
+    def _run(self, attempt: Attempt, args: Any = (), kwargs: Any = None) -> Any:
+        persistence = self._state._persistence
+        assert persistence is not None
+        return persistence.run(self, args, kwargs or {}, attempt)
+
+    def retry(self, key: str, /, *args: Any, **kwargs: Any) -> Any:
+        """Repeat an authorized request using its active key."""
+        return self._run(Attempt(key), args, kwargs)
+
+    def reconcile(
+        self,
+        key: str,
+        target: StateValue = DEFAULT,
+        *,
+        via: TransitionBoundMethod | None = None,
+    ) -> None:
+        """Commit a verified outcome or run a local alternative transition."""
+        self._run(Attempt(key, reconcile=True, target=target, via=via))
+
+    @property
+    def key(self) -> str:
+        """Claim one operation on first access, before sending its request."""
+        persistence = self._state._persistence
+        assert persistence is not None
+        return persistence.key(self)
+
+
 class TransitionDescriptor:
     """Base transition definition descriptor."""
 
@@ -540,7 +633,10 @@ class TransitionDescriptor:
         self, instance: object, owner: Optional[Type[object]] = None
     ) -> TransitionMethod | TransitionBoundMethod:
         if instance is not None:
-            return TransitionBoundMethod(self._state, self._func, self, instance)
+            bound = (
+                _PersistentMethod if self._state._persistence else TransitionBoundMethod
+            )
+            return bound(self._state, self._func, self, instance)
         else:
             assert owner is not None  # make mypy happy
             return TransitionMethod(self._state, self._func, self, owner)
@@ -574,7 +670,10 @@ class SuperTransitionDescriptor:
         self, instance: object, owner: Optional[Type[object]] = None
     ) -> TransitionBoundMethod | TransitionMethod:
         if instance is not None:
-            return TransitionBoundMethod(
+            bound = (
+                _PersistentMethod if self._state._persistence else TransitionBoundMethod
+            )
+            return bound(
                 self._state,
                 self._func,
                 self.get_descriptor(instance.__class__),
@@ -641,9 +740,13 @@ class StateDescriptor:
         ]
 
     def get_available_transitions(self, flow, state: State, user):
+        unfinished = None
+        if self._state._persistence:
+            _, unfinished = self._state._persistence.inspect(flow)
         return [
             transition
             for transition in self.get_outgoing_transitions(state)
+            if unfinished is None
             if transition.conditions_met(flow)
             if transition.has_perm(flow, user)
         ]
@@ -654,8 +757,11 @@ class State:
 
     ANY = MARKER("ANY")
 
-    def __init__(self, states: Any, default: StateValue = None):
+    def __init__(
+        self, states: Any, default: StateValue = None, *, persistent: bool = False
+    ):
         self._owners: Dict[int, Optional[asyncio.Task]] = {}
+        self._persistence = Persistence(self) if persistent else None
         self._default = default
         self._setter = None
         self._getter = None
@@ -676,6 +782,8 @@ class State:
 
     def get(self, instance: object) -> Any:
         """Get the state from the underline class instance."""
+        if self._persistence:
+            return self._persistence.inspect(instance)[0]
         if self._getter:
             value = _require_sync(self._getter(instance), "a synchronous state getter")
             if self._default is not None:
@@ -686,10 +794,48 @@ class State:
 
     def set(self, instance: object, value: StateValue) -> None:
         """Get the state of the underline class instance."""
+        if self._persistence:
+            # Only transitions change it. Writing the current value back is
+            # allowed, as admin does on creation.
+            current, unfinished = self._persistence.inspect(instance)
+            if unfinished is not None:
+                raise RecoveryRequired(
+                    f"Resolve the active operation {unfinished.transition} first"
+                )
+            if value != current:
+                raise TransitionNotAllowed(
+                    "Change a persistent state through a transition"
+                )
+            return
         if self._setter:
             _require_sync(self._setter(instance, value), "a synchronous state setter")
         else:
             setattr(instance, self.propname, value)
+
+    def _assign(self, instance: object, value: StateValue) -> None:
+        """Apply a transition target or restore the source."""
+        if not self._persistence:
+            self.set(instance, value)
+            return
+        execution = self._persistence.current(instance)
+        if execution is None:
+            raise RuntimeError("A persistent state changes only inside a transition")
+        execution.value = value
+
+    def _check_sync(self, func: Any, role: str) -> None:
+        # A generator or coroutine function returns without running its body,
+        # so the target would be committed without the operation.
+        if self._persistence and _is_async_or_generator(func):
+            raise TypeError(f"StateData requires a synchronous {role}")
+
+    def _check_transition_hooks(self, conditions: Any, target: Any) -> None:
+        if not self._persistence:
+            return
+        for condition in conditions or ():
+            if not isinstance(condition, ThisObject):
+                self._check_sync(condition, "condition")
+        if isinstance(target, State.GET_STATE):
+            self._check_sync(target.func, "target resolver")
 
     def transition_succeed(
         self,
@@ -697,8 +843,11 @@ class State:
         descriptor: TransitionBoundMethod,
         source: State,
         target: State,
+        /,
         **kwargs: Any,
     ) -> Any:
+        # Positional-only: caller keyword arguments such as source= or
+        # target= must not collide after the state is already committed.
         if self._on_success:
             return self._on_success(instance, descriptor, source, target, **kwargs)
         return None
@@ -724,10 +873,18 @@ class State:
                 " argument entirely for a transition that doesn't change state."
             )
 
+        if conditions is not None:
+            # Check and keep the same conditions, even if given as an iterator.
+            conditions = list(conditions)
+        self._check_transition_hooks(conditions, target)
+
         def _wrapper(func: Any) -> Any:
             if isinstance(func, TransitionDescriptor):
+                if func._state is not self:
+                    raise ValueError("Stacked transitions must use the same State")
                 descriptor = func
             else:
+                self._check_sync(func, "transition")
                 descriptor = TransitionDescriptor(self, func)
 
             source_list = source
@@ -752,12 +909,16 @@ class State:
 
     def super(self) -> Any:
         def _wrapper(func: Any) -> Any:
+            self._check_sync(func, "transition")
             return SuperTransitionDescriptor(self, func)
 
         return _wrapper
 
     def setter(self) -> Any:
+        """Register a scalar setter or a persistent (previous, current, transition) setter."""
+
         def _wrapper(func: Any) -> Any:
+            self._check_sync(func, "setter")
             self._setter = func
             return func
 
@@ -765,6 +926,7 @@ class State:
 
     def getter(self) -> Any:
         def _wrapper(func: Any) -> Any:
+            self._check_sync(func, "getter")
             self._getter = func
             return func
 
@@ -772,6 +934,8 @@ class State:
 
     def on_success(self) -> Any:
         def _wrapper(func: Any) -> Any:
+            # The hook runs after the commit. Reject it before any operation.
+            self._check_sync(func, "success hook")
             self._on_success = func
             return func
 

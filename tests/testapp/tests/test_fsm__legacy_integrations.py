@@ -286,10 +286,14 @@ class TestTransitionSignals(TestCase):
         self.assertEqual(len(self.events), 2)
 
     def test_plain_state_does_not_emit_model_signals(self):
-        class Flow:
-            status = State(states=None, default="new")
+        class Status(models.TextChoices):
+            NEW = "new"
+            DONE = "done"
 
-            @status.transition(source="new", target="done")
+        class Flow:
+            status = State(Status, default=Status.NEW)
+
+            @status.transition(source=Status.NEW, target=Status.DONE)
             def finish(self):
                 pass
 

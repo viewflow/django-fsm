@@ -288,7 +288,10 @@ class TestDjangoFsmCompatDecorator(TestCase):
         self.assertEqual(job.status, "done")
 
     def test_native_state_api_still_rejects_none_target(self):
-        state = State(states=None)
+        class Status(models.TextChoices):
+            NEW = "new"
+
+        state = State(Status, default=Status.NEW)
         with self.assertRaises(ValueError):
             state.transition(source=State.ANY, target=None)
 
