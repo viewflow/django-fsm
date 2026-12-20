@@ -4,7 +4,9 @@ Order approval with delayed replies
 Read models.py for independent checks and the order approval condition.
 In demo.py the fraud response is delayed. Inventory and order details can
 finish independently. Approval stays unavailable until the worker verifies
-the missing response.
+the missing response. The condition checks availability for the caller.
+The guard repeats the same check inside the approval update in case a
+required row disappeared in the meantime.
 
 The tests exercise a duplicate reply, a failed inventory check and a missing
 check. The demo uses a sequential worker to make the order of events visible.

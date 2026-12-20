@@ -9,11 +9,27 @@ class OrderReview(models.Model):
     state = FSMField(default="pending", durable=True)
     required = {"fraud", "inventory", "details"}
 
-    def all_passed(self):
-        passed = self.checks.filter(state="passed").values_list("service", flat=True)
-        return set(passed) == self.required
+    def passing_review(self):
+        # Each required service has at most one row for this review.
+        return (
+            self.checks.filter(service__in=self.required, state="passed")
+            .values("review_id")
+            .annotate(passed=models.Count("pk"))
+            .filter(passed=len(self.required))
+        )
 
-    @state.transition(source="pending", target="approved", conditions=[all_passed])
+    def all_passed(self):
+        return self.passing_review().exists()
+
+    def still_passed(self):
+        return models.Exists(self.passing_review())
+
+    @state.transition(
+        source="pending",
+        target="approved",
+        conditions=[all_passed],
+        guards=[still_passed],
+    )
     def approve(self):
         pass
 

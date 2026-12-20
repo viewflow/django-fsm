@@ -1,4 +1,6 @@
-from django_fsm import RecoveryConflict, TransitionConditionsUnmet
+from unittest.mock import patch
+
+from django_fsm import ConcurrentTransition, RecoveryConflict, TransitionConditionsUnmet
 from tests.example_support import ExampleTestCase
 from .demo import confirm, run_checks, start_review
 
@@ -37,3 +39,19 @@ class ValidationTests(ExampleTestCase):
         review.checks.get(service="details").delete()
         run_checks(review)
         self.assertFalse(review.approve.can_proceed())
+
+    def test_check_disappears_after_condition(self):
+        review = start_review()
+        run_checks(review)
+        passed = review.passing_review()
+
+        def queries():
+            yield passed  # Condition
+            review.checks.get(service="details").delete()
+            yield passed  # Guard
+
+        with patch.object(review, "passing_review", side_effect=queries()):
+            with self.assertRaises(ConcurrentTransition):
+                review.approve()
+        review.refresh_from_db()
+        self.assertEqual(review.state, "pending")
