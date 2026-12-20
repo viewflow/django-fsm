@@ -128,6 +128,57 @@ class PersistentFieldTests(TransactionTestCase):
         self.assertEqual(Payment.objects.get().state, "paid")
         p.ship()  # Its full-row comparison must see the committed receipt.
 
+    def test_json_number_to_boolean_is_a_change(self):
+        p = Payment.objects.create(notes={"flags": [0], "tag": "ok"})
+        p.notes["flags"][0] = False
+        provider = Mock()
+        with self.assertRaises(ConcurrentTransition):
+            p.charge(provider)
+        provider.assert_not_called()
+
+        p.notes = {"tag": "ok", "flags": [0]}  # A different key order is equivalent.
+
+        def charge(amount, key):
+            p.notes["flags"][0] = False
+            return "receipt"
+
+        p.charge(charge)
+        p.refresh_from_db()
+        self.assertIs(p.notes["flags"][0], False)
+
+    def test_json_result_does_not_lose_a_type_change(self):
+        p = Payment.objects.create(notes={"send": 0})
+
+        def charge(amount, key):
+            p.notes["send"] = False
+            return "receipt"
+
+        p.charge(charge)
+        p.refresh_from_db()
+        self.assertIs(p.notes["send"], False)
+
+    def test_ordinary_save_rollback_preserves_committed_snapshot(self):
+        p = self.payment
+        original = p.amount
+        with transaction.atomic():
+            p.amount = 50
+            p.save(update_fields=["amount"])
+            transaction.set_rollback(True)
+        p.amount = original
+        p.ship()
+        self.assertEqual(Payment.objects.get().shipping, "sent")
+
+    def test_snapshot_captures_saved_value_before_commit(self):
+        p = self.payment
+        with transaction.atomic():
+            p.notes["x"] = 1
+            p.save(update_fields=["notes"])
+            p.notes["x"] = 2
+        with self.assertRaises(ConcurrentTransition):
+            p.ship()
+        p.notes["x"] = 1
+        p.ship()
+
     def test_json_null_and_sql_null(self):
         json_null = (
             models.JSONNull()

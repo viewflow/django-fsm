@@ -622,9 +622,10 @@ class FSMKeyField(FSMFieldMixin, models.ForeignKey):
 # Storage for persistent FSMField transitions
 
 
-def _snapshot(sender, instance, update_fields=None, **kwargs):
+def _snapshot(sender, instance, update_fields=None, using=None, **kwargs):
     """Remember loaded values, never alias an in-place edit to a JSON field."""
     original = instance.__dict__.setdefault("_fsm_original", {})
+    values = {}
     for field in sender._meta.local_concrete_fields:
         name = field.attname
         if name in instance.__dict__ and (
@@ -632,7 +633,14 @@ def _snapshot(sender, instance, update_fields=None, **kwargs):
             or name in update_fields
             or field.name in update_fields
         ):
-            original[name] = deepcopy(instance.__dict__[name])
+            values[name] = deepcopy(instance.__dict__[name])
+
+    # Only post_save supplies a database alias. Capture values at save time,
+    # but discard the pending snapshot if the surrounding transaction rolls back.
+    if using is None:
+        original.update(values)
+    else:
+        transaction.on_commit(partial(original.update, values), using=using)
 
 
 def _protect_save(sender, instance, update_fields, raw, **kwargs):
@@ -762,6 +770,21 @@ def _write_database(obj):
     return using
 
 
+def _same_json(left, right):
+    """Compare nested JSON without treating false as 0 or true as 1."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _same_json(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _same_json(a, b) for a, b in zip(left, right)
+        )
+    return left == right
+
+
 def _store_state(field, obj, previous, current, transition):
     using = _write_database(obj)
     model = type(obj)
@@ -782,10 +805,11 @@ def _store_state(field, obj, previous, current, transition):
         if name not in original or name not in obj.__dict__:
             raise ValueError(f"Load {name} before running a persistent transition")
         value = obj.__dict__[name]
+        is_json = isinstance(model._meta.get_field(name), models.JSONField)
         if original[name] is None:
             # SQL NULL and JSON null both load as Python None.
             match = models.Q(**{name + "__isnull": True})
-            if isinstance(model._meta.get_field(name), models.JSONField):
+            if is_json:
                 json_null = models.JSONNull() if hasattr(models, "JSONNull") else None
                 match |= models.Q(**{name: json_null})
             nulls &= match
@@ -795,7 +819,10 @@ def _store_state(field, obj, previous, current, transition):
                     f"Reload {name} before running a persistent transition"
                 )
             expected[name] = original[name]
-        if value != original[name]:
+        unchanged = (
+            _same_json(value, original[name]) if is_json else value == original[name]
+        )
+        if not unchanged:
             if name not in results or current.key is not None:
                 raise ConcurrentTransition(f"Input {name} changed")
             if hasattr(value, "resolve_expression"):
