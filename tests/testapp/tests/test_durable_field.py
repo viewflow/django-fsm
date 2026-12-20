@@ -9,9 +9,12 @@ from django.test.utils import isolate_apps
 
 from django_fsm import (
     ConcurrentTransition,
+    ConcurrentTransitionMixin,
     FSMField,
+    FSMModelMixin,
     RecoveryConflict,
     RecoveryRequired,
+    TransitionNotAllowed,
     this,
     transition,
 )
@@ -94,6 +97,98 @@ class Payment(Payable):
 class Invoice(models.Model):
     payment = models.ForeignKey(Payment, on_delete=models.CASCADE)
     receipt = models.CharField(max_length=100)
+
+
+class Article(ConcurrentTransitionMixin, FSMModelMixin, models.Model):
+    class Status(models.TextChoices):
+        DRAFT = "draft"
+        APPROVED = "approved"
+        PUBLISHED = "published"
+
+    id = models.CharField(max_length=30, primary_key=True)
+    state = FSMField(
+        default=Status.DRAFT,
+        choices=Status.choices,
+        durable=True,
+        protected=True,
+        null=True,
+    )
+    notes = models.CharField(max_length=100, default="")
+
+    @state.transition(source=Status.DRAFT, target=Status.APPROVED)
+    def approve(self, then=None):
+        if then:
+            then()
+
+    @state.transition(source=Status.APPROVED, target=Status.PUBLISHED)
+    def publish(self, notify):
+        notify()
+
+
+class DurableModelTests(TransactionTestCase):
+    def test_nested_transition_is_rejected_before_its_body(self):
+        article = Article.objects.create(pk="one")
+        notify = Mock()
+
+        def publish():
+            self.assertFalse(article.publish.can_proceed())
+            article.publish(notify)
+
+        with self.assertRaisesRegex(TransitionNotAllowed, "nest"):
+            article.approve(publish)
+        notify.assert_not_called()
+        self.assertIs(article.state, Article.Status.DRAFT)
+        article.refresh_from_db()
+        self.assertEqual((article.state, article.state_version), ("draft", 0))
+        article.approve()
+        article.publish(notify)
+        notify.assert_called_once_with()
+
+    def test_other_instances_can_transition_independently(self):
+        first = Article.objects.create(pk="one")
+        second = Article.objects.create(pk="two")
+        first.approve(second.approve)
+        self.assertEqual(Article.objects.filter(state="approved").count(), 2)
+
+    def test_partial_save_observes_committed_state(self):
+        winner = Article.objects.create(pk="one")
+        stale = Article.objects.get()
+        winner.approve()
+        winner.notes = "reviewed"
+        winner.save(update_fields=["notes"])
+        with self.assertRaises(ConcurrentTransition):
+            stale.save(update_fields=["notes"])
+        self.assertEqual(Article.objects.get().notes, "reviewed")
+
+    def test_refresh_protected_state_and_concurrency_baseline(self):
+        article = Article.objects.create(pk="one")
+        stale = Article.objects.get()
+        article.approve()
+        stale.refresh_from_db()
+        self.assertIs(stale.state, Article.Status.APPROVED)
+        self.assertEqual(stale.state_version, 1)
+        stale.notes = "reviewed"
+        stale.save(update_fields=["notes"])
+        stale.publish(Mock())
+        self.assertEqual(Article.objects.get().state, "published")
+
+    def test_nullable_and_legacy_states_remain_readable(self):
+        Article.objects.create(pk="one", state=None)
+        self.assertIsNone(Article.objects.get().state)
+        Article.objects.update(state="archived")
+        article = Article.objects.get()
+        self.assertEqual(article.state, "archived")
+        self.assertFalse(article.approve.can_proceed())
+
+    def test_explicit_primary_key_requires_an_insert(self):
+        article = Article(pk="one")
+        with self.assertRaisesRegex(ValueError, "force_insert=True"):
+            article.save()
+        article.save(force_insert=True)
+        article.approve()
+        with self.assertRaisesRegex(ValueError, "force_insert=True"):
+            Article(pk="one").save()
+        self.assertEqual(Article.objects.get().state, "approved")
 
 
 class DurableFieldTests(TransactionTestCase):
@@ -251,7 +346,7 @@ class DurableFieldTests(TransactionTestCase):
             p.charge(provider)
         provider.assert_not_called()
 
-    def test_bulk_created_rows_can_transition_without_reloading(self):
+    def test_bulk_created_rows_use_generated_primary_keys(self):
         payment, stale = Payment.objects.bulk_create([Payment(), Payment()])
         if payment.pk is None:
             self.skipTest("Database does not return bulk-created IDs")
@@ -268,6 +363,22 @@ class DurableFieldTests(TransactionTestCase):
         with self.assertRaises(ConcurrentTransition):
             stale.charge(provider)
         provider.assert_not_called()
+
+    def test_reloading_after_bulk_create_picks_up_edits_before_insert(self):
+        payment = Payment()
+        payment.amount = 250
+        Payment.objects.bulk_create([payment])
+        payment = Payment.objects.get(amount=250)
+        payment.ship()
+        self.assertEqual(payment.shipping, "sent")
+
+    def test_callback_registered_after_save_sees_committed_input(self):
+        payment = self.payment
+        with transaction.atomic():
+            payment.amount = 250
+            payment.save(update_fields=["amount"])
+            transaction.on_commit(payment.ship)
+        self.assertEqual(Payment.objects.get().shipping, "sent")
 
     def test_ready_matches_only_unclaimed_rows_in_requested_state(self):
         p = self.payment
@@ -305,6 +416,17 @@ class DurableFieldTests(TransactionTestCase):
         self.assertEqual((payment.state_key, payment.state_transition), (None, None))
         self.assertEqual((payment.state_version, payment.receipt), (2, "ch_1"))
         self.assertEqual(payment.shipping_version, 0)
+
+    def test_nested_call_on_a_different_field_is_allowed(self):
+        payment = self.payment
+
+        def charge(amount, *, key):
+            payment.ship()
+            return "paid"
+
+        payment.charge(charge)
+        payment.refresh_from_db()
+        self.assertEqual((payment.state, payment.shipping), ("paid", "sent"))
 
     def test_decline_and_independent_fields(self):
         p = self.payment

@@ -105,10 +105,14 @@ class _FSMFieldState(State):
 
     def stored_value(self, instance: Any) -> Any:
         value = DeferredAttribute(self._field).__get__(instance)
-        if self._field.durable and isinstance(self._field.default, models.TextChoices):
-            return type(self._field.default)(value)
         if isinstance(instance, ConcurrentTransitionMixin):
             instance._fsm_initial_states.setdefault(self.propname, value)
+        if self._field.durable and isinstance(self._field.default, models.TextChoices):
+            try:
+                return type(self._field.default)(value)
+            except ValueError:
+                # Existing rows may contain NULL or a retired choice.
+                return value
         return value
 
     def set(self, instance: object, value: StateValue) -> None:
@@ -267,6 +271,22 @@ class _FSMTransitionBoundMethod(TransitionBoundMethod):
 
 
 class _DurableFieldMethod(_DurableMethod):
+    # One conditional update can apply only one transition's guards and hook.
+    def _is_active(self) -> bool:
+        persistence = self._state._persistence
+        assert persistence is not None
+        return persistence.current(self._instance) is not None
+
+    def _current_transition(self) -> Optional[Transition]:
+        return None if self._is_active() else super()._current_transition()
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if self._is_active():
+            raise TransitionNotAllowed(
+                "Cannot nest transitions on the same durable FSMField"
+            )
+        return super().__call__(*args, **kwargs)
+
     class Wrapper(TransitionBoundMethod.Wrapper):
         def lookup(self):
             obj = self.parent._instance
@@ -546,6 +566,11 @@ class FSMFieldMixin(_FieldBase):
 
     def pre_save(self, model_instance: models.Model, add: bool) -> Any:
         if self.durable and not add and hasattr(model_instance, "_fsm_columns"):
+            if model_instance._state.adding:
+                raise ValueError(
+                    "Use objects.create() or save(force_insert=True) to create a "
+                    "durable model with an explicit primary key"
+                )
             raise ValueError("Durable state can only be updated by a transition")
         value = super().pre_save(model_instance, add)
         if self.enforce_initial and add and value != self.get_default():
@@ -847,6 +872,8 @@ def _store_state(field, obj, previous, current, transition):
     def sync_instance():
         obj.__dict__.update(changes)
         original.update(deepcopy(changes))
+        if isinstance(obj, ConcurrentTransitionMixin):
+            obj._update_initial_state((field.attname,))
 
     with transaction.atomic(using=using, durable=True):
         if rows.update(**changes) != 1:
@@ -861,8 +888,13 @@ def _store_state(field, obj, previous, current, transition):
                 )
 
 
+def _skip_refresh(field):
+    # A durable state must refresh together with its version and operation key.
+    return isinstance(field, FSMFieldMixin) and field.protected and not field.durable
+
+
 class FSMModelMixin(_ModelBase):
-    """Refresh non-deferred, unprotected fields by default, as in django-fsm."""
+    """Skip deferred fields and ordinary protected states on a default refresh."""
 
     if TYPE_CHECKING:
 
@@ -882,8 +914,7 @@ class FSMModelMixin(_ModelBase):
             fields = [
                 field.attname
                 for field in self._meta.concrete_fields
-                if field.attname not in deferred
-                and not (isinstance(field, FSMFieldMixin) and field.protected)
+                if field.attname not in deferred and not _skip_refresh(field)
             ]
         if from_queryset is not None:
             kwargs["from_queryset"] = from_queryset
@@ -984,7 +1015,7 @@ class ConcurrentTransitionMixin(_ModelBase):
             refreshed = set(self.__dict__)
             if isinstance(self, FSMModelMixin):
                 refreshed.difference_update(
-                    field.attname for field in self.state_fields if field.protected
+                    field.attname for field in self.state_fields if _skip_refresh(field)
                 )
         else:
             fields = frozenset(fields)

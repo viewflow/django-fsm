@@ -1,6 +1,6 @@
 """Consumer examples checked by both mypy and pyright."""
 
-from typing import Any
+from typing import Any, Callable
 
 from django.db import models
 from django_fsm import (
@@ -139,10 +139,34 @@ async def use_async(job: AsyncJob, user: Any) -> int:
 
 class DurablePayment(models.Model):
     state = FSMField(default=Stage.NEW, durable=True)
+    receipt: Any = models.CharField(max_length=100, default="")
 
-    @state.transition(source=Stage.NEW, target=Stage.DONE)
-    def charge(self) -> None:
-        pass
+    @state.transition(source=Stage.NEW, target=Stage.DONE, results=["receipt"])
+    def charge(self, provider: Callable[[str], str]) -> None:
+        key: str = self.charge.key
+        self.receipt = provider(key)
+
+    @charge.commit
+    def verify_receipt(self) -> None:
+        if not self.receipt:
+            raise ValueError("Missing receipt")
+
+
+def ready_payments() -> models.Q:
+    return DurablePayment.state.ready(Stage.NEW)
+
+
+def recover_payment(
+    payment: DurablePayment,
+    key: str,
+    provider: Callable[[str], str],
+    receipt: str | None,
+) -> None:
+    if receipt is None:
+        payment.charge.retry(key, provider)
+    else:
+        payment.receipt = receipt
+        payment.charge.reconcile(key)
 
 
 class Durable:

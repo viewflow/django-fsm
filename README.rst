@@ -235,8 +235,8 @@ stay async for ``ahas_transition_perm()``.
 On the same instance and ``State``, a transition that claims a key cannot
 run nested transitions before or after the claim. ``reconcile`` commits
 only the declared target and cannot replay nested state changes.
-Local transitions can still nest and commit together, including during
-recovery with ``via``.
+On a standalone ``State``, local transitions can nest and commit together,
+including during recovery with ``via``.
 
 Each durable ``State`` on an object has its own operation key and commits
 independently. If ``charge()`` calls ``ship()`` on a different ``State`` and
@@ -434,6 +434,11 @@ See `Recovering after a crash`_ for the full recovery contract and custom
 storage with ``State``. Durable transitions run synchronously without
 Django transition signals or ``on_error``.
 
+Calling a second transition on the same durable field of the same instance
+raises ``TransitionNotAllowed`` before the nested method runs. Call the
+transitions in sequence so each can apply its own guards and commit hook.
+Use a regular method for shared logic. Separate fields commit independently.
+
 Choosing fields and writing related rows
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -505,10 +510,24 @@ A failed match raises ``ConcurrentTransition``. These checks are separate
 from the ``can_proceed()`` preview. They do not lock a parent across a
 provider request.
 
-Direct state assignment and full saves of existing instances are blocked.
-Use ``save(update_fields=[...])`` for unrelated edits. Bulk updates and raw SQL
-bypass this protection. Reload after conflicts or errors. The adapter supports
-``FSMField`` without proxy states. Use the standalone callbacks for other layouts.
+Saving and reloading models
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- With an explicit primary key, create rows with ``objects.create()`` or
+  ``save(force_insert=True)``. A plain ``save()`` can try to update an existing row.
+- After ``bulk_create()``, reload rows before running transitions. Values such
+  as ``auto_now_add`` timestamps can change during insertion without a
+  ``post_save`` signal.
+- Use ``save(update_fields=[...])`` for unrelated edits. Direct state assignment
+  and full saves of existing instances are blocked. Bulk updates and raw SQL
+  bypass this protection. Reload after conflicts or errors.
+- When reusing an instance in ``transaction.on_commit()``, register the
+  callback after the last ``save()`` so it sees the committed snapshot.
+  Alternatively, reload the row by primary key inside the callback.
+
+Use a concrete model with a single table and a single primary key. Proxy
+models, proxy states and multi-table inheritance are unsupported. For
+other layouts, use ``State`` with custom storage.
 
 Runnable Django examples
 ~~~~~~~~~~~~~~~~~~~~~~~~
