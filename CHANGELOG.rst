@@ -4,11 +4,11 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
-- Add durable Django transitions with ``FSMField(persistent=True)``, conditional
+- Add durable Django transitions with ``FSMField(durable=True)``, conditional
   writes, worker scans, recovery and atomic related writes (#315). Run
   ``makemigrations`` and ``migrate`` when enabling persistence.
 
-- Enable durable synchronous transitions with ``State(..., persistent=True)``.
+- Enable durable synchronous transitions with ``State(..., durable=True)``.
   Use a getter for ``StateData`` and a setter for conditional writes.
   Retry or reconcile interrupted operations after checking the outcome.
 - Include runnable SQLite and Django marketplace examples in the source

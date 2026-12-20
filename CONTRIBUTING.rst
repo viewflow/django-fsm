@@ -58,7 +58,7 @@ environment without it:
     python -m unittest tests.test_standalone
     python -m unittest discover -s tests/durable -t .
 
-Hypothesis compares persistent transitions with a reference model after each
+Hypothesis compares durable transitions with a reference model after each
 step. For each standalone Python version, CI runs up to 200 sequences of
 30 steps and up to 200 two-worker schedules. For a longer local run,
 increase the number of examples.

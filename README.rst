@@ -94,7 +94,7 @@ the request.
         FAILED = 'failed'
 
     class Payment:
-        state = State(PaymentStatus, default=PaymentStatus.PENDING, persistent=True)
+        state = State(PaymentStatus, default=PaymentStatus.PENDING, durable=True)
 
         def __init__(self, store, pk, amount, record, receipt=None):
             self.store, self.pk = store, pk
@@ -119,7 +119,7 @@ the request.
 
 Initialize a new row with ``StateData(PaymentStatus.PENDING)``. When loading
 a row, convert the stored string back with ``PaymentStatus(row.state)``.
-With ``persistent=True``, the setter receives two immutable snapshots and
+With ``durable=True``, the setter receives two immutable snapshots and
 the transition name.
 Ordinary states keep their existing ``setter(self, value)`` signature.
 
@@ -148,11 +148,11 @@ In Django, start the worker in autocommit mode outside request transactions.
 Use ``transaction.atomic(durable=True)`` inside the setter.
 An enclosing transaction can roll back the claim after the provider receives
 the request. The built-in Admin, REST and Viewflow actions hide and reject
-persistent transitions. Have the application schedule work after commit.
+durable transitions. Have the application schedule work after commit.
 
 Custom integrations can inspect a bound transition's ``is_async`` and
-``is_persistent`` flags without loading state. For example,
-``payment.charge.is_persistent`` reflects the state's ``persistent=True``
+``is_durable`` flags without loading state. For example,
+``payment.charge.is_durable`` reflects the state's ``durable=True``
 setting. Use ``can_proceed()`` to check whether the current state and
 conditions allow the transition.
 
@@ -224,8 +224,8 @@ Catch ``RecoveryRequired`` and ``RecoveryConflict`` before their base class
 
 Transition names identify saved operations. Before renaming or removing a
 method, stop new claims and resolve open ones, including those under manual review.
-Persistent transitions are synchronous. Declaring an ``async def`` or
-generator transition on a persistent ``State`` raises ``TypeError``, also
+Durable transitions are synchronous. Declaring an ``async def`` or
+generator transition on a durable ``State`` raises ``TypeError``, also
 behind a ``functools.wraps`` decorator, and so does an ``async def`` or
 generator getter, setter, success hook, condition or ``GET_STATE`` resolver.
 A call that still returns an awaitable or a generator, such as a ``this.*``
@@ -238,7 +238,7 @@ only the declared target and cannot replay nested state changes.
 Local transitions can still nest and commit together, including during
 recovery with ``via``.
 
-Each persistent ``State`` on an object has its own operation key and commits
+Each durable ``State`` on an object has its own operation key and commits
 independently. If ``charge()`` calls ``ship()`` on a different ``State`` and
 then fails, the shipment may already have committed. Retrying ``charge()``
 can start another shipment with a new key if ``ship()`` is still eligible.
@@ -247,11 +247,11 @@ Coordinate these operations in the worker. After a restart, reload the
 order and check both states. For example, start shipping only when payment
 is committed as paid and delivery is still pending with no active key.
 
-Change a persistent state only through transitions. Outside a transition,
+Change a durable state only through transitions. Outside a transition,
 ``State.set`` accepts only the current value and raises ``RecoveryRequired``
 while an operation is active.
-A persistent instance belongs to one thread. Load a separate instance in
-each thread or worker, and let the conditional write coordinate them.
+Load a separate instance in each thread or worker and let the conditional
+write coordinate them.
 While a transition runs, any access from another thread, reads included,
 raises ``RuntimeError``.
 
@@ -276,10 +276,10 @@ confirmed decline survives a crash and a second worker scan.
 Run ``python -S -m tests.durable.payment_flow`` from the checkout to
 see a worker resume after a crash.
 
-See the `SQLite store <https://github.com/viewflow/django-fsm/blob/efda4db05cb0c46c03ca4faa8dbacbc97da1e340/tests/durable/durable_payment.py>`_,
-`recovery decisions <https://github.com/viewflow/django-fsm/blob/efda4db05cb0c46c03ca4faa8dbacbc97da1e340/tests/durable/payment_recovery.py>`_,
-`payment and notification flow <https://github.com/viewflow/django-fsm/blob/efda4db05cb0c46c03ca4faa8dbacbc97da1e340/tests/durable/payment_flow.py>`_ and
-`Django marketplace with manual storage <https://github.com/viewflow/django-fsm/blob/efda4db05cb0c46c03ca4faa8dbacbc97da1e340/tests/marketplace/models.py>`_ for complete examples.
+See the `SQLite store <https://github.com/viewflow/django-fsm/blob/f446220f5be50d140823abfb72ac4bde32f04e2f/tests/durable/durable_payment.py>`_,
+`recovery decisions <https://github.com/viewflow/django-fsm/blob/f446220f5be50d140823abfb72ac4bde32f04e2f/tests/durable/payment_recovery.py>`_,
+`payment and notification flow <https://github.com/viewflow/django-fsm/blob/f446220f5be50d140823abfb72ac4bde32f04e2f/tests/durable/payment_flow.py>`_ and
+`Django marketplace with durable fields <https://github.com/viewflow/django-fsm/blob/f446220f5be50d140823abfb72ac4bde32f04e2f/tests/marketplace/models.py>`_ for complete examples.
 
 Django models
 -------------
@@ -362,7 +362,8 @@ A direct call to ``post.hide()`` skips the permission check. In a view,
 Durable Django transitions
 --------------------------
 
-Set ``persistent=True`` to let a transition save its own state and results.
+Set ``durable=True`` to save transition results with the state and recover
+interrupted operations by key.
 Load the row from the write database in autocommit mode, outside request transactions.
 
 .. code-block:: python
@@ -378,7 +379,7 @@ Load the row from the write database in autocommit mode, outside request transac
             FAILED = "failed"
 
         state = FSMField(choices=Status.choices, default=Status.PENDING,
-                         persistent=True)
+                         durable=True)
         amount = models.PositiveIntegerField()
         receipt = models.CharField(max_length=100, default="")
 
@@ -397,7 +398,7 @@ a runnable example with a simulated bank.
 
 Run ``makemigrations`` and ``migrate``. Existing rows keep their state.
 Django adds ``state_version`` (initially zero), nullable ``state_key`` and
-``state_transition`` columns and an index on state and key. Each persistent
+``state_transition`` columns and an index on state and key. Each durable
 field gets its own prefix. The first read of ``self.charge.key`` commits a
 claim before the request. A successful return commits the receipt and paid
 state together and clears the claim. Do not call ``save()`` afterward.
@@ -430,8 +431,8 @@ After establishing recovery ownership, reload the row. For an interrupted
 - Leave unknown outcomes active. A timeout alone cannot establish failure.
 
 See `Recovering after a crash`_ for the full recovery contract and custom
-storage with ``State``. Persistent transitions are synchronous. They use
-the persistent execution path without Django transition signals or ``on_error``.
+storage with ``State``. Durable transitions run synchronously without
+Django transition signals or ``on_error``.
 
 Choosing fields and writing related rows
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
