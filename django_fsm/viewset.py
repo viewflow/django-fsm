@@ -17,7 +17,8 @@ from viewflow.utils import viewprop, get_object_data
 from viewflow.forms import ModelForm
 
 
-from .base import State, TransitionBoundMethod
+from .base import TransitionBoundMethod
+from .fields import _ModelFlowMixin
 from .views import FSMChartView, FSMDetailModelView, FSMListModelView
 
 
@@ -64,11 +65,14 @@ class ModelTransitionView(UpdateModelView):
         else:
             return super().get_form_class()
 
-    @transaction.atomic
     def form_valid(self, form):
-        self.object = form.save()
-        self.transition()
-        return HttpResponseRedirect(self.get_success_url())
+        if self.transition.is_durable:
+            self.viewset._submit_durable(self.object, form, self.transition, form.save)
+            return HttpResponseRedirect(self.get_success_url())
+        with transaction.atomic():
+            self.object = form.save()
+            self.transition()
+            return HttpResponseRedirect(self.get_success_url())
 
     def get_object(self, *args, **kwargs):
         obj = super().get_object(*args, **kwargs)
@@ -83,9 +87,10 @@ class ModelTransitionView(UpdateModelView):
         ):
             raise SuspiciousOperation
 
+        state = self.viewset.get_flow_state(self.request)
         if (
             self.transition.is_async
-            or self.transition.is_durable
+            or self.transition._state is not state._state
             or not self.transition.has_perm(self.request.user)
         ):
             raise PermissionDenied
@@ -96,27 +101,10 @@ class ModelTransitionView(UpdateModelView):
         return obj
 
 
-class FlowViewsMixin(metaclass=ViewsetMeta):
-    flow_state = None
+class FlowViewsMixin(_ModelFlowMixin, metaclass=ViewsetMeta):
     transition_view_class = ModelTransitionView
     detail_view_class = FSMDetailModelView
     list_view_class = FSMListModelView
-
-    def get_flow_state(self, request) -> State:
-        if self.flow_state is None:
-            raise ValueError("flow_state attribute is not defined.")
-        return self.flow_state
-
-    def get_object_flow(self, request, obj):
-        owner = self.get_flow_state(request)._owner
-        try:
-            return owner(obj)
-        except TypeError:
-            raise ValueError(
-                "%s has no constructor with single argument. Please "
-                "redefine .get_object_flow(self, request, obj) on the "
-                "viewset" % owner
-            )
 
     def get_transition_fields(self, request, obj, slug):
         return []
@@ -131,16 +119,7 @@ class FlowViewsMixin(metaclass=ViewsetMeta):
     def get_detail_page_object_actions(self, request, obj, *actions):
         state = self.get_flow_state(request)
         flow = self.get_object_flow(request, obj)
-        transitions = [
-            (
-                transition,
-                transition.conditions_met(flow),
-                transition.has_perm(flow, request.user),
-            )
-            for transition in state.get_outgoing_transitions(state.get(flow))
-            if not (method := getattr(flow, transition.slug)).is_async
-            and not method.is_durable
-        ]
+        transitions = self._transition_actions(state, flow, request.user)
 
         additional_actions = [
             Action(

@@ -1,11 +1,16 @@
+from threading import Lock
 from unittest.mock import Mock, patch
 
 from django.core.exceptions import ImproperlyConfigured
+from django.core.files.base import ContentFile
+from django.core.files.storage import Storage
+from django.core.files.uploadedfile import TemporaryUploadedFile
 from django.db import IntegrityError, connection, models, transaction
 from django.db.migrations.autodetector import MigrationAutodetector
 from django.db.migrations.state import ModelState, ProjectState
 from django.test import TransactionTestCase
 from django.test.utils import isolate_apps
+from django.utils.text import slugify
 
 from django_fsm import (
     ConcurrentTransition,
@@ -47,6 +52,14 @@ class Payment(Payable):
     meta = models.JSONField(null=True)
     shipping = FSMField(default="new", durable=True)
     attachment = models.BinaryField(default=bytes)
+
+    @transition(field="state", source="pending", target="paid", results=["attachment"])
+    def upload(self, content):
+        self.attachment = content
+
+    @shipping.transition(source="new", target="sent", inputs=["attachment"], results=[])
+    def send_attachment(self):
+        pass
 
     @transition(field="state", source="pending", target="paid")
     def premature_result(self, provider):
@@ -103,6 +116,113 @@ class Payment(Payable):
 class PaymentProxy(Payment):
     class Meta:
         proxy = True
+
+
+def make_cancel(state):
+    @state.transition(source="new", target="cancelled", results=[])
+    def _cancel(self):
+        pass
+
+    return _cancel
+
+
+class Document(FSMModelMixin, models.Model):
+    state = FSMField(default="new", durable=True)
+    moderation = FSMField(default="draft", protected=True)
+    title = models.CharField(max_length=50, default="Original")
+    slug = models.SlugField()
+    file = models.FileField(blank=True)
+    cancel = make_cancel(state)
+
+    def save(self, *args, **kwargs):
+        self.slug = slugify(self.title)
+        super().save(*args, **kwargs)
+
+    @moderation.transition(source="draft", target="approved")
+    def approve(self):
+        pass
+
+    @state.transition(source="new", target="done", results=[])
+    def finish(self):
+        pass
+
+    @state.transition(source="new", target="done", results=["file"])
+    def attach(self, value):
+        self.file = value
+
+
+class WrappedPayment(Payable):
+    def fail(self):
+        return super().fail()
+
+
+class DocumentTests(TransactionTestCase):
+    def test_custom_save_computes_slug_before_dirty_check(self):
+        doc = Document.objects.create()
+        doc.title = "New Title"
+        doc.save()
+        self.assertEqual(Document.objects.get().slug, "new-title")
+        doc.finish()
+
+    def test_implicit_partial_save_includes_deferred_slug(self):
+        Document.objects.create()
+        doc = Document.objects.only("title", "state").get()
+        doc.title = "New Title"
+        doc.save()
+        self.assertEqual(Document.objects.get().slug, "new-title")
+        with self.assertRaises(ValueError):
+            doc.save(update_fields=["state"])
+
+    def test_protected_field_refreshed_with_business_snapshot(self):
+        doc = Document.objects.create()
+        other = Document.objects.get()
+        doc.approve()
+        doc.refresh_from_db()
+        self.assertEqual(doc.moderation, "draft")
+        other.approve()
+        other.save()
+        doc.refresh_from_db()
+        self.assertEqual(doc.moderation, "approved")
+        doc.finish()
+
+    def test_upload_on_normal_save_uses_storage_even_for_same_name(self):
+        storage = Mock(spec=Storage)
+        storage.save.return_value = "a.pdf"
+        with patch.object(Document.file.field, "storage", storage):
+            with TemporaryUploadedFile("a.pdf", "application/pdf", 20, None) as upload:
+                doc = Document.objects.create(file=upload)
+            doc.file = ContentFile(b"new", name="a.pdf")
+            self.assertFalse(doc.file._committed)
+            doc.save()
+            self.assertEqual(storage.save.call_count, 2)
+            self.assertEqual(Document.objects.get().file.name, "a.pdf")
+
+    def test_no_storage_access_or_copy_of_the_instance(self):
+        doc = Document.objects.create(file="a.pdf")
+        doc.lock = Lock()
+        with patch.object(
+            Document.file.field, "storage", Mock(spec=Storage)
+        ) as storage:
+            self.assertEqual(doc.file.name, "a.pdf")
+            doc.save(update_fields=["file"])
+            doc.attach("stored.pdf")
+            self.assertEqual(Document.objects.get().file.name, "stored.pdf")
+            self.assertEqual(storage.mock_calls, [])
+
+    def test_transition_cannot_upload_a_file(self):
+        doc = Document.objects.create(file="old.pdf")
+        with self.assertRaisesRegex(ValueError, "file"):
+            doc.attach(ContentFile(b"document", name="new.pdf"))
+        doc.refresh_from_db()
+        self.assertEqual((doc.file.name, doc.state), ("old.pdf", "new"))
+
+    def test_factory_and_super_use_the_bound_descriptor(self):
+        doc = Document.objects.create()
+        doc.cancel()
+        self.assertEqual(doc.state, "cancelled")
+        payment = WrappedPayment.objects.create()
+        payment.fail()
+        self.assertEqual(WrappedPayment.objects.get().state, "failed")
 
 
 class Invoice(models.Model):
@@ -330,20 +450,45 @@ class DurableFieldTests(TransactionTestCase):
     def test_binary_snapshot_on_load_and_completion(self):
         payment = Payment.objects.create(attachment=memoryview(b"input"))
         output = bytearray(b"output")
-
-        def charge(amount, *, key):
-            payment.attachment = memoryview(output)
-            return "receipt"
-
-        payment.charge(charge)
+        payment.upload(memoryview(output))
         output[0] = ord("O")
         with self.assertRaisesRegex(ValueError, "attachment"):
-            payment.ship()
+            payment.send_attachment()
         payment.refresh_from_db()
         self.assertEqual(
             (payment.state, bytes(payment.attachment)), ("paid", b"output")
         )
-        payment.ship()
+        payment.send_attachment()
+
+    def test_default_transition_skips_files_and_binary_fields(self):
+        payment = Payment.objects.defer("attachment").get()
+        Payment.objects.update(attachment=b"other")
+        payment.charge(lambda amount, key: "receipt")
+        self.assertEqual(Payment.objects.get().attachment, b"other")
+        doc = Document.objects.create(file="a.pdf")
+        Document.objects.update(file="b.pdf")
+        doc.finish()
+        self.assertEqual(Document.objects.get().file.name, "b.pdf")
+
+    def test_only_requires_the_whole_record_without_lazy_queries(self):
+        partial = Payment.objects.only("state", "amount", "receipt").get()
+        provider = Mock()
+        with self.assertNumQueries(0):
+            with self.assertRaisesRegex(ValueError, "state_version"):
+                partial.capture.can_proceed()
+            with self.assertRaisesRegex(ValueError, "state_version"):
+                partial.capture(provider)
+        provider.assert_not_called()
+        full = Payment.objects.only(
+            "state",
+            "state_key",
+            "state_version",
+            "state_transition",
+            "amount",
+            "receipt",
+        ).get()
+        full.capture(lambda key: "confirmed")
+        self.assertEqual(full.state, "paid")
 
     def test_proxy_reports_unsupported_model(self):
         with self.assertRaisesRegex(ValueError, "proxy"):
@@ -569,6 +714,13 @@ class DurableFieldTests(TransactionTestCase):
         with self.assertRaises(RecoveryConflict):
             p.capture.reconcile(key)
 
+    def test_alternative_reconciliation_skips_the_interrupted_commit_hook(self):
+        with self.assertRaises(TimeoutError):
+            self.payment.capture(Mock(side_effect=TimeoutError))
+        self.payment.capture.reconcile(self.payment.state_key, via=self.payment.fail)
+        self.assertEqual(Payment.objects.get().state, "failed")
+        self.assertFalse(Invoice.objects.exists())
+
     def test_retry_same_key(self):
         p = self.payment
         with self.assertRaises(TimeoutError):
@@ -646,9 +798,45 @@ class DurableFieldTests(TransactionTestCase):
             payment.save()
             transaction.set_rollback(True)
         self.assertEqual(Payment.objects.get().amount, 100)
-        payment.save()
+        with transaction.atomic():
+            payment.save()
         self.assertEqual(Payment.objects.get().amount, 250)
         payment.ship()
+
+    def test_nested_rollback_discards_only_the_inner_write(self):
+        payment = self.payment
+        with transaction.atomic():
+            payment.amount = 200
+            payment.save()
+            with transaction.atomic():
+                payment.amount = 250
+                payment.save()
+                transaction.set_rollback(True)
+            self.assertEqual(Payment.objects.get().amount, 200)
+            payment.save()
+            self.assertEqual(Payment.objects.get().amount, 250)
+        payment.ship()
+
+    def test_released_savepoint_still_counts_until_outer_commit(self):
+        with transaction.atomic():
+            with transaction.atomic():
+                self.payment.amount = 250
+                self.payment.save()
+            self.payment.amount = 100
+            self.payment.save()
+        self.assertEqual(Payment.objects.get().amount, 100)
+        self.payment.ship()
+
+    def test_pending_saves_are_scoped_to_the_write_connection(self):
+        payment = self.payment
+        Payment.objects.using("secondary").create(pk=payment.pk)
+        with transaction.atomic():
+            payment.amount = 250
+            payment.save()
+            payment.save(using="secondary")
+            self.assertEqual(Payment.objects.using("secondary").get().amount, 250)
+            transaction.set_rollback(True)
+        self.assertEqual(Payment.objects.get().amount, 100)
 
     def test_deferred_save_only_writes_assigned_fields(self):
         payment = Payment.objects.only("pk", "amount").get()
@@ -760,6 +948,11 @@ class SchemaTests(TransactionTestCase):
             )
             self.assertTrue(Existing._meta.get_field("state").clone().durable)
             self.assertEqual(len(Existing._meta.indexes), 1)
+            historical = current.apps.get_model("testapp", "Existing").objects.get()
+            historical.refresh_from_db()
+            historical.state = "renamed"
+            historical.save()
+            self.assertEqual(Existing.objects.get().state, "renamed")
         finally:
             with connection.schema_editor() as editor:
                 editor.delete_model(Existing)

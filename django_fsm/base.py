@@ -722,7 +722,11 @@ class StateDescriptor:
             methods = inspect.getmembers(
                 self._owner, lambda attr: isinstance(attr, TransitionMethod)
             )
-            transitions = {method: method.get_transitions() for _, method in methods}
+            transitions = {
+                method: method.get_transitions()
+                for _, method in methods
+                if method._state is self._state
+            }
             setattr(self._owner, propname, transitions)
 
         return transitions

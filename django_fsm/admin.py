@@ -19,43 +19,21 @@ from django.urls import path, reverse
 from django.utils.translation import gettext_lazy as _
 
 from .chart import chart
-from django_fsm.base import State, TransitionBoundMethod
+from .base import TransitionBoundMethod
+from .fields import _ModelFlowMixin
 
 
-class FlowAdminMixin(object):
+class FlowAdminMixin(_ModelFlowMixin):
     """
     A Mixin for providing Finite State Machine (FSM) management support in
     Django admin.
 
     """
 
-    flow_state: State
-
     change_list_template = "admin/fsm_change_list.html"
     change_form_template = "admin/fsm_change_form.html"
 
     transition_form_template = None
-
-    def get_flow_state(self, request) -> State:
-        return self.flow_state
-
-    def get_object_flow(self, request, obj):
-        """
-        Returns the flow object associated with the specified model object.
-
-        This function retrieves the flow object associated with the given model
-        object. Override this function if your flow class does not have a
-        constructor that accepts the model object as the only argument.
-        """
-        owner = self.get_flow_state(request)._owner
-        try:
-            return owner(obj)
-        except TypeError:
-            raise ValueError(
-                f"{owner} does not have a constructor that accepts"
-                " a single argument. Please redefine 'get_object_flow' on the model"
-                " admin."
-            )
 
     def get_transition_fields(self, request, obj, slug):
         """
@@ -132,18 +110,7 @@ class FlowAdminMixin(object):
                 {
                     "state": state,
                     "flow": flow,
-                    "transitions": [
-                        (
-                            transition,
-                            transition.conditions_met(flow),
-                            transition.has_perm(flow, request.user),
-                        )
-                        for transition in state.get_outgoing_transitions(
-                            state.get(flow)
-                        )
-                        if not (method := getattr(flow, transition.slug)).is_async
-                        and not method.is_durable
-                    ],
+                    "transitions": self._transition_actions(state, flow, request.user),
                 }
             )
 
@@ -164,7 +131,7 @@ class FlowAdminMixin(object):
 
         if (
             transition.is_async
-            or transition.is_durable
+            or transition._state is not self.get_flow_state(request)._state
             or not transition.has_perm(request.user)
         ):
             raise PermissionDenied
@@ -190,7 +157,11 @@ class FlowAdminMixin(object):
                 ),
             },
         )
-        form = ModelForm(request.POST or None, instance=obj)
+        form = ModelForm(
+            request.POST if request.method == "POST" else None,
+            request.FILES or None,
+            instance=obj,
+        )
         adminForm = helpers.AdminForm(
             form,
             list(self.get_fieldsets(request, obj)),
@@ -201,9 +172,17 @@ class FlowAdminMixin(object):
         media = self.media + adminForm.media
 
         if form.is_valid():
-            # perform transition
-            self.save_model(request, obj, form, change=True)
-            transition()
+            if transition.is_durable:
+
+                def save():
+                    form.save(commit=False)
+                    self.save_model(request, obj, form, change=True)
+                    form.save_m2m()
+
+                self._submit_durable(obj, form, transition, save)
+            else:
+                self.save_model(request, obj, form, change=True)
+                transition()
 
             obj_url = reverse(
                 "admin:%s_%s_change" % (opts.app_label, opts.model_name),
@@ -218,6 +197,7 @@ class FlowAdminMixin(object):
             "title": _("%(label)s %(name)s")
             % ({"label": transition.label, "name": opts.verbose_name}),
             "adminform": adminForm,
+            "has_file_field": form.is_multipart(),
             "object_id": object_id,
             "original": obj,
             "media": media,

@@ -13,7 +13,7 @@ from django.forms.models import BaseModelForm
 from django.http import Http404
 from django.test import RequestFactory, TestCase
 
-from django_fsm import State
+from django_fsm import State, StateData
 from . import passthrough
 from .test_fsm__model import Report
 
@@ -146,21 +146,23 @@ class DurableReport:
     def __init__(self, report):
         self.report = report
 
+    @state.getter()
+    def read(self):
+        return StateData(ReportStatus(self.report.stage))
+
     @state.setter()
     def save(self, previous, current, transition):
-        raise AssertionError("A request cannot commit a claim")
-
-    def forbidden(self, *args):
-        raise AssertionError("Generic actions must skip durable predicates")
+        self.report.stage = current.value
+        self.report.save(update_fields=["stage"])
 
     @state.transition(
         source=ReportStatus.NEW,
         target=ReportStatus.DONE,
-        conditions=[forbidden],
-        permission=forbidden,
+        conditions=[lambda flow: flow.report.text != "blocked"],
+        permission=lambda flow, user: user.is_superuser,
     )
     def publish(self):
-        raise AssertionError("A request cannot execute this transition")
+        assert Report.objects.get(pk=self.report.pk).text == "edited"
 
 
 class DurableActions(ReportActions):
@@ -221,14 +223,29 @@ class DurableIntegrationTests(TestCase):
             pass
 
         admin = Admin(Report, AdminSite())
+        self.request.user.is_superuser = False
         with self.assertRaises(PermissionDenied):
             admin.transition_view(self.request, str(self.report.pk), "publish")
+        self.report.refresh_from_db()
+        self.assertEqual(self.report.text, "original")
         context = {}
         with patch.object(ModelAdmin, "render_change_form"):
             admin.render_change_form(
                 self.request, context, change=True, obj=self.report
             )
-        self.assertEqual(context["transitions"], [])
+        [(rule, available, allowed)] = context["transitions"]
+        self.assertEqual((rule.slug, available, allowed), ("publish", True, False))
+        self.request.user.is_superuser = True
+        with (
+            patch("django_fsm.admin.reverse", return_value="/"),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            response = admin.transition_view(
+                self.request, str(self.report.pk), "publish"
+            )
+        self.assertEqual(response.status_code, 302)
+        self.report.refresh_from_db()
+        self.assertEqual((self.report.text, self.report.stage), ("edited", "done"))
 
     @skipUnless(
         find_spec("viewflow") and find_spec("viewflow.urls"), "requires django-viewflow"
@@ -256,11 +273,23 @@ class DurableIntegrationTests(TestCase):
 
         views = Views()
         view = Views.transition_view_class.as_view(model=Report, viewset=views)
+        self.report.text = "blocked"
+        self.report.save()
         with self.assertRaises(PermissionDenied):
             view(self.request, pk=str(self.report.pk), slug="publish")
         self.assertEqual(
             views.get_detail_page_object_actions(self.request, self.report), ()
         )
+        self.report.text = "original"
+        self.report.save()
+        with (
+            patch.object(views, "reverse", return_value="/"),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            response = view(self.request, pk=str(self.report.pk), slug="publish")
+        self.assertEqual(response.status_code, 302)
+        self.report.refresh_from_db()
+        self.assertEqual((self.report.text, self.report.stage), ("edited", "done"))
 
     @skipUnless(
         find_spec("drf_spectacular") and find_spec("rest_framework"),

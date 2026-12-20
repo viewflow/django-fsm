@@ -26,6 +26,15 @@ that version and locks the matching row until the admin saves the edit.
 PostgreSQL supports this lock. SQLite only checks the version at validation
 time. Two edits to the note alone do not advance the workflow version.
 
+Starting checkout from a button
+-------------------------------
+
+See ``test_actions.py`` for ``FlowAdminMixin`` and ``FlowViewsMixin`` with
+``flow_state = Checkout.state``. Staff with the checkout change permission
+can enter a note when reserving stock. The payment button has no editable
+fields. Each action runs after the form commits. A timeout keeps the note
+and the operation key, and blocks a duplicate submission.
+
 Running the example
 -------------------
 

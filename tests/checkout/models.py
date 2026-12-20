@@ -11,11 +11,15 @@ class Checkout(models.Model):
     reservation = models.CharField(max_length=100, default="", editable=False)
     receipt = models.CharField(max_length=100, default="", editable=False)
 
-    @state.transition(source="new", target="reserved")
+    @state.transition(
+        source="new", target="reserved", permission="checkout.change_checkout"
+    )
     def reserve(self):
         self.reservation = reserve_stock(self.reserve.key, order=self.pk)
 
-    @state.transition(source="reserved", target="paid")
+    @state.transition(
+        source="reserved", target="paid", permission="checkout.change_checkout"
+    )
     def pay(self):
         self.receipt = charge_card(self.pay.key, order=self.pk)
 

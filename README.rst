@@ -144,11 +144,11 @@ succeeds. A failed setter is never called again to undo the write.
 Without a getter, the library caches the snapshot on the instance after
 the setter returns. Use a getter to load existing records after restart.
 
-In Django, start the worker in autocommit mode outside request transactions.
+In Django, run durable transitions in autocommit mode outside request transactions.
 Use ``transaction.atomic(durable=True)`` inside the setter.
 An enclosing transaction can roll back the claim after the provider receives
-the request. The built-in Admin, REST and Viewflow actions hide and reject
-durable transitions. Have the application schedule work after commit.
+the request. Admin and Viewflow actions run the transition after the form
+commits. The REST mixin excludes durable actions.
 
 Custom integrations can inspect a bound transition's ``is_async`` and
 ``is_durable`` flags without loading state. For example,
@@ -444,7 +444,7 @@ Choosing fields and writing related rows
 
 Start with a fresh instance. Each conditional update compares the primary
 key, original state, version and active operation, plus the original values
-of all regular local columns by default. Only changed business fields are
+of regular local columns by default. Only changed business fields are
 written on completion. To allow concurrent edits to unrelated fields,
 narrow both lists. Both decorator forms accept these options.
 
@@ -462,10 +462,21 @@ narrow both lists. Both decorator forms accept these options.
         Invoice.objects.using(self._state.db).create(payment=self, receipt=self.receipt)
 
 The comparison includes both lists so a competing receipt cannot be
-overwritten. Each omitted list defaults to all business columns. Use
+overwritten. Each omitted list defaults to local business columns except
+``FileField``, ``ImageField`` and ``BinaryField``. Use
 ``results=[]`` for a transition that only changes state. Load every compared
 field and keep inputs stable between attempts. A reloaded instance has no
 copy of earlier request data.
+
+With ``only()``, load ``state``, ``state_version``, ``state_key`` and
+``state_transition`` together. A transition or ``can_proceed()`` raises
+``ValueError`` if the record is incomplete. To skip large binary data,
+use ``defer("attachment")``.
+
+List a file or binary field explicitly to compare or write its stored
+value. For a file, this is the name in storage. A transition never uploads
+files. Save new uploads through a regular form or ``save()`` before calling
+the transition. An unsaved upload raises ``ValueError``.
 
 Read the operation key before changing any compared field. A local edit
 before the claim or a change to an input outside ``results`` raises
@@ -551,6 +562,33 @@ workflow writes, including claims. Ordinary edits do not increment it.
 Use a concrete model with a single table and a single primary key. Proxy
 models, proxy states and multi-table inheritance are unsupported. For
 other layouts, use ``State`` with custom storage.
+
+Start a transition from a button
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With Viewflow installed, use ``FlowAdminMixin`` or ``FlowViewsMixin`` and
+set ``flow_state`` to the durable model field or a separate flow's ``State``.
+Give the transition a permission and use ``get_transition_fields()`` to
+choose which fields the user can edit.
+
+.. code-block:: python
+
+    from django.contrib import admin
+    from django_fsm.admin import FlowAdminMixin
+    from .models import Checkout
+
+    @admin.register(Checkout)
+    class CheckoutAdmin(FlowAdminMixin, admin.ModelAdmin):
+        flow_state = Checkout.state
+
+        def get_transition_fields(self, request, obj, slug):
+            return ["note"] if slug == "reserve" else []
+
+The form commits first. Django then calls the transition synchronously
+via ``transaction.on_commit()``. A rollback cancels the call. A timeout
+after the claim leaves the edits and key in the database. An active
+claim blocks another submission. See ``tests/checkout/test_actions.py``
+for both integrations.
 
 Runnable Django examples
 ~~~~~~~~~~~~~~~~~~~~~~~~

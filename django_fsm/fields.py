@@ -18,6 +18,7 @@ from typing import Any, Callable, List, Optional, TYPE_CHECKING
 
 from asgiref.sync import sync_to_async
 from django.core.exceptions import ImproperlyConfigured
+from django.core.files import File
 from django.db import models, router, transaction
 from django.db.models.query_utils import DeferredAttribute
 from django.db.models.signals import class_prepared, post_init, post_save, pre_save
@@ -28,6 +29,7 @@ from .base import (
     _is_async_or_generator,
     _require_sync,
     State,
+    StateDescriptor,
     StateValue,
     Transition,
     TransitionBoundMethod,
@@ -556,10 +558,14 @@ class FSMFieldMixin(_FieldBase):
         return self._state.get(instance)
 
     def __set__(self, instance: object, value: StateValue) -> None:
+        # Historical migration models have no transition methods.
+        protected = (
+            hasattr(instance, "_fsm_columns") if self.durable else self.protected
+        )
         if (
-            (self.protected or self.durable)
+            protected
             and self.attname in instance.__dict__
-            and not (self.durable and getattr(instance, "_fsm_loading", False))
+            and not getattr(instance, "_fsm_loading", False)
         ):
             raise AttributeError(
                 f"Direct assignment to '{self.attname}' is not allowed;"
@@ -651,11 +657,26 @@ class FSMKeyField(FSMFieldMixin, models.ForeignKey):
 
 
 def _snapshot_value(value):
+    if isinstance(value, File):
+        return value.name
     if isinstance(value, memoryview):
+        if value.readonly and isinstance(value.obj, bytes):
+            return value
         return bytes(value)
     if value is None or type(value) in (str, bytes, int, float, bool):
         return value
     return deepcopy(value)
+
+
+class _PendingSave:
+    """Django drops this callback on rollback, including savepoint rollback."""
+
+    def __init__(self, original, values):
+        self.original = original
+        self.values = values
+
+    def __call__(self):
+        self.original.update(self.values)
 
 
 def _snapshot(sender, instance, update_fields=None, using=None, **kwargs):
@@ -675,20 +696,9 @@ def _snapshot(sender, instance, update_fields=None, using=None, **kwargs):
     # transaction must see the first write, even when reverting a change.
     if using is None or transaction.get_autocommit(using):
         original.update(values)
-        if update_fields is None:
-            instance.__dict__.pop("_fsm_saved", None)
-        elif "_fsm_saved" in instance.__dict__:
-            for name in values:
-                instance._fsm_saved.pop(name, None)
     else:
-        saved = instance.__dict__.setdefault("_fsm_saved", {})
-        saved.update(values)
-
-        def committed():
-            original.update(values)
-            saved.clear()
-
-        transaction.on_commit(committed, using=using)
+        instance._fsm_pending = True
+        transaction.on_commit(_PendingSave(original, values), using=using)
 
 
 def _protect_save(sender, instance, update_fields, raw, **kwargs):
@@ -735,21 +745,57 @@ def _prepare_durable_model(sender, **kwargs):
     post_save.connect(_snapshot, sender=sender)
     pre_save.connect(_protect_save, sender=sender)
 
-    # A normal ModelForm or ModelAdmin calls save() without update_fields.
-    # Keep stale, unchanged business values out of that UPDATE too.
+    # Django turns an implicit save() on a deferred instance into a partial
+    # save before calling save_base(). Remember which calls were implicit.
     save = sender.save
 
     @wraps(save)
-    def save_changes(self, *args, **kwargs):
-        if not self._state.adding and type(self) is sender:
-            if len(args) >= 4:  # Positional update_fields on Django 5.2.
-                if args[3] is None:
-                    args = (*args[:3], _changed_fields(self), *args[4:])
-            elif kwargs.get("update_fields") is None:
-                kwargs["update_fields"] = _changed_fields(self)
-        return save(self, *args, **kwargs)
+    def save_deferred(self, *args, **kwargs):
+        fields = args[3] if len(args) > 3 else kwargs.get("update_fields")
+        if fields is not None or self._state.adding or not self.get_deferred_fields():
+            return save(self, *args, **kwargs)
+        self._fsm_deferred_save = True
+        try:
+            return save(self, *args, **kwargs)
+        finally:
+            del self._fsm_deferred_save
 
-    sender.save = save_changes
+    sender.save = save_deferred
+    save_base = sender.save_base
+
+    @wraps(save_base)
+    def save_changes(
+        self,
+        raw=False,
+        force_insert=False,
+        force_update=False,
+        using=None,
+        update_fields=None,
+    ):
+        # A custom save() has now populated any derived fields.
+        if (
+            not raw
+            and not self._state.adding
+            and type(self) is sender
+            and (update_fields is None or getattr(self, "_fsm_deferred_save", False))
+        ):
+            using = using or router.db_for_write(sender, instance=self)
+            changed = _changed_fields(self, using)
+            if update_fields is not None:
+                changed.intersection_update(update_fields)
+            if not changed:
+                return
+            update_fields = frozenset(changed)
+        return save_base(
+            self,
+            raw=raw,
+            force_insert=force_insert,
+            force_update=force_update,
+            using=using,
+            update_fields=update_fields,
+        )
+
+    sender.save_base = save_changes
 
     # Django doesn't emit a signal for refresh_from_db (including deferred reads).
     refresh = sender.refresh_from_db
@@ -773,6 +819,9 @@ def _prepare_durable_model(sender, **kwargs):
 
 def _read_state(field, obj) -> StateData:
     name = field.attname
+    columns = (name, name + "_version", name + "_key", name + "_transition")
+    if any(column not in obj.__dict__ for column in columns):
+        raise ValueError(f"Load {', '.join(columns)} together for a durable transition")
     return StateData(
         field._state.stored_value(obj),
         getattr(obj, name + "_version"),
@@ -790,22 +839,22 @@ def _columns(name, data):
     }
 
 
-def _business_fields(model):
-    return {
-        field.attname
+def _field_selection(model, transition):
+    fields = {
+        field.attname: field
         for field in model._meta.local_concrete_fields
         if not field.primary_key
         and not field.generated
         and field.attname not in model._fsm_columns
     }
 
-
-def _field_selection(model, transition):
-    fields = _business_fields(model)
-
     def resolve(names):
         if names is None:
-            return set(fields)
+            return {
+                name
+                for name, field in fields.items()
+                if not isinstance(field, (models.FileField, models.BinaryField))
+            }
         if isinstance(names, str) or not isinstance(names, (list, tuple)):
             raise TypeError("Expected a list or tuple of local field names")
         unknown = set(names).difference(fields)
@@ -851,19 +900,26 @@ def _same_json(left, right):
 
 
 def _same_value(field, left, right):
+    if isinstance(field, models.FileField) and isinstance(left, File):
+        return getattr(left, "_committed", False) and left.name == right
     if isinstance(field, models.JSONField):
         return _same_json(left, right)
     return left == right
 
 
-def _changed_fields(obj):
+def _changed_fields(obj, using):
     original = obj._fsm_original
-    saved = obj.__dict__.get("_fsm_saved")
-    if saved:
-        if transaction.get_autocommit(obj._state.db):
-            saved.clear()  # The last transaction rolled back.
-        else:
-            original = original | saved
+    # A successful inner atomic() leaves its callbacks queued until the
+    # outer commit. Only pending writes on this connection are visible.
+    if getattr(obj, "_fsm_pending", False):
+        pending = {}
+        for _, callback, _ in transaction.get_connection(using).run_on_commit:
+            if isinstance(callback, _PendingSave) and callback.original is original:
+                pending.update(callback.values)
+        if pending:
+            original = original | pending
+        elif transaction.get_autocommit(using) and using == obj._state.db:
+            del obj._fsm_pending
     changed = set()
     timestamps = set()
     for field in obj._meta.local_concrete_fields:
@@ -887,7 +943,8 @@ def _changed_fields(obj):
 def _store_state(field, obj, previous, current, transition):
     using = _write_database(obj)
     model = type(obj)
-    descriptor = getattr(model, transition)._descriptor
+    execution = field._state._persistence.current(obj)
+    descriptor = execution.descriptor
     rule = descriptor.get_transition(previous.value)
     compared, results = _field_selection(model, rule)
     original = obj._fsm_original
@@ -899,6 +956,13 @@ def _store_state(field, obj, previous, current, transition):
         raise ValueError("State or operation metadata changed on the instance")
 
     changes = _columns(field.attname, current)
+    for column in model._meta.local_concrete_fields:
+        if isinstance(column, models.FileField):
+            file = obj.__dict__.get(column.attname)
+            if isinstance(file, File) and not getattr(file, "_committed", False):
+                raise ValueError(
+                    f"Save {column.name} before running a durable transition"
+                )
     nulls = models.Q()
     for name in compared:
         if name not in original or name not in obj.__dict__:
@@ -923,7 +987,7 @@ def _store_state(field, obj, previous, current, transition):
                 raise ValueError(f"Changed field {name} is not a transition result")
             if hasattr(value, "resolve_expression"):
                 raise ValueError("Transition results must be concrete values")
-            changes[name] = value
+            changes[name] = value.name if isinstance(value, File) else value
 
     # Bypass default manager joins. A joined UPDATE may put the version check
     # in a snapshot subquery, allowing two waiting PostgreSQL writers to win.
@@ -969,8 +1033,66 @@ def _store_state(field, obj, previous, current, transition):
 
 
 def _skip_refresh(field):
-    # A durable state must refresh together with its version and operation key.
-    return isinstance(field, FSMFieldMixin) and field.protected and not field.durable
+    # A durable model compares ordinary protected fields in its row snapshot too.
+    return (
+        isinstance(field, FSMFieldMixin)
+        and field.protected
+        and not hasattr(field.model, "_fsm_columns")
+    )
+
+
+class _ModelFlowMixin:
+    """Bind admin and Viewflow actions to a flow class or a durable model."""
+
+    flow_state: Any = None
+
+    def get_flow_state(self, request):
+        # A model field is a descriptor. Do not bind it to the view.
+        field = inspect.getattr_static(self, "flow_state")
+        if isinstance(field, FSMFieldMixin):
+            if not field.durable:
+                raise ImproperlyConfigured(
+                    "Direct model actions require a durable FSMField"
+                )
+            return StateDescriptor(field._state, field.model)
+        if self.flow_state is None:
+            raise ValueError("flow_state attribute is not defined.")
+        return self.flow_state
+
+    def get_object_flow(self, request, obj):
+        state = self.get_flow_state(request)
+        if isinstance(state._state, _FSMFieldState):
+            return obj
+        try:
+            return state._owner(obj)
+        except TypeError:
+            raise ValueError(
+                f"{state._owner} has no constructor with a single argument. "
+                "Override get_object_flow() to construct the flow."
+            )
+
+    def _transition_actions(self, state, flow, user):
+        persistence = state._state._persistence
+        if persistence:
+            value, active = persistence.inspect(flow)
+            if active:
+                return []
+        else:
+            value = state.get(flow)
+        return [
+            (rule, rule.conditions_met(flow), rule.has_perm(flow, user))
+            for rule in state.get_outgoing_transitions(value)
+            if not getattr(flow, rule.slug).is_async
+        ]
+
+    def _submit_durable(self, obj, form, method, save):
+        # The form's snapshot must be committed before the first claim.
+        # on_commit also respects an enclosing ATOMIC_REQUESTS transaction.
+        using = router.db_for_write(type(obj), instance=obj)
+        with transaction.atomic(using=using):
+            if form.has_changed():
+                save()
+            transaction.on_commit(method, using=using)
 
 
 class FSMModelMixin(_ModelBase):

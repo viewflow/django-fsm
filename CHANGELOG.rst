@@ -9,6 +9,9 @@ Unreleased
   On existing rows, ``save()`` writes changed business fields and leaves
   workflow columns to transitions. Run ``makemigrations`` and ``migrate``
   when enabling durability.
+- Run synchronous durable transitions from Django admin and Viewflow
+  buttons after the form commits. File, image and binary fields participate
+  in durable comparisons and results only when listed explicitly.
 
 - Enable durable synchronous transitions with ``State(..., durable=True)``.
   Use a getter for ``StateData`` and a setter for conditional writes.

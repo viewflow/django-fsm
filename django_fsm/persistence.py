@@ -259,10 +259,7 @@ class Persistence:
         else:
             execution.nested = True
 
-        if (
-            execution.resolving
-            and method._func.__name__ == execution.record.transition
-        ):
+        if execution.resolving and method._func.__name__ == execution.record.transition:
             raise RecoveryConflict("Cannot reenter the interrupted transition")
 
         source = execution.value
@@ -293,6 +290,7 @@ class Persistence:
                     execution.resolving = True
                     method = attempt.via
                     execution.transition = method._func.__name__
+                    execution.descriptor = method._descriptor
                     wrapper = method.Wrapper(method, (), {})
                     wrapper.lookup()
                 execution.preparing = True
