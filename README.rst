@@ -556,8 +556,8 @@ workflow writes, including claims. Ordinary edits do not increment it.
 - Reload after a conflict, an error or a rolled-back transaction before
   reusing the instance. Django leaves in-memory edits in place.
 - When reusing an instance in ``transaction.on_commit()``, register the
-  callback after the last ``save()`` so it sees the committed snapshot.
-  Alternatively, reload the row by primary key inside the callback.
+  callback after the last ``save()`` or ``refresh_from_db()`` so it sees the
+  committed snapshot. You can also reload the row by primary key in the callback.
 
 Use a concrete model with a single table and a single primary key. Proxy
 models, proxy states and multi-table inheritance are unsupported. For
@@ -584,11 +584,12 @@ choose which fields the user can edit.
         def get_transition_fields(self, request, obj, slug):
             return ["note"] if slug == "reserve" else []
 
-The form commits first. Django then calls the transition synchronously
-via ``transaction.on_commit()``. A rollback cancels the call. A timeout
-after the claim leaves the edits and key in the database. An active
-claim blocks another submission. See ``tests/checkout/test_actions.py``
-for both integrations.
+Both transition views load the object from the write database, even when
+the button has no editable fields. Django commits any form edits first,
+then calls the transition synchronously via ``transaction.on_commit()``.
+A rollback cancels the call. A timeout after the claim leaves the edits
+and key in the database. An active claim blocks another submission.
+See ``tests/checkout/test_actions.py`` for both integrations.
 
 Runnable Django examples
 ~~~~~~~~~~~~~~~~~~~~~~~~

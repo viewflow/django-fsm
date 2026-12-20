@@ -230,6 +230,17 @@ class Invoice(models.Model):
     receipt = models.CharField(max_length=100)
 
 
+class Refund(models.Model):
+    state = FSMField(default="new", durable=True)
+    payment = models.ForeignKey(Payment, on_delete=models.CASCADE)
+    note = models.CharField(max_length=100, default="")
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            kwargs.setdefault("update_fields", ["payment"])
+        super().save(*args, **kwargs)
+
+
 class Article(ConcurrentTransitionMixin, FSMModelMixin, models.Model):
     class Status(models.TextChoices):
         DRAFT = "draft"
@@ -791,6 +802,38 @@ class DurableFieldTests(TransactionTestCase):
         self.assertEqual(Payment.objects.get().amount, 100)
         payment.ship()
 
+    def test_refresh_after_save_is_the_snapshot_at_commit(self):
+        payment = self.payment
+        with transaction.atomic():
+            payment.amount = 250
+            payment.save()
+            Payment.objects.update(amount=999)
+            payment.refresh_from_db()
+            transaction.on_commit(payment.fail)
+        self.assertEqual(payment.amount, 999)
+        self.assertEqual(Payment.objects.get().state, "failed")
+
+    def test_partial_refresh_replaces_pending_value_before_next_save(self):
+        payment = self.payment
+        with transaction.atomic():
+            payment.amount = 250
+            payment.save()
+            Payment.objects.update(amount=999)
+            payment.refresh_from_db(fields=["amount"])
+            payment.amount = 250
+            payment.save()
+        self.assertEqual(Payment.objects.get().amount, 250)
+
+    def test_savepoint_rollback_discards_refresh(self):
+        payment = self.payment
+        with transaction.atomic():
+            with transaction.atomic():
+                Payment.objects.update(amount=999)
+                payment.refresh_from_db()
+                transaction.set_rollback(True)
+            payment.save()
+        self.assertEqual(Payment.objects.get().amount, 999)
+
     def test_save_after_rollback_retries_the_change(self):
         payment = self.payment
         payment.amount = 250
@@ -844,6 +887,16 @@ class DurableFieldTests(TransactionTestCase):
         with self.assertNumQueries(1):
             payment.save()
         self.assertEqual(Payment.objects.get().notes, {"ok": True})
+
+    def test_deferred_custom_save_accepts_foreign_key_name(self):
+        Refund.objects.create(payment=self.payment)
+        refund = Refund.objects.defer("state").get()
+        other = Payment.objects.create()
+        refund.payment = other
+        refund.note = "unsaved"
+        refund.save()
+        saved = Refund.objects.get()
+        self.assertEqual((saved.payment_id, saved.note), (other.pk, ""))
 
     def test_save_during_transition_cannot_publish_partial_results(self):
         def charge(amount, *, key):

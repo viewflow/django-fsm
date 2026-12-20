@@ -118,9 +118,21 @@ class FlowAdminMixin(_ModelFlowMixin):
             request, context, add=add, change=change, form_url=form_url, obj=obj
         )
 
+    def get_queryset(self, request):
+        queryset = super().get_queryset(request)
+        if getattr(request, "_fsm_transition_admin", None) is self:
+            return self._transition_queryset(request, queryset)
+        return queryset
+
     def transition_view(self, request, object_id, slug):
         opts = self.model._meta
-        obj = self.get_object(request, object_id)
+        # ModelAdmin.get_object() takes no queryset. Keep its lookup and any
+        # application filters, and scope routing to this request's lookup.
+        request._fsm_transition_admin = self
+        try:
+            obj = self.get_object(request, object_id)
+        finally:
+            del request._fsm_transition_admin
         if obj is None:
             return self._get_obj_does_not_exist_redirect(request, opts, object_id)
 

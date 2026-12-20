@@ -16,6 +16,10 @@ from django_fsm.admin import FlowAdminMixin
 from tests.example_support import ExampleTestCase
 from .models import Checkout
 
+requires_viewflow = skipUnless(
+    find_spec("viewflow") and find_spec("viewflow.urls"), "requires django-viewflow"
+)
+
 
 class CheckoutActions:
     flow_state = Checkout.state
@@ -28,6 +32,16 @@ class CheckoutAdmin(CheckoutActions, FlowAdminMixin, admin.ModelAdmin):
     pass
 
 
+class CheckoutRouter:
+    def db_for_read(self, model, **hints):
+        if model is Checkout:
+            return "replica"
+
+    def db_for_write(self, model, **hints):
+        if model is Checkout:
+            return "default"
+
+
 site = admin.AdminSite()
 site.register(Checkout, CheckoutAdmin)
 urlpatterns = [path("admin/", site.urls)]
@@ -35,6 +49,8 @@ urlpatterns = [path("admin/", site.urls)]
 
 @override_settings(ROOT_URLCONF=__name__)
 class ActionTests(ExampleTestCase):
+    databases = {"default", "replica"}
+
     def setUp(self):
         super().setUp()
         self.staff = User.objects.create_superuser(username="staff")
@@ -66,7 +82,7 @@ class ActionTests(ExampleTestCase):
         self.assertEqual(self.order.state, "paid")
         self.assertEqual(self.order.note, "gift")
 
-    @skipUnless(find_spec("viewflow"), "requires Viewflow admin templates")
+    @requires_viewflow
     def test_admin_button_validation_and_permissions(self):
         change = reverse("admin:checkout_checkout_change", args=[self.order.pk])
         apps = list(settings.INSTALLED_APPS)
@@ -97,6 +113,53 @@ class ActionTests(ExampleTestCase):
         self.assertEqual((self.order.state, self.order.note), ("new", ""))
         self.assertFalse(self.remote.calls("reserve"))
 
+    def check_routed_actions(self, submit):
+        # The replica has the old reservation and never sees the first transition.
+        Checkout.objects.using("replica").create(pk=self.order.pk, reservation="old")
+        with self.settings(DATABASE_ROUTERS=[CheckoutRouter()]):
+            with self.assertNumQueries(0, using="replica"):
+                self.assertEqual(submit("reserve", {"note": "gift"}).status_code, 302)
+                self.assertEqual(submit("pay", {}).status_code, 302)
+        self.order.refresh_from_db()
+        self.assertEqual((self.order.state, self.order.note), ("paid", "gift"))
+
+    def test_admin_actions_load_from_write_database(self):
+        def submit(slug, data):
+            url = reverse(
+                "admin:checkout_checkout_transition", args=[self.order.pk, slug]
+            )
+            return self.client.post(url, data)
+
+        self.check_routed_actions(submit)
+        with self.settings(DATABASE_ROUTERS=[CheckoutRouter()]):
+            request = RequestFactory().get("/")
+            queryset = site.get_model_admin(Checkout).get_queryset(request)
+            self.assertEqual(queryset.db, "replica")
+
+    def checkout_views(self):
+        from django_fsm.viewset import FlowViewsMixin
+        from viewflow.urls import DetailViewMixin, ModelViewset
+
+        class Orders(CheckoutActions, FlowViewsMixin, DetailViewMixin, ModelViewset):
+            model = Checkout
+
+            def get_success_url(self, request, obj):
+                return "/"
+
+        views = Orders()
+        return views, views.transition_view_class.as_view(model=Checkout, viewset=views)
+
+    @requires_viewflow
+    def test_viewset_actions_load_from_write_database(self):
+        _, view = self.checkout_views()
+
+        def submit(slug, data):
+            request = RequestFactory().post("/", data)
+            request.user = self.staff
+            return view(request, pk=str(self.order.pk), slug=slug)
+
+        self.check_routed_actions(submit)
+
     def test_timeout_keeps_edits_and_prevents_duplicate_submit(self):
         self.remote.timeout = "reserve"
         with self.assertRaises(TimeoutError):
@@ -107,18 +170,9 @@ class ActionTests(ExampleTestCase):
         self.assertEqual(self.order.note, "gift")
         self.assertEqual(self.remote.calls("reserve"), [self.order.state_key])
 
-    @skipUnless(find_spec("viewflow"), "requires django-viewflow")
+    @requires_viewflow
     def test_viewset_hides_active_claim_and_rejects_repeated_post(self):
-        from django_fsm.viewset import FlowViewsMixin
-        from viewflow.urls import DetailViewMixin, ModelViewset
-
-        class Orders(CheckoutActions, FlowViewsMixin, DetailViewMixin, ModelViewset):
-            model = Checkout
-
-        views = Orders()
-        view = views.transition_view_class.as_view(
-            model=Checkout, viewset=views, success_url="/"
-        )
+        views, view = self.checkout_views()
         request = RequestFactory().post("/", {"note": "gift", "receipt": "bogus"})
         request.user = self.staff
         with patch.object(views, "reverse", return_value="/"):

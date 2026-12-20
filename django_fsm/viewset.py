@@ -25,6 +25,9 @@ from .views import FSMChartView, FSMDetailModelView, FSMListModelView
 class ModelTransitionView(UpdateModelView):
     template_name_suffix = "_transition"
 
+    def get_queryset(self):
+        return self.viewset._transition_queryset(self.request, super().get_queryset())
+
     def get_transition_fields(self, request, obj, slug):
         return self.viewset.get_transition_fields(request, obj, slug)
 

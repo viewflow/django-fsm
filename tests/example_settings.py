@@ -44,5 +44,6 @@ DATABASES = {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": ":memory:",
         "TEST": {"NAME": str(Path(directory.name) / "examples.sqlite3")},
-    }
+    },
+    "replica": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"},
 }

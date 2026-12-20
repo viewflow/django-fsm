@@ -692,8 +692,8 @@ def _snapshot(sender, instance, update_fields=None, using=None, **kwargs):
         ):
             values[name] = _snapshot_value(instance.__dict__[name])
 
-    # Only post_save supplies a database alias. A second save() in the same
-    # transaction must see the first write, even when reverting a change.
+    # Keep saves and refreshes in order, including across savepoints.
+    # Only post_init has no database alias.
     if using is None or transaction.get_autocommit(using):
         original.update(values)
     else:
@@ -782,7 +782,10 @@ def _prepare_durable_model(sender, **kwargs):
             using = using or router.db_for_write(sender, instance=self)
             changed = _changed_fields(self, using)
             if update_fields is not None:
-                changed.intersection_update(update_fields)
+                # A custom save() can specify a ForeignKey by name or attname.
+                changed.intersection_update(
+                    opts.get_field(name).attname for name in update_fields
+                )
             if not changed:
                 return
             update_fields = frozenset(changed)
@@ -811,7 +814,7 @@ def _prepare_durable_model(sender, **kwargs):
             result = refresh(self, using=using, fields=fields, **kw)
         finally:
             self._fsm_loading = False
-        _snapshot(sender, self, fields)
+        _snapshot(sender, self, fields, using=using or self._state.db)
         return result
 
     sender.refresh_from_db = refresh_from_db
@@ -1084,6 +1087,12 @@ class _ModelFlowMixin:
             for rule in state.get_outgoing_transitions(value)
             if not getattr(flow, rule.slug).is_async
         ]
+
+    def _transition_queryset(self, request, queryset):
+        # Bind permissions, the form and the durable snapshot to the same row.
+        if self.get_flow_state(request)._state._persistence:
+            return queryset.using(router.db_for_write(queryset.model))
+        return queryset
 
     def _submit_durable(self, obj, form, method, save):
         # The form's snapshot must be committed before the first claim.
