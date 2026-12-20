@@ -387,12 +387,10 @@ class Marketplace(unittest.TestCase):
         self.assertNotIn("", sent)
 
     def test_prepare_rejects_replaced_charge(self):
-        from django_fsm import ConcurrentTransition
-
         self.order.capture(self.bank)
         original = self.order.charge_id
         self.order.charge_id = "unrelated"
-        with self.assertRaises(ConcurrentTransition):
+        with self.assertRaisesRegex(ValueError, "charge_id"):
             self.order.prepare_payouts()
         self.order.refresh_from_db()
         self.assertEqual(self.order.charge_id, original)
@@ -400,14 +398,12 @@ class Marketplace(unittest.TestCase):
         self.assertFalse(self.order.payouts.exists())
 
     def test_complete_rejects_replaced_charge(self):
-        from django_fsm import ConcurrentTransition
-
         self.order.capture(self.bank)
         self.order.prepare_payouts()
         for payout in self.order.payouts.all():
             payout.transfer(self.bank)
         self.order.charge_id = "unrelated"
-        with self.assertRaises(ConcurrentTransition):
+        with self.assertRaisesRegex(ValueError, "charge_id"):
             self.order.complete()
         self.order.refresh_from_db()
         self.assertEqual(self.order.charge_id, "ch_pi_1")

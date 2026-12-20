@@ -5,8 +5,10 @@ Unreleased
 ~~~~~~~~~~
 
 - Add durable Django transitions with ``FSMField(durable=True)``, conditional
-  writes, worker scans, recovery and atomic related writes (#315). Run
-  ``makemigrations`` and ``migrate`` when enabling persistence.
+  writes, worker scans, recovery and atomic related writes (#315).
+  On existing rows, ``save()`` writes changed business fields and leaves
+  workflow columns to transitions. Run ``makemigrations`` and ``migrate``
+  when enabling durability.
 
 - Enable durable synchronous transitions with ``State(..., durable=True)``.
   Use a getter for ``StateData`` and a setter for conditional writes.

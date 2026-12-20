@@ -381,7 +381,7 @@ Load the row from the write database in autocommit mode, outside request transac
         state = FSMField(choices=Status.choices, default=Status.PENDING,
                          durable=True)
         amount = models.PositiveIntegerField()
-        receipt = models.CharField(max_length=100, default="")
+        receipt = models.CharField(max_length=100, default="", editable=False)
 
         @state.transition(source=Status.PENDING, target=Status.PAID)
         def charge(self):
@@ -401,7 +401,7 @@ Django adds ``state_version`` (initially zero), nullable ``state_key`` and
 ``state_transition`` columns and an index on state and key. Each durable
 field gets its own prefix. The first read of ``self.charge.key`` commits a
 claim before the request. A successful return commits the receipt and paid
-state together and clears the claim. Do not call ``save()`` afterward.
+state together and clears the claim. No extra ``save()`` is needed.
 
 Run a worker from a management command, Celery or Django Tasks. Schedule
 periodic scans so a crash between commit and enqueue cannot lose work.
@@ -467,12 +467,20 @@ overwritten. Each omitted list defaults to all business columns. Use
 field and keep inputs stable between attempts. A reloaded instance has no
 copy of earlier request data.
 
+Read the operation key before changing any compared field. A local edit
+before the claim or a change to an input outside ``results`` raises
+``ValueError``. A failed database comparison raises ``ConcurrentTransition``.
+Local transitions without a key and verified reconciliation write changed
+results directly, including edits made before the call.
+
 The optional commit hook runs inside the completion transaction, including
 retry and reconciliation. It sees the target in ``self.state``. The next
 version is ``self.state_version + 1``. Use the hook to validate results
 and write related rows on the same database. Raising rolls back the
 completion and related writes together. Keep network calls outside the
 hook. Insert an outbox row for notifications that must survive a crash.
+Do not refresh the transitioning instance in the hook. Its new version
+becomes visible on commit.
 
 Automatic comparison covers one table with a single primary key. Use
 local names such as ``order_id``. A foreign key does not freeze its parent.
@@ -513,14 +521,29 @@ provider request.
 Saving and reloading models
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+On an existing row, ``save()`` writes only business fields changed on that
+instance since loading or saving. An unchanged instance issues no update.
+You can still pass ``update_fields`` explicitly. State and operation columns
+are reserved for transitions. Bulk updates and raw SQL bypass this protection.
+
+An ordinary ``ModelAdmin``, ``ModelForm`` or DRF ``ModelSerializer`` can edit
+the model. Django excludes the durable state and its companion columns from
+forms. Set ``editable=False`` on worker-owned results such as ``receipt`` too.
+The admin reloads the row on POST, so an old value submitted by a browser
+can look like a new edit. To reject edits after a transition, see the
+optional version check in ``tests/checkout/admin.py``. The version tracks
+workflow writes, including claims. Ordinary edits do not increment it.
+
+- An ordinary edit also updates loaded ``auto_now`` fields. Transitions use
+  a conditional SQL update and skip field ``pre_save()`` methods, including
+  ``auto_now``. Assign a timestamp explicitly in the transition if needed.
 - With an explicit primary key, create rows with ``objects.create()`` or
   ``save(force_insert=True)``. A plain ``save()`` can try to update an existing row.
 - After ``bulk_create()``, reload rows before running transitions. Values such
   as ``auto_now_add`` timestamps can change during insertion without a
   ``post_save`` signal.
-- Use ``save(update_fields=[...])`` for unrelated edits. Direct state assignment
-  and full saves of existing instances are blocked. Bulk updates and raw SQL
-  bypass this protection. Reload after conflicts or errors.
+- Reload after a conflict, an error or a rolled-back transaction before
+  reusing the instance. Django leaves in-memory edits in place.
 - When reusing an instance in ``transaction.on_commit()``, register the
   callback after the last ``save()`` so it sees the committed snapshot.
   Alternatively, reload the row by primary key inside the callback.

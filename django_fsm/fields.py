@@ -447,6 +447,8 @@ class FSMFieldMixin(_FieldBase):
     ):
         if durable and (not isinstance(self, FSMField) or state_choices is not None):
             raise TypeError("durable=True requires an FSMField without proxy states")
+        if durable:
+            kwargs["editable"] = False
         self.durable = durable
         self.protected = protected
         self.enforce_initial = enforce_initial
@@ -471,6 +473,7 @@ class FSMFieldMixin(_FieldBase):
         name, path, args, kwargs = super().deconstruct()
         if self.durable:
             kwargs["durable"] = True
+            kwargs.pop("editable", None)
         if self.protected:
             kwargs["protected"] = True
         if self.enforce_initial:
@@ -647,6 +650,14 @@ class FSMKeyField(FSMFieldMixin, models.ForeignKey):
 # Storage for durable FSMField transitions
 
 
+def _snapshot_value(value):
+    if isinstance(value, memoryview):
+        return bytes(value)
+    if value is None or type(value) in (str, bytes, int, float, bool):
+        return value
+    return deepcopy(value)
+
+
 def _snapshot(sender, instance, update_fields=None, using=None, **kwargs):
     """Remember loaded values, never alias an in-place edit to a JSON field."""
     original = instance.__dict__.setdefault("_fsm_original", {})
@@ -658,14 +669,26 @@ def _snapshot(sender, instance, update_fields=None, using=None, **kwargs):
             or name in update_fields
             or field.name in update_fields
         ):
-            values[name] = deepcopy(instance.__dict__[name])
+            values[name] = _snapshot_value(instance.__dict__[name])
 
-    # Only post_save supplies a database alias. Capture values at save time,
-    # but discard the pending snapshot if the surrounding transaction rolls back.
-    if using is None:
+    # Only post_save supplies a database alias. A second save() in the same
+    # transaction must see the first write, even when reverting a change.
+    if using is None or transaction.get_autocommit(using):
         original.update(values)
+        if update_fields is None:
+            instance.__dict__.pop("_fsm_saved", None)
+        elif "_fsm_saved" in instance.__dict__:
+            for name in values:
+                instance._fsm_saved.pop(name, None)
     else:
-        transaction.on_commit(partial(original.update, values), using=using)
+        saved = instance.__dict__.setdefault("_fsm_saved", {})
+        saved.update(values)
+
+        def committed():
+            original.update(values)
+            saved.clear()
+
+        transaction.on_commit(committed, using=using)
 
 
 def _protect_save(sender, instance, update_fields, raw, **kwargs):
@@ -673,8 +696,7 @@ def _protect_save(sender, instance, update_fields, raw, **kwargs):
         return
     if update_fields is None or sender._fsm_columns.intersection(update_fields):
         raise ValueError(
-            "Use a transition to save durable state, or save(update_fields=...) "
-            "for unrelated fields"
+            "Only transitions can update durable state and operation fields"
         )
 
 
@@ -713,11 +735,29 @@ def _prepare_durable_model(sender, **kwargs):
     post_save.connect(_snapshot, sender=sender)
     pre_save.connect(_protect_save, sender=sender)
 
+    # A normal ModelForm or ModelAdmin calls save() without update_fields.
+    # Keep stale, unchanged business values out of that UPDATE too.
+    save = sender.save
+
+    @wraps(save)
+    def save_changes(self, *args, **kwargs):
+        if not self._state.adding and type(self) is sender:
+            if len(args) >= 4:  # Positional update_fields on Django 5.2.
+                if args[3] is None:
+                    args = (*args[:3], _changed_fields(self), *args[4:])
+            elif kwargs.get("update_fields") is None:
+                kwargs["update_fields"] = _changed_fields(self)
+        return save(self, *args, **kwargs)
+
+    sender.save = save_changes
+
     # Django doesn't emit a signal for refresh_from_db (including deferred reads).
     refresh = sender.refresh_from_db
 
     @wraps(refresh)
     def refresh_from_db(self, using=None, fields=None, **kw):
+        if getattr(self, "_fsm_committing", False):
+            raise ValueError("Do not refresh the instance inside its commit hook")
         if fields is not None:
             fields = tuple(fields)
         self._fsm_loading = True
@@ -781,6 +821,8 @@ def _field_selection(model, transition):
 def _write_database(obj):
     if obj._state.adding or obj.pk is None:
         raise ValueError("Save the model before running a durable transition")
+    if obj._meta.proxy:
+        raise ValueError("Durable transitions are unsupported on proxy models")
     if obj._meta.parents or len(obj._meta.pk_fields) != 1:
         raise ValueError("Durable transitions require a single table and primary key")
     using = router.db_for_write(type(obj), instance=obj)
@@ -808,6 +850,40 @@ def _same_json(left, right):
     return left == right
 
 
+def _same_value(field, left, right):
+    if isinstance(field, models.JSONField):
+        return _same_json(left, right)
+    return left == right
+
+
+def _changed_fields(obj):
+    original = obj._fsm_original
+    saved = obj.__dict__.get("_fsm_saved")
+    if saved:
+        if transaction.get_autocommit(obj._state.db):
+            saved.clear()  # The last transaction rolled back.
+        else:
+            original = original | saved
+    changed = set()
+    timestamps = set()
+    for field in obj._meta.local_concrete_fields:
+        name = field.attname
+        if isinstance(field, FSMField) and field.durable:
+            persistence = field._state._persistence
+            if persistence and persistence.current(obj) is not None:
+                raise ValueError("Do not call save() during a durable transition")
+        if field.primary_key or field.generated or name in obj._fsm_columns:
+            continue
+        if getattr(field, "auto_now", False) and name in obj.__dict__:
+            timestamps.add(name)
+        if name in obj.__dict__ and (
+            name not in original
+            or not _same_value(field, obj.__dict__[name], original[name])
+        ):
+            changed.add(name)
+    return changed | timestamps if changed else changed
+
+
 def _store_state(field, obj, previous, current, transition):
     using = _write_database(obj)
     model = type(obj)
@@ -820,9 +896,7 @@ def _store_state(field, obj, previous, current, transition):
         name not in original or original[name] != value
         for name, value in expected.items()
     ):
-        raise ConcurrentTransition(
-            "State or operation metadata changed on the instance"
-        )
+        raise ValueError("State or operation metadata changed on the instance")
 
     changes = _columns(field.attname, current)
     nulls = models.Q()
@@ -830,11 +904,11 @@ def _store_state(field, obj, previous, current, transition):
         if name not in original or name not in obj.__dict__:
             raise ValueError(f"Load {name} before running a durable transition")
         value = obj.__dict__[name]
-        is_json = isinstance(model._meta.get_field(name), models.JSONField)
+        column = model._meta.get_field(name)
         if original[name] is None:
             # SQL NULL and JSON null both load as Python None.
             match = models.Q(**{name + "__isnull": True})
-            if is_json:
+            if isinstance(column, models.JSONField):
                 json_null = models.JSONNull() if hasattr(models, "JSONNull") else None
                 match |= models.Q(**{name: json_null})
             nulls &= match
@@ -842,12 +916,11 @@ def _store_state(field, obj, previous, current, transition):
             if hasattr(original[name], "resolve_expression"):
                 raise ValueError(f"Reload {name} before running a durable transition")
             expected[name] = original[name]
-        unchanged = (
-            _same_json(value, original[name]) if is_json else value == original[name]
-        )
-        if not unchanged:
-            if name not in results or current.key is not None:
-                raise ConcurrentTransition(f"Input {name} changed")
+        if not _same_value(column, value, original[name]):
+            if current.key is not None:
+                raise ValueError(f"Read the operation key before changing {name}")
+            if name not in results:
+                raise ValueError(f"Changed field {name} is not a transition result")
             if hasattr(value, "resolve_expression"):
                 raise ValueError("Transition results must be concrete values")
             changes[name] = value
@@ -869,9 +942,12 @@ def _store_state(field, obj, previous, current, transition):
     if rows.query.count_active_tables() != 1:
         raise ValueError("Durable updates cannot join related tables")
 
+    # Freeze the actual values to be written before hooks can mutate them.
+    snapshot = {name: _snapshot_value(value) for name, value in changes.items()}
+
     def sync_instance():
         obj.__dict__.update(changes)
-        original.update(deepcopy(changes))
+        original.update(snapshot)
         if isinstance(obj, ConcurrentTransitionMixin):
             obj._update_initial_state((field.attname,))
 
@@ -881,7 +957,11 @@ def _store_state(field, obj, previous, current, transition):
         # Run first, even when an application callback subsequently raises.
         transaction.on_commit(sync_instance, using=using)
         if current.key is None and descriptor.commit_hook is not None:
-            _require_sync(descriptor.commit_hook(obj), "a synchronous commit hook")
+            obj._fsm_committing = True
+            try:
+                _require_sync(descriptor.commit_hook(obj), "a synchronous commit hook")
+            finally:
+                del obj._fsm_committing
             if transaction.get_rollback(using):
                 raise transaction.TransactionManagementError(
                     "The commit hook marked the transaction for rollback"
