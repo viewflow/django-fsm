@@ -25,11 +25,21 @@ no signature.
    GitHub to get a link pinned to that commit.
 3. Follow the acceptance instructions in the agreement. Each contributor
    signs in a separate comment. A commit sign-off alone is insufficient.
+   The pull request template has a comment you can copy. It must contain
+   the pinned link and the sentence "I agree to the django-fsm Contributor
+   License Agreement version 1.0".
 
-Maintainers manually verify each signature, the linked agreement version
-and any third-party permissions against the final changes before merging.
-Keep a copy of the signed comments, including their URLs, accounts,
-timestamps, agreement revision and the reviewed commit ID.
+The ``CLA`` check on the pull request turns green when every commit author
+who is not a maintainer has posted such a comment, and the link points to
+``CLA.rst`` version 1.0 in this repository. Commits whose author is not
+linked to a GitHub account, and ``Co-authored-by`` trailers, are listed in
+the check's summary for manual review.
+
+Before merging, maintainers still verify each signer's name, the authority
+to sign for an organization and any third-party material against the final
+changes. When a pull request is merged, the check stores the signature
+comments with their URLs, accounts, timestamps, the agreement commit and the
+merged commit in the ``cla-signatures`` branch.
 
 Running Tests
 -------------

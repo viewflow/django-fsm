@@ -1,0 +1,30 @@
+name: CLA
+# Runs the workflow from the base repository. It reads pull request metadata
+# and comments through the API and never checks out pull request code.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, closed]
+  issue_comment:
+    types: [created, edited, deleted]
+permissions:
+  contents: write  # store signatures in the cla-signatures branch
+  statuses: write
+  pull-requests: read
+  issues: read
+concurrency:
+  group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
+jobs:
+  cla:
+    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const run = require('./.github/scripts/cla.js');
+            await run({github, context, core});
