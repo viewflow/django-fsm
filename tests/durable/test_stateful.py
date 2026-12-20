@@ -1,4 +1,4 @@
-"""Compare real persistent transitions with a model of one durable row."""
+"""Compare durable transitions with a reference model for one row."""
 
 import os
 import unittest
@@ -52,7 +52,7 @@ class Store:
 
 
 class Payment:
-    state = State(str, default="pending", persistent=True)
+    state = State(str, default="pending", durable=True)
 
     def __init__(self, store):
         self.store = store

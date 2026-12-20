@@ -142,7 +142,7 @@ class FlowAdminMixin(object):
                             state.get(flow)
                         )
                         if not (method := getattr(flow, transition.slug)).is_async
-                        and not method.is_persistent
+                        and not method.is_durable
                     ],
                 }
             )
@@ -164,7 +164,7 @@ class FlowAdminMixin(object):
 
         if (
             transition.is_async
-            or transition.is_persistent
+            or transition.is_durable
             or not transition.has_perm(request.user)
         ):
             raise PermissionDenied

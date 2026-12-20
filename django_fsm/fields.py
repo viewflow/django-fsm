@@ -24,7 +24,7 @@ from django.db.models.signals import class_prepared, post_init, post_save, pre_s
 
 from .base import (
     DEFAULT,
-    _PersistentMethod,
+    _DurableMethod,
     _is_async_or_generator,
     _require_sync,
     State,
@@ -86,9 +86,9 @@ class _FSMFieldState(State):
     """
 
     def __init__(self, field: "FSMFieldMixin"):
-        super().__init__(states=None, default=None, persistent=field.persistent)
+        super().__init__(states=None, default=None, durable=field.durable)
         self._field = field
-        if field.persistent:
+        if field.durable:
             self.getter()(partial(_read_state, field))
             self.setter()(partial(_store_state, field))
 
@@ -105,9 +105,7 @@ class _FSMFieldState(State):
 
     def stored_value(self, instance: Any) -> Any:
         value = DeferredAttribute(self._field).__get__(instance)
-        if self._field.persistent and isinstance(
-            self._field.default, models.TextChoices
-        ):
+        if self._field.durable and isinstance(self._field.default, models.TextChoices):
             return type(self._field.default)(value)
         if isinstance(instance, ConcurrentTransitionMixin):
             instance._fsm_initial_states.setdefault(self.propname, value)
@@ -268,7 +266,7 @@ class _FSMTransitionBoundMethod(TransitionBoundMethod):
             post_transition.send(**self.success_signal())
 
 
-class _PersistentFieldMethod(_PersistentMethod):
+class _DurableFieldMethod(_DurableMethod):
     class Wrapper(TransitionBoundMethod.Wrapper):
         def lookup(self):
             obj = self.parent._instance
@@ -302,21 +300,21 @@ class _FSMTransitionDescriptor(TransitionDescriptor):
             raise TypeError(f"{owner.__name__}.{name} is not an FSM field")
         if instance is None:
             return TransitionMethod(field._state, self._func, self, owner)
-        if field.persistent:
+        if field.durable:
             field._state._check_sync(self._func, "transition")
             for rule in self.get_transitions():
                 field._state._check_transition_hooks(rule.conditions, rule.target)
                 if rule.on_error is not None:
                     raise TypeError(
-                        "Use reconcile(via=...) instead of on_error with persistent transitions"
+                        "Use reconcile(via=...) instead of on_error with durable transitions"
                     )
-            return _PersistentFieldMethod(field._state, self._func, self, instance)
+            return _DurableFieldMethod(field._state, self._func, self, instance)
         if self.commit_hook or any(
             isinstance(rule, _FSMTransition)
             and (rule.inputs is not None or rule.results is not None or rule.guards)
             for rule in self.get_transitions()
         ):
-            raise TypeError("Storage options require persistent=True")
+            raise TypeError("Storage options require durable=True")
         return _FSMTransitionBoundMethod(field._state, self._func, self, instance)
 
     def get_transition(self, source_state):
@@ -412,22 +410,24 @@ class FSMFieldMixin(_FieldBase):
     ``protected=True`` blocks reassignment after initialization. Transitions
     write through the state adapter instead. ``enforce_initial=True`` checks
     inserted rows against the field default, including ``bulk_create()``.
-    Raw SQL and fixture loading bypass that check. Both options default to
-    False and are preserved by field cloning and migrations.
+    Raw SQL and fixture loading bypass that check. On FSMField, ``durable=True``
+    saves the operation key before external work and commits transition
+    results with the state. All three options default to False and are
+    preserved by field cloning and migrations.
     """
 
     def __init__(
         self,
         *args: Any,
         protected: bool = False,
-        persistent: bool = False,
+        durable: bool = False,
         enforce_initial: bool = False,
         state_choices=None,
         **kwargs: Any,
     ):
-        if persistent and (not isinstance(self, FSMField) or state_choices is not None):
-            raise TypeError("Persistence requires an FSMField without proxy states")
-        self.persistent = persistent
+        if durable and (not isinstance(self, FSMField) or state_choices is not None):
+            raise TypeError("durable=True requires an FSMField without proxy states")
+        self.durable = durable
         self.protected = protected
         self.enforce_initial = enforce_initial
         self.state_choices = tuple(state_choices) if state_choices is not None else None
@@ -449,8 +449,8 @@ class FSMFieldMixin(_FieldBase):
 
     def deconstruct(self):
         name, path, args, kwargs = super().deconstruct()
-        if self.persistent:
-            kwargs["persistent"] = True
+        if self.durable:
+            kwargs["durable"] = True
         if self.protected:
             kwargs["protected"] = True
         if self.enforce_initial:
@@ -465,8 +465,8 @@ class FSMFieldMixin(_FieldBase):
     ) -> None:
         super().contribute_to_class(cls, name, private_only=private_only, **kwargs)
         setattr(cls, self.attname, self)
-        if self.persistent:
-            class_prepared.connect(_prepare_persistent_model, sender=cls)
+        if self.durable:
+            class_prepared.connect(_prepare_durable_model, sender=cls)
         for prefix, helper in (
             ("get_all", get_all_FIELD_transitions),
             ("get_available", get_available_FIELD_transitions),
@@ -478,8 +478,8 @@ class FSMFieldMixin(_FieldBase):
 
     def ready(self, value):
         """Filter fresh work. A competing worker may still win the claim."""
-        if not self.persistent:
-            raise TypeError("ready() requires persistent=True")
+        if not self.durable:
+            raise TypeError("ready() requires durable=True")
         return models.Q(**{self.attname: value, self.attname + "_key__isnull": True})
 
     def get_state(self, instance):
@@ -534,9 +534,9 @@ class FSMFieldMixin(_FieldBase):
 
     def __set__(self, instance: object, value: StateValue) -> None:
         if (
-            (self.protected or self.persistent)
+            (self.protected or self.durable)
             and self.attname in instance.__dict__
-            and not (self.persistent and getattr(instance, "_fsm_loading", False))
+            and not (self.durable and getattr(instance, "_fsm_loading", False))
         ):
             raise AttributeError(
                 f"Direct assignment to '{self.attname}' is not allowed;"
@@ -545,8 +545,8 @@ class FSMFieldMixin(_FieldBase):
         self.set_state(instance, value)
 
     def pre_save(self, model_instance: models.Model, add: bool) -> Any:
-        if self.persistent and not add and hasattr(model_instance, "_fsm_columns"):
-            raise ValueError("Persistent state can only be updated by a transition")
+        if self.durable and not add and hasattr(model_instance, "_fsm_columns"):
+            raise ValueError("Durable state can only be updated by a transition")
         value = super().pre_save(model_instance, add)
         if self.enforce_initial and add and value != self.get_default():
             raise NonInitialStateOnCreate(self, value)
@@ -582,11 +582,11 @@ class FSMFieldMixin(_FieldBase):
 
 
 class FSMField(FSMFieldMixin, models.CharField):
-    """A char state column with Viewflow transitions; max_length defaults to 50."""
+    """A character state column. Use ``durable=True`` for recoverable transitions."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, durable: bool = False, **kwargs: Any) -> None:
         kwargs.setdefault("max_length", 50)
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, durable=durable, **kwargs)
 
 
 class FSMIntegerField(FSMFieldMixin, models.IntegerField):
@@ -619,7 +619,7 @@ class FSMKeyField(FSMFieldMixin, models.ForeignKey):
         pass
 
 
-# Storage for persistent FSMField transitions
+# Storage for durable FSMField transitions
 
 
 def _snapshot(sender, instance, update_fields=None, using=None, **kwargs):
@@ -648,12 +648,12 @@ def _protect_save(sender, instance, update_fields, raw, **kwargs):
         return
     if update_fields is None or sender._fsm_columns.intersection(update_fields):
         raise ValueError(
-            "Use a transition to save persistent state, or save(update_fields=...) "
+            "Use a transition to save durable state, or save(update_fields=...) "
             "for unrelated fields"
         )
 
 
-def _prepare_persistent_model(sender, **kwargs):
+def _prepare_durable_model(sender, **kwargs):
     """Install companion columns once, after all user fields have been bound."""
     opts = sender._meta
     # Historical models already contain the columns as separate migration fields.
@@ -661,7 +661,7 @@ def _prepare_persistent_model(sender, **kwargs):
         return
     columns = set()
     for field in tuple(opts.local_concrete_fields):
-        if not isinstance(field, FSMField) or not field.persistent:
+        if not isinstance(field, FSMField) or not field.durable:
             continue
         name = field.attname
         columns.add(name)
@@ -755,18 +755,16 @@ def _field_selection(model, transition):
 
 def _write_database(obj):
     if obj._state.adding or obj.pk is None:
-        raise ValueError("Save the model before running a persistent transition")
+        raise ValueError("Save the model before running a durable transition")
     if obj._meta.parents or len(obj._meta.pk_fields) != 1:
-        raise ValueError(
-            "Persistent transitions require a single table and primary key"
-        )
+        raise ValueError("Durable transitions require a single table and primary key")
     using = router.db_for_write(type(obj), instance=obj)
     if using != obj._state.db:
         raise ValueError(
             "Load the instance from the write database before transitioning"
         )
     if not transaction.get_autocommit(using):
-        raise RuntimeError("Run persistent transitions outside a database transaction")
+        raise RuntimeError("Run durable transitions outside a database transaction")
     return using
 
 
@@ -797,13 +795,15 @@ def _store_state(field, obj, previous, current, transition):
         name not in original or original[name] != value
         for name, value in expected.items()
     ):
-        raise ConcurrentTransition("Persistent identity changed on the instance")
+        raise ConcurrentTransition(
+            "State or operation metadata changed on the instance"
+        )
 
     changes = _columns(field.attname, current)
     nulls = models.Q()
     for name in compared:
         if name not in original or name not in obj.__dict__:
-            raise ValueError(f"Load {name} before running a persistent transition")
+            raise ValueError(f"Load {name} before running a durable transition")
         value = obj.__dict__[name]
         is_json = isinstance(model._meta.get_field(name), models.JSONField)
         if original[name] is None:
@@ -815,9 +815,7 @@ def _store_state(field, obj, previous, current, transition):
             nulls &= match
         else:
             if hasattr(original[name], "resolve_expression"):
-                raise ValueError(
-                    f"Reload {name} before running a persistent transition"
-                )
+                raise ValueError(f"Reload {name} before running a durable transition")
             expected[name] = original[name]
         unchanged = (
             _same_json(value, original[name]) if is_json else value == original[name]
@@ -826,7 +824,7 @@ def _store_state(field, obj, previous, current, transition):
             if name not in results or current.key is not None:
                 raise ConcurrentTransition(f"Input {name} changed")
             if hasattr(value, "resolve_expression"):
-                raise ValueError("Persistent results must be concrete values")
+                raise ValueError("Transition results must be concrete values")
             changes[name] = value
 
     # Bypass default manager joins. A joined UPDATE may put the version check
@@ -839,12 +837,12 @@ def _store_state(field, obj, previous, current, transition):
             this.resolve(model, guard)(obj), "a synchronous guard"
         )
         if not isinstance(condition, models.Exists):
-            raise TypeError("A persistent guard must return Exists")
+            raise TypeError("A transition guard must return Exists")
         rows = rows.filter(condition)
 
     # Even an Exists can introduce a join through OuterRef("parent__field").
     if rows.query.count_active_tables() != 1:
-        raise ValueError("Persistent updates cannot join related tables")
+        raise ValueError("Durable updates cannot join related tables")
 
     def sync_instance():
         obj.__dict__.update(changes)
@@ -852,14 +850,14 @@ def _store_state(field, obj, previous, current, transition):
 
     with transaction.atomic(using=using, durable=True):
         if rows.update(**changes) != 1:
-            raise ConcurrentTransition("Persistent state or inputs changed")
+            raise ConcurrentTransition("Durable state or inputs changed")
         # Run first, even when an application callback subsequently raises.
         transaction.on_commit(sync_instance, using=using)
         if current.key is None and descriptor.commit_hook is not None:
             _require_sync(descriptor.commit_hook(obj), "a synchronous commit hook")
             if transaction.get_rollback(using):
                 raise transaction.TransactionManagementError(
-                    "Persistent commit hook marked the transaction for rollback"
+                    "The commit hook marked the transaction for rollback"
                 )
 
 

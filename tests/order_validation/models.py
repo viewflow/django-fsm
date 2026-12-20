@@ -6,7 +6,7 @@ from .services import run_check
 
 
 class OrderReview(models.Model):
-    state = FSMField(default="pending", persistent=True)
+    state = FSMField(default="pending", durable=True)
     required = {"fraud", "inventory", "details"}
 
     def all_passed(self):
@@ -19,7 +19,7 @@ class OrderReview(models.Model):
 
 
 class Check(models.Model):
-    state = FSMField(default="pending", persistent=True)
+    state = FSMField(default="pending", durable=True)
     review = models.ForeignKey(
         OrderReview, on_delete=models.CASCADE, related_name="checks"
     )

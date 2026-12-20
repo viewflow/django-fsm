@@ -6,7 +6,7 @@ from .services import charge_card, release_stock, reserve_stock, ship_order
 
 
 class Checkout(models.Model):
-    state = FSMField(default="new", persistent=True)
+    state = FSMField(default="new", durable=True)
     reservation = models.CharField(max_length=100, default="")
     receipt = models.CharField(max_length=100, default="")
 

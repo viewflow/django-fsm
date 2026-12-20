@@ -141,7 +141,7 @@ class SyncIntegrationTests(TestCase):
 
 
 class DurableReport:
-    state = State(ReportStatus, default=ReportStatus.NEW, persistent=True)
+    state = State(ReportStatus, default=ReportStatus.NEW, durable=True)
 
     def __init__(self, report):
         self.report = report
@@ -208,7 +208,7 @@ class PlainEnumRESTTests(TestCase):
         )
 
 
-class PersistentIntegrationTests(TestCase):
+class DurableIntegrationTests(TestCase):
     setUp = SyncIntegrationTests.setUp
 
     @skipUnless(

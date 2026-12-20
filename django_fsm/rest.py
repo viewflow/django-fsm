@@ -141,7 +141,7 @@ class FlowRESTMixin(object):
                     }
                     for transition in state.get_outgoing_transitions(current_state)
                     if not (method := getattr(flow, transition.slug)).is_async
-                    and not method.is_persistent
+                    and not method.is_durable
                 ],
             }
         )
@@ -177,7 +177,7 @@ class FlowRESTMixin(object):
 
         if (
             transition.is_async
-            or transition.is_persistent
+            or transition.is_durable
             or not transition.has_perm(request.user)
         ):
             raise PermissionDenied

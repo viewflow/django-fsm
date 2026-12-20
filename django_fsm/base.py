@@ -543,8 +543,8 @@ class TransitionBoundMethod:
         return inspect.iscoroutinefunction(func)
 
     @property
-    def is_persistent(self) -> bool:
-        """Whether this transition belongs to a State with persistent=True."""
+    def is_durable(self) -> bool:
+        """Whether this transition belongs to a State with durable=True."""
         return self._state._persistence is not None
 
     async def _acall(self, *args: Any, **kwargs: Any) -> Any:
@@ -589,8 +589,8 @@ class TransitionBoundMethod:
         return self._descriptor.get_transitions()
 
 
-class _PersistentMethod(TransitionBoundMethod):
-    """Only bound methods on a persistent state expose effect operations."""
+class _DurableMethod(TransitionBoundMethod):
+    """Only bound methods on a durable state expose effect operations."""
 
     def _run(self, attempt: Attempt, args: Any = (), kwargs: Any = None) -> Any:
         persistence = self._state._persistence
@@ -634,7 +634,7 @@ class TransitionDescriptor:
     ) -> TransitionMethod | TransitionBoundMethod:
         if instance is not None:
             bound = (
-                _PersistentMethod if self._state._persistence else TransitionBoundMethod
+                _DurableMethod if self._state._persistence else TransitionBoundMethod
             )
             return bound(self._state, self._func, self, instance)
         else:
@@ -671,7 +671,7 @@ class SuperTransitionDescriptor:
     ) -> TransitionBoundMethod | TransitionMethod:
         if instance is not None:
             bound = (
-                _PersistentMethod if self._state._persistence else TransitionBoundMethod
+                _DurableMethod if self._state._persistence else TransitionBoundMethod
             )
             return bound(
                 self._state,
@@ -753,15 +753,19 @@ class StateDescriptor:
 
 
 class State:
-    """State slot field."""
+    """State slot field.
+
+    With ``durable=True``, the setter receives the previous and current
+    StateData snapshots and the transition name for each conditional write.
+    """
 
     ANY = MARKER("ANY")
 
     def __init__(
-        self, states: Any, default: StateValue = None, *, persistent: bool = False
+        self, states: Any, default: StateValue = None, *, durable: bool = False
     ):
         self._owners: Dict[int, Optional[asyncio.Task]] = {}
-        self._persistence = Persistence(self) if persistent else None
+        self._persistence = Persistence(self) if durable else None
         self._default = default
         self._setter = None
         self._getter = None
@@ -804,7 +808,7 @@ class State:
                 )
             if value != current:
                 raise TransitionNotAllowed(
-                    "Change a persistent state through a transition"
+                    "Change a durable state through a transition"
                 )
             return
         if self._setter:
@@ -819,7 +823,7 @@ class State:
             return
         execution = self._persistence.current(instance)
         if execution is None:
-            raise RuntimeError("A persistent state changes only inside a transition")
+            raise RuntimeError("A durable state changes only inside a transition")
         execution.value = value
 
     def _check_sync(self, func: Any, role: str) -> None:
@@ -915,7 +919,7 @@ class State:
         return _wrapper
 
     def setter(self) -> Any:
-        """Register a scalar setter or a persistent (previous, current, transition) setter."""
+        """Register a scalar setter or a durable (previous, current, transition) setter."""
 
         def _wrapper(func: Any) -> Any:
             self._check_sync(func, "setter")

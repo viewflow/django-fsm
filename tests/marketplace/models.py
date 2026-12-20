@@ -33,7 +33,7 @@ class Order(models.Model):
         SETTLED = "settled"
 
     state = FSMField(
-        persistent=True,
+        durable=True,
         max_length=20,
         choices=Status.choices,
         default=Status.AUTHORIZED,
@@ -113,7 +113,7 @@ class Payout(models.Model):
         TRANSFERRED = "transferred"
 
     state = FSMField(
-        persistent=True, max_length=20, choices=Status.choices, default=Status.PENDING
+        durable=True, max_length=20, choices=Status.choices, default=Status.PENDING
     )
     order = models.ForeignKey(Order, on_delete=models.PROTECT, related_name="payouts")
     seller = models.CharField(max_length=100)

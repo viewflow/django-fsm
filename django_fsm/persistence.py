@@ -153,7 +153,7 @@ class Persistence:
         if run and run.resolving:
             raise TransitionNotAllowed("A recovery transition cannot claim an effect")
         if not run or not run.depth or run.writing or run.failed:
-            raise RuntimeError("No active persistent transition")
+            raise RuntimeError("No active durable transition")
         if run.depth != 1:
             raise TransitionNotAllowed(
                 "An external effect requires an outer transition"
@@ -227,7 +227,7 @@ class Persistence:
         )
 
         if self.state._setter is None:
-            raise TypeError("A persistent State requires a setter")
+            raise TypeError("A durable State requires a setter")
         obj = method._instance
         execution = self.current(obj)
         outer = execution is None

@@ -8,7 +8,7 @@ from .services import post_webhook
 class OrderPaid(models.Model):
     """One independently recoverable delivery per destination and event."""
 
-    state = FSMField(default="pending", persistent=True)
+    state = FSMField(default="pending", durable=True)
     event = models.CharField(max_length=100)
     destination = models.CharField(max_length=30)
 

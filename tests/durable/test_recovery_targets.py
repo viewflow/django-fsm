@@ -68,7 +68,7 @@ class InvoiceStatus(str, Enum):
 
 def build_invoice():
     class Invoice:
-        state = State(InvoiceStatus, default=InvoiceStatus.AWAITING, persistent=True)
+        state = State(InvoiceStatus, default=InvoiceStatus.AWAITING, durable=True)
 
         def __init__(self):
             self.record = StateData(InvoiceStatus.AWAITING)

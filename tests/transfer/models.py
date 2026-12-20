@@ -6,7 +6,7 @@ from .services import credit_account, debit_account, refund_debit
 
 
 class Transfer(models.Model):
-    state = FSMField(default="new", persistent=True)
+    state = FSMField(default="new", durable=True)
     amount = models.PositiveIntegerField()
     debit_id = models.CharField(max_length=100, default="")
 

@@ -62,7 +62,7 @@ class Store:
 class Worker:
     """Every invocation has its own snapshot, thread and pair of queues."""
 
-    state = State(str, default="pending", persistent=True)
+    state = State(str, default="pending", durable=True)
 
     def __init__(self, store, name, action):
         self.store = store

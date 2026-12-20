@@ -6,7 +6,7 @@ from .services import charge_card, ship_order
 
 
 class Order(models.Model):
-    state = FSMField(default="confirmed", persistent=True)
+    state = FSMField(default="confirmed", durable=True)
     receipt = models.CharField(max_length=100, default="")
     shipment = models.CharField(max_length=100, default="")
 

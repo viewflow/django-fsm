@@ -343,9 +343,15 @@ class TestDeconstruct(TestCase):
         self.assertTrue(restored.protected)
         self.assertTrue(restored.enforce_initial)
 
+    def test_deconstruct_preserves_durable(self):
+        _, _, args, kwargs = FSMField(default="new", durable=True).deconstruct()
+        self.assertIs(kwargs["durable"], True)
+        self.assertTrue(FSMField(*args, **kwargs).durable)
+
     def test_default_options_do_not_add_migration_arguments(self):
         _, _, _, kwargs = FSMField(max_length=20).deconstruct()
         self.assertNotIn("protected", kwargs)
+        self.assertNotIn("durable", kwargs)
         self.assertNotIn("enforce_initial", kwargs)
 
     def test_migration_state_preserves_protection(self):

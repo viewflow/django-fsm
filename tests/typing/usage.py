@@ -137,8 +137,16 @@ async def use_async(job: AsyncJob, user: Any) -> int:
     return 0
 
 
+class DurablePayment(models.Model):
+    state = FSMField(default=Stage.NEW, durable=True)
+
+    @state.transition(source=Stage.NEW, target=Stage.DONE)
+    def charge(self) -> None:
+        pass
+
+
 class Durable:
-    state = State(Stage, default=Stage.NEW, persistent=True)
+    state = State(Stage, default=Stage.NEW, durable=True)
     record = StateData(Stage.NEW)
 
     @state.getter()

@@ -23,7 +23,7 @@ class Payable(models.Model):
         PAID = "paid"
         FAILED = "failed"
 
-    state = FSMField(choices=Status.choices, default=Status.PENDING, persistent=True)
+    state = FSMField(choices=Status.choices, default=Status.PENDING, durable=True)
     amount = models.IntegerField(default=100)
     receipt = models.CharField(max_length=100, default="")
 
@@ -42,7 +42,7 @@ class Payable(models.Model):
 class Payment(Payable):
     notes = models.JSONField(default=dict)
     meta = models.JSONField(null=True)
-    shipping = FSMField(default="new", persistent=True)
+    shipping = FSMField(default="new", durable=True)
 
     @transition(
         field="state",
@@ -96,7 +96,7 @@ class Invoice(models.Model):
     receipt = models.CharField(max_length=100)
 
 
-class PersistentFieldTests(TransactionTestCase):
+class DurableFieldTests(TransactionTestCase):
     databases = {"default", "secondary"}
 
     def setUp(self):
@@ -298,7 +298,7 @@ class PersistentFieldTests(TransactionTestCase):
             )
             return "ch_1"
 
-        self.assertTrue(payment.charge.is_persistent)
+        self.assertTrue(payment.charge.is_durable)
         payment.charge(charge)
         payment.refresh_from_db()
         self.assertIs(payment.state, Payment.Status.PAID)
@@ -464,7 +464,7 @@ class PersistentFieldTests(TransactionTestCase):
         with self.assertRaises(ImproperlyConfigured):
 
             class Collision(models.Model):
-                state = FSMField(default="pending", persistent=True)
+                state = FSMField(default="pending", durable=True)
                 state_key = models.CharField(max_length=20)
 
 
@@ -472,7 +472,7 @@ class SchemaTests(TransactionTestCase):
     @isolate_apps("testapp")
     def test_enable_on_existing_table(self):
         class Existing(models.Model):
-            state = FSMField(default="new", persistent=True)
+            state = FSMField(default="new", durable=True)
 
         after = ProjectState()
         after.add_model(ModelState.from_model(Existing))
@@ -502,7 +502,7 @@ class SchemaTests(TransactionTestCase):
                 (row.state, row.state_version, row.state_key, row.state_transition),
                 ("old", 0, None, None),
             )
-            self.assertTrue(Existing._meta.get_field("state").clone().persistent)
+            self.assertTrue(Existing._meta.get_field("state").clone().durable)
             self.assertEqual(len(Existing._meta.indexes), 1)
         finally:
             with connection.schema_editor() as editor:

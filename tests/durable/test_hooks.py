@@ -16,7 +16,7 @@ class Status(str, Enum):
 
 
 class Flow:
-    state = fsm.State(Status, default=Status.NEW, persistent=True)
+    state = fsm.State(Status, default=Status.NEW, durable=True)
 
     def __init__(self, record=None):
         self.record = record or fsm.StateData(Status.NEW)
@@ -85,7 +85,7 @@ class Flow:
         pass
 
 
-class PersistentHooks(unittest.TestCase):
+class DurableHooks(unittest.TestCase):
     def test_rejected_completion(self):
         p = Flow()
         p.reject = True
@@ -184,10 +184,10 @@ class PersistentHooks(unittest.TestCase):
         )
 
 
-class PersistentKeywordNames(unittest.TestCase):
+class DurableKeywordNames(unittest.TestCase):
     def test_committed_transition_does_not_fail_on_keyword_names(self):
         class Payment:
-            state = fsm.State(Status, default=Status.NEW, persistent=True)
+            state = fsm.State(Status, default=Status.NEW, durable=True)
 
             def __init__(self):
                 self.record = fsm.StateData(Status.NEW)

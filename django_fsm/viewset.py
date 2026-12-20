@@ -85,7 +85,7 @@ class ModelTransitionView(UpdateModelView):
 
         if (
             self.transition.is_async
-            or self.transition.is_persistent
+            or self.transition.is_durable
             or not self.transition.has_perm(self.request.user)
         ):
             raise PermissionDenied
@@ -139,7 +139,7 @@ class FlowViewsMixin(metaclass=ViewsetMeta):
             )
             for transition in state.get_outgoing_transitions(state.get(flow))
             if not (method := getattr(flow, transition.slug)).is_async
-            and not method.is_persistent
+            and not method.is_durable
         ]
 
         additional_actions = [

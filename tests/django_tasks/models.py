@@ -6,7 +6,7 @@ from .services import charge_card, lookup_charge
 
 
 class Payment(models.Model):
-    state = FSMField(default="pending", persistent=True)
+    state = FSMField(default="pending", durable=True)
     amount = models.PositiveIntegerField()
     receipt = models.CharField(max_length=100, default="")
 

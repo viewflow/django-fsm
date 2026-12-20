@@ -49,7 +49,7 @@ def usable_receipt(value):
 
 
 class Payment:
-    state = State(PaymentStatus, default=PaymentStatus.NEW, persistent=True)
+    state = State(PaymentStatus, default=PaymentStatus.NEW, durable=True)
 
     def __init__(self, db, pk, record, amount, receipt):
         self.db, self.pk = db, pk

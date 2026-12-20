@@ -1,6 +1,6 @@
 # Durable transitions in TLA+
 
-[durable.tla](durable.tla) models one persistent `State` on one row.
+[durable.tla](durable.tla) models one durable `State` on one row.
 Two workers can load different snapshots, crash at any step and restart.
 Requests can reach the provider after their sender has crashed.
 
