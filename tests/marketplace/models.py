@@ -145,7 +145,9 @@ class Payout(models.Model):
         self.validate_inputs()
         return models.Exists(
             Order.objects.filter(
-                pk=models.OuterRef("order_id"), charge_id=self.order.charge_id
+                pk=models.OuterRef("order_id"),
+                charge_id=self.order.charge_id,
+                shares=allocation(self.order.shares),
             )
         )
 

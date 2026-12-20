@@ -1,7 +1,7 @@
 from unittest.mock import Mock, patch
 
 from django.core.exceptions import ImproperlyConfigured
-from django.db import connection, models, transaction
+from django.db import IntegrityError, connection, models, transaction
 from django.db.migrations.autodetector import MigrationAutodetector
 from django.db.migrations.state import ModelState, ProjectState
 from django.test import TransactionTestCase
@@ -86,6 +86,86 @@ class PersistentFieldTests(TransactionTestCase):
 
     def setUp(self):
         self.payment = Payment.objects.create()
+
+    def test_hook_catching_integrity_error_cannot_report_success(self):
+        def broken_hook(payment):
+            Invoice.objects.create(pk=1, payment=payment, receipt="first")
+            try:
+                Invoice.objects.create(pk=1, payment=payment, receipt="second")
+            except IntegrityError:
+                pass  # Transaction is still marked for rollback.
+
+        p = self.payment
+        with patch.object(Payment.capture._descriptor, "commit_hook", broken_hook):
+            with self.assertRaises(transaction.TransactionManagementError):
+                p.capture(lambda key: "paid")
+        row = Payment.objects.get()
+        self.assertEqual(
+            (row.state, row.state_version, row.receipt), ("pending", 1, "")
+        )
+        self.assertTrue(row.state_key)
+        self.assertEqual(
+            (p.state, p.state_version, p.state_key), ("pending", 1, row.state_key)
+        )
+        self.assertFalse(Invoice.objects.exists())
+
+    def test_callback_reads_committed_record_even_if_it_raises(self):
+        seen = []
+
+        def notify(payment):
+            seen.append((payment.state, payment.state_version, payment.state_key))
+            raise RuntimeError("after commit")
+
+        def hook(payment):
+            transaction.on_commit(lambda: notify(payment))
+
+        p = self.payment
+        with patch.object(Payment.capture._descriptor, "commit_hook", hook):
+            with self.assertRaisesRegex(RuntimeError, "after commit"):
+                p.capture(lambda key: "paid")
+        self.assertEqual(seen, [("paid", 2, None)])
+        self.assertEqual((p.state, p.state_version, p.state_key), ("paid", 2, None))
+        self.assertEqual(Payment.objects.get().state, "paid")
+        p.ship()  # Its full-row comparison must see the committed receipt.
+
+    def test_json_null_and_sql_null(self):
+        json_null = (
+            models.JSONNull()
+            if hasattr(models, "JSONNull")
+            else models.Value(None, output_field=models.JSONField())
+        )
+        Payment.objects.update(meta=json_null)
+        p = Payment.objects.get(meta__isnull=False)
+        self.assertIsNone(p.meta)
+        p.ship()
+        self.assertTrue(
+            Payment.objects.filter(shipping="sent", meta__isnull=False).exists()
+        )
+        Payment.objects.update(meta={"edited": True})
+        provider = Mock()
+        with self.assertRaises(ConcurrentTransition):
+            p.charge(provider)
+        provider.assert_not_called()
+
+    def test_bulk_generated_identity_needs_a_reload(self):
+        p = Payment.objects.bulk_create([Payment()])[0]
+        if p.pk is None:
+            self.skipTest("Database does not return bulk-created IDs")
+        with self.assertRaisesRegex(ValueError, "refresh_from_db"):
+            p.ship()
+        p.refresh_from_db()
+        p.ship()
+        self.assertEqual(Payment.objects.get(pk=p.pk).shipping, "sent")
+
+    def test_ready_matches_only_unclaimed_rows_in_requested_state(self):
+        p = self.payment
+        with self.assertRaises(TimeoutError):
+            p.charge(Mock(side_effect=TimeoutError))
+        Payment.objects.create().charge(lambda *a, **kw: "receipt")
+        ready = Payment.objects.create()
+        self.assertEqual(
+            list(Payment.objects.filter(Payment.state.ready("pending"))), [ready]
+        )
 
     def test_minimal_payment(self):
         payment = self.payment

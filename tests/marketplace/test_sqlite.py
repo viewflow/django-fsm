@@ -578,3 +578,16 @@ class Marketplace(unittest.TestCase):
         self.order.refresh_from_db()
         self.assertEqual((self.order.state_key, self.order.charge_id), (key, ""))
         self.assertEqual(self.bank.effects(), 1)
+
+    def test_cached_allocation_cannot_authorize_a_changed_payout(self):
+        from django_fsm import ConcurrentTransition
+
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        payout = self.order.payouts.get(seller="acct_1")
+        self.assertIs(payout.order, self.order)
+        self.Order.objects.update(shares={**self.order.shares, "acct_1": 999})
+        with self.assertRaises(ConcurrentTransition):
+            payout.transfer(self.bank)
+        self.assertEqual(self.bank.calls("acct_1"), 0)
+        self.assertIsNone(payout.state_key)

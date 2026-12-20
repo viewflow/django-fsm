@@ -12,19 +12,21 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from functools import partial, partialmethod
+from copy import deepcopy
+from functools import partial, partialmethod, wraps
 from typing import Any, List, Optional, TYPE_CHECKING
 
 from asgiref.sync import sync_to_async
-from django.db import models
+from django.core.exceptions import ImproperlyConfigured
+from django.db import models, router, transaction
 from django.db.models.query_utils import DeferredAttribute
-from django.db.models.signals import class_prepared
+from django.db.models.signals import class_prepared, post_init, post_save, pre_save
 
-from . import _django_persistence as storage
 from .base import (
     DEFAULT,
     _PersistentMethod,
     _is_async_or_generator,
+    _require_sync,
     State,
     StateValue,
     Transition,
@@ -37,6 +39,7 @@ from .base import (
     can_proceed as can_proceed,
     has_transition_perm as has_transition_perm,
 )
+from .persistence import StateData
 from .typing import Condition, Permission
 from .signals import post_transition, pre_transition
 
@@ -85,8 +88,8 @@ class _FSMFieldState(State):
         super().__init__(states=None, default=None, persistent=field.persistent)
         self._field = field
         if field.persistent:
-            self.getter()(partial(storage.record, field))
-            self.setter()(partial(storage.store, field))
+            self.getter()(partial(_read_state, field))
+            self.setter()(partial(_store_state, field))
 
     @property
     def propname(self) -> str:
@@ -261,9 +264,9 @@ class _PersistentFieldMethod(_PersistentMethod):
     class Wrapper(TransitionBoundMethod.Wrapper):
         def lookup(self):
             obj = self.parent._instance
-            storage.write_database(obj)
+            _write_database(obj)
             super().lookup()
-            storage.selection(type(obj), self.transition)
+            _field_selection(type(obj), self.transition)
 
 
 class _FSMTransitionDescriptor(TransitionDescriptor):
@@ -465,7 +468,7 @@ class FSMFieldMixin(_FieldBase):
         super().contribute_to_class(cls, name, private_only=private_only, **kwargs)
         setattr(cls, self.attname, self)
         if self.persistent:
-            class_prepared.connect(storage.prepare_model, sender=cls)
+            class_prepared.connect(_prepare_persistent_model, sender=cls)
         for prefix, helper in (
             ("get_all", get_all_FIELD_transitions),
             ("get_available", get_available_FIELD_transitions),
@@ -614,6 +617,226 @@ class FSMKeyField(FSMFieldMixin, models.ForeignKey):
         # the key. A related-object cache would make Model.save() treat that
         # scalar as a model instance after select_related().
         pass
+
+
+# Storage for persistent FSMField transitions
+
+
+def _snapshot(sender, instance, update_fields=None, **kwargs):
+    """Remember loaded values, never alias an in-place edit to a JSON field."""
+    original = instance.__dict__.setdefault("_fsm_original", {})
+    for field in sender._meta.local_concrete_fields:
+        name = field.attname
+        if name in instance.__dict__ and (
+            update_fields is None
+            or name in update_fields
+            or field.name in update_fields
+        ):
+            original[name] = deepcopy(instance.__dict__[name])
+
+
+def _protect_save(sender, instance, update_fields, raw, **kwargs):
+    if raw or (instance._state.adding and update_fields is None):
+        return
+    if update_fields is None or sender._fsm_columns.intersection(update_fields):
+        raise ValueError(
+            "Use a transition to save persistent state, or save(update_fields=...) "
+            "for unrelated fields"
+        )
+
+
+def _prepare_persistent_model(sender, **kwargs):
+    """Install companion columns once, after all user fields have been bound."""
+    opts = sender._meta
+    # Historical models already contain the columns as separate migration fields.
+    if sender.__module__ == "__fake__":
+        return
+    columns = set()
+    for field in tuple(opts.local_concrete_fields):
+        if not isinstance(field, FSMField) or not field.persistent:
+            continue
+        name = field.attname
+        columns.add(name)
+        companions = {
+            "version": models.PositiveBigIntegerField(default=0, editable=False),
+            "key": models.CharField(max_length=32, null=True, editable=False),
+            "transition": models.CharField(max_length=255, null=True, editable=False),
+        }
+        for suffix, companion in companions.items():
+            attr = f"{name}_{suffix}"
+            if hasattr(sender, attr):
+                raise ImproperlyConfigured(
+                    f"{sender.__name__}.{attr} is reserved by {name}"
+                )
+            sender.add_to_class(attr, companion)
+            columns.add(attr)
+        index = models.Index(fields=[name, name + "_key"])
+        index.set_name_with_model(sender)
+        opts.indexes = [*opts.indexes, index]
+        opts.original_attrs["indexes"] = opts.indexes
+
+    sender._fsm_columns = frozenset(columns)
+    post_init.connect(_snapshot, sender=sender)
+    post_save.connect(_snapshot, sender=sender)
+    pre_save.connect(_protect_save, sender=sender)
+
+    # Django doesn't emit a signal for refresh_from_db (including deferred reads).
+    refresh = sender.refresh_from_db
+
+    @wraps(refresh)
+    def refresh_from_db(self, using=None, fields=None, **kw):
+        if fields is not None:
+            fields = tuple(fields)
+        self._fsm_loading = True
+        try:
+            result = refresh(self, using=using, fields=fields, **kw)
+        finally:
+            self._fsm_loading = False
+        _snapshot(sender, self, fields)
+        return result
+
+    sender.refresh_from_db = refresh_from_db
+
+
+def _read_state(field, obj) -> StateData:
+    name = field.attname
+    return StateData(
+        field._state.stored_value(obj),
+        getattr(obj, name + "_version"),
+        getattr(obj, name + "_key"),
+        getattr(obj, name + "_transition"),
+    )
+
+
+def _columns(name, data):
+    return {
+        name: data.value,
+        name + "_version": data.version,
+        name + "_key": data.key,
+        name + "_transition": data.transition,
+    }
+
+
+def _business_fields(model):
+    return {
+        field.attname
+        for field in model._meta.local_concrete_fields
+        if not field.primary_key
+        and not field.generated
+        and field.attname not in model._fsm_columns
+    }
+
+
+def _field_selection(model, transition):
+    fields = _business_fields(model)
+
+    def resolve(names):
+        if names is None:
+            return set(fields)
+        if isinstance(names, str) or not isinstance(names, (list, tuple)):
+            raise TypeError("Expected a list or tuple of local field names")
+        unknown = set(names).difference(fields)
+        if unknown:
+            raise ValueError(f"Expected local business fields, got {unknown}")
+        return set(names)
+
+    inputs = resolve(transition.inputs)
+    results = resolve(transition.results)
+    return inputs | results, results
+
+
+def _write_database(obj):
+    if obj._state.adding or obj.pk is None:
+        raise ValueError("Save the model before running a persistent transition")
+    # bulk_create may populate an AutoField without emitting post_save.
+    # Never adopt a new primary key from a mutable instance as its baseline.
+    if obj._fsm_original.get(obj._meta.pk.attname) is None:
+        raise ValueError(
+            "Call refresh_from_db() after bulk_create() assigns a primary key"
+        )
+    if obj._meta.parents or len(obj._meta.pk_fields) != 1:
+        raise ValueError(
+            "Persistent transitions require a single table and primary key"
+        )
+    using = router.db_for_write(type(obj), instance=obj)
+    if using != obj._state.db:
+        raise ValueError(
+            "Load the instance from the write database before transitioning"
+        )
+    if not transaction.get_autocommit(using):
+        raise RuntimeError("Run persistent transitions outside a database transaction")
+    return using
+
+
+def _store_state(field, obj, previous, current, transition):
+    using = _write_database(obj)
+    model = type(obj)
+    descriptor = getattr(model, transition)._descriptor
+    rule = descriptor.get_transition(previous.value)
+    compared, results = _field_selection(model, rule)
+    original = obj._fsm_original
+    expected = _columns(field.attname, previous)
+    expected[obj._meta.pk.attname] = obj.pk
+    if any(
+        name not in original or original[name] != value
+        for name, value in expected.items()
+    ):
+        raise ConcurrentTransition("Persistent identity changed on the instance")
+
+    changes = _columns(field.attname, current)
+    nulls = models.Q()
+    for name in compared:
+        if name not in original or name not in obj.__dict__:
+            raise ValueError(f"Load {name} before running a persistent transition")
+        value = obj.__dict__[name]
+        if original[name] is None:
+            # SQL NULL and JSON null both load as Python None.
+            match = models.Q(**{name + "__isnull": True})
+            if isinstance(model._meta.get_field(name), models.JSONField):
+                json_null = models.JSONNull() if hasattr(models, "JSONNull") else None
+                match |= models.Q(**{name: json_null})
+            nulls &= match
+        else:
+            if hasattr(original[name], "resolve_expression"):
+                raise ValueError(
+                    f"Reload {name} before running a persistent transition"
+                )
+            expected[name] = original[name]
+        if value != original[name]:
+            if name not in results or current.key is not None:
+                raise ConcurrentTransition(f"Input {name} changed")
+            if hasattr(value, "resolve_expression"):
+                raise ValueError("Persistent results must be concrete values")
+            changes[name] = value
+
+    # Bypass default manager joins. A joined UPDATE may put the version check
+    # in a snapshot subquery, allowing two waiting PostgreSQL writers to win.
+    rows = models.QuerySet(model=model, using=using).filter(nulls, **expected)
+    if descriptor.row_guard is not None:
+        condition = _require_sync(descriptor.row_guard(obj), "a synchronous guard")
+        if not isinstance(condition, models.Exists):
+            raise TypeError("A persistent guard must return Exists")
+        rows = rows.filter(condition)
+
+    # Even an Exists can introduce a join through OuterRef("parent__field").
+    if rows.query.count_active_tables() != 1:
+        raise ValueError("Persistent updates cannot join related tables")
+
+    def sync_instance():
+        obj.__dict__.update(changes)
+        original.update(deepcopy(changes))
+
+    with transaction.atomic(using=using, durable=True):
+        if rows.update(**changes) != 1:
+            raise ConcurrentTransition("Persistent state or inputs changed")
+        # Run first, even when an application callback subsequently raises.
+        transaction.on_commit(sync_instance, using=using)
+        if current.key is None and descriptor.commit_hook is not None:
+            _require_sync(descriptor.commit_hook(obj), "a synchronous commit hook")
+            if transaction.get_rollback(using):
+                raise transaction.TransactionManagementError(
+                    "Persistent commit hook marked the transaction for rollback"
+                )
 
 
 class FSMModelMixin(_ModelBase):
