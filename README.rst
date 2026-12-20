@@ -279,7 +279,7 @@ see a worker resume after a crash.
 See the `SQLite store <https://github.com/viewflow/django-fsm/blob/efda4db05cb0c46c03ca4faa8dbacbc97da1e340/tests/durable/durable_payment.py>`_,
 `recovery decisions <https://github.com/viewflow/django-fsm/blob/efda4db05cb0c46c03ca4faa8dbacbc97da1e340/tests/durable/payment_recovery.py>`_,
 `payment and notification flow <https://github.com/viewflow/django-fsm/blob/efda4db05cb0c46c03ca4faa8dbacbc97da1e340/tests/durable/payment_flow.py>`_ and
-`Django marketplace <https://github.com/viewflow/django-fsm/blob/efda4db05cb0c46c03ca4faa8dbacbc97da1e340/tests/marketplace/models.py>`_ for complete examples.
+`Django marketplace with manual storage <https://github.com/viewflow/django-fsm/blob/efda4db05cb0c46c03ca4faa8dbacbc97da1e340/tests/marketplace/models.py>`_ for complete examples.
 
 Django models
 -------------
@@ -464,19 +464,68 @@ hook. Insert an outbox row for notifications that must survive a crash.
 
 Automatic comparison covers one table with a single primary key. Use
 local names such as ``order_id``. A foreign key does not freeze its parent.
-An optional ``@charge.guard`` method can return a correlated ``models.Exists``
-condition checked on each write. Reference only local columns in ``OuterRef``.
+
+Use ``conditions`` to decide whether a transition can start. A failed
+condition makes ``can_proceed()`` false and a call raises
+``TransitionConditionsUnmet``. A retry checks conditions again. Verified
+reconciliation skips them because the external effect already happened.
+
+Use ``guards`` when a related row must still match at write time. For
+example, a payout worker may hold a cached copy of the order.
+
+.. code-block:: python
+
+    def can_transfer(self):
+        return not self.transfer_id and bool(self.order.charge_id)
+
+    def captured_charge(self):
+        return models.Exists(Order.objects.filter(
+            pk=models.OuterRef("order_id"), charge_id=self.order.charge_id,
+        ))
+
+    @state.transition(source="pending", target="transferred",
+                      conditions=[can_transfer], guards=[captured_charge])
+    def transfer(self, bank):
+        self.transfer_id = bank.transfer(
+            self.transfer.key, amount=self.amount, charge_id=self.order.charge_id,
+        )
+
+Each guard returns a ``models.Exists`` expression. Django combines them
+with ``AND`` in the same conditional update on claim, renewal and completion,
+including reconciliation. Reference only local columns in ``OuterRef``.
+A failed match raises ``ConcurrentTransition``. These checks are separate
+from the ``can_proceed()`` preview. They do not lock a parent across a
+provider request.
 
 Direct state assignment and full saves of existing instances are blocked.
 Use ``save(update_fields=[...])`` for unrelated edits. Bulk updates and raw SQL
 bypass this protection. Reload after conflicts or errors. The adapter supports
 ``FSMField`` without proxy states. Use the standalone callbacks for other layouts.
 
-From a checkout, run ``python -m tests.marketplace.demo`` for a payout
-worker crash and ``python -m unittest -v tests.marketplace.test_integrations``
-for checkout, transfer compensation, webhook redelivery and delayed order
-checks. The models in ``tests/marketplace/integrations.py`` use a separate
-local receiver database and need no credentials.
+Runnable Django examples
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+From a checkout with Django installed, run any example below. Each folder
+contains a model, a demo and tests. The demos use temporary SQLite databases
+for the application and the simulated services. No credentials or broker are
+required.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 44 56
+
+   * - Command
+     - What to watch
+   * - ``python -m tests.checkout.demo``
+     - A worker dies after payment. A later scan ships the order once.
+   * - ``python -m tests.transfer.demo``
+     - A lost credit reply needs verification. Only a confirmed rejection triggers a refund.
+   * - ``python -m tests.webhooks.demo``
+     - One receiver accepts a webhook before a crash. Other deliveries continue.
+   * - ``python -m tests.order_validation.demo``
+     - Independent checks finish while the fraud response is delayed.
+   * - ``python -m tests.marketplace.demo``
+     - Payouts use conditions, database guards and atomic related writes.
 
 Async transitions
 -----------------

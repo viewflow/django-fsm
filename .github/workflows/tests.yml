@@ -22,7 +22,7 @@ jobs:
         run: python -m pip install -e '.[rest]' 'django-viewflow>=2.5,<3' 'Django==5.2.*'
       - run: python tests/manage.py test testapp django_fsm.tests --noinput
       - run: python -m unittest tests.marketplace.test_sqlite
-      - run: python -m unittest tests.marketplace.test_integrations
+      - run: python -m django test tests.checkout tests.transfer tests.webhooks tests.order_validation --settings=tests.example_settings
   marketplace-postgres:
     runs-on: ubuntu-latest
     services:

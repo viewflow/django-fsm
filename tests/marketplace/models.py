@@ -49,16 +49,20 @@ class Order(models.Model):
     def inputs(self):
         return dict(intent=self.intent, shares=allocation(self.shares))
 
+    def can_capture(self):
+        return (
+            not self.charge_id
+            and bool(self.shares)
+            and all(type(n) is int and n > 0 for n in self.shares.values())
+        )
+
     @state.transition(
-        source=Status.AUTHORIZED, target=Status.PAID, results=["charge_id"]
+        source=Status.AUTHORIZED,
+        target=Status.PAID,
+        conditions=[can_capture],
+        results=["charge_id"],
     )
     def capture(self, stripe):
-        if self.charge_id:
-            raise RecoveryConflict("Order already has a charge reference")
-        if not self.shares or any(
-            type(n) is not int or n <= 0 for n in self.shares.values()
-        ):
-            raise ValueError("Expected positive seller allocations")
         self.charge_id = stripe.capture(self.capture.key, **self.inputs())
 
     @capture.commit
@@ -69,7 +73,7 @@ class Order(models.Model):
         """Apply an already confirmed capture without sending it again."""
         if (
             self.state != self.Status.AUTHORIZED
-            or self.charge_id
+            or not self.can_capture()
             or self.state_transition != "capture"
             or not self.state_key
         ):
@@ -121,28 +125,16 @@ class Payout(models.Model):
             models.UniqueConstraint(fields=["order", "seller"], name="one_per_seller")
         ]
 
-    def validate_inputs(self):
-        if not self.order.charge_id:
-            raise RecoveryConflict("A payout requires a captured charge")
-        if self.order.shares.get(self.seller) != self.amount:
-            raise RecoveryConflict("Payout differs from the authorized allocation")
-
-    @state.transition(
-        source=Status.PENDING, target=Status.TRANSFERRED, results=["transfer_id"]
-    )
-    def transfer(self, stripe):
-        if self.transfer_id:
-            raise RecoveryConflict("Payout already has a transfer reference")
-        self.transfer_id = stripe.transfer(
-            self.transfer.key,
-            seller=self.seller,
-            amount=self.amount,
-            charge_id=self.order.charge_id,
+    def authorized(self):
+        return (
+            bool(self.order.charge_id)
+            and self.order.shares.get(self.seller) == self.amount
         )
 
-    @transfer.guard
+    def can_transfer(self):
+        return not self.transfer_id and self.authorized()
+
     def captured_charge(self):
-        self.validate_inputs()
         return models.Exists(
             Order.objects.filter(
                 pk=models.OuterRef("order_id"),
@@ -151,20 +143,37 @@ class Payout(models.Model):
             )
         )
 
+    @state.transition(
+        source=Status.PENDING,
+        target=Status.TRANSFERRED,
+        conditions=[can_transfer],
+        guards=[captured_charge],
+        results=["transfer_id"],
+    )
+    def transfer(self, stripe):
+        self.transfer_id = stripe.transfer(
+            self.transfer.key,
+            seller=self.seller,
+            amount=self.amount,
+            charge_id=self.order.charge_id,
+        )
+
     @transfer.commit
     def check_transfer(self):
+        # Reconciliation skips admission conditions.
+        if not self.authorized():
+            raise RecoveryConflict("No matching authorized payout")
         reference(self.transfer_id)
 
     def verify(self, stripe):
         """The receiver must verify the reference and exact request, or raise."""
         if (
             self.state != self.Status.PENDING
-            or self.transfer_id
+            or not self.can_transfer()
             or self.state_transition != "transfer"
             or not self.state_key
         ):
             raise RecoveryConflict("No pending transfer to verify")
-        self.validate_inputs()
         self.transfer_id = stripe.transfer.lookup(
             self.state_key,
             dict(

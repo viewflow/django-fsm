@@ -14,7 +14,7 @@ import asyncio
 import inspect
 from copy import deepcopy
 from functools import partial, partialmethod, wraps
-from typing import Any, List, Optional, TYPE_CHECKING
+from typing import Any, Callable, List, Optional, TYPE_CHECKING
 
 from asgiref.sync import sync_to_async
 from django.core.exceptions import ImproperlyConfigured
@@ -40,6 +40,7 @@ from .base import (
     has_transition_perm as has_transition_perm,
 )
 from .persistence import StateData
+from .this_object import ThisObject, this
 from .typing import Condition, Permission
 from .signals import post_transition, pre_transition
 
@@ -116,9 +117,15 @@ class _FSMFieldState(State):
         self._field.set_state(instance, value)
 
 
+_Guard = Callable[[Any], models.Exists] | ThisObject
+
+
 class _FSMTransition(Transition):
-    def __init__(self, *args, on_error=None, inputs=None, results=None, **kwargs):
+    def __init__(
+        self, *args, on_error=None, inputs=None, results=None, guards=None, **kwargs
+    ):
         self.inputs, self.results = inputs, results
+        self.guards = tuple(guards or ())
         super().__init__(*args, **kwargs)
         self.on_error = on_error
 
@@ -156,6 +163,7 @@ class _FSMTransitionInfo(_FSMTransition):
             on_error=item.on_error,
             inputs=item.inputs,
             results=item.results,
+            guards=item.guards,
         )
 
     def __eq__(self, other):
@@ -275,7 +283,7 @@ class _FSMTransitionDescriptor(TransitionDescriptor):
     def __init__(self, field, func):
         super().__init__(None, func)
         self._field = field
-        self.commit_hook = self.row_guard = None
+        self.commit_hook = None
 
     def commit(self, func):
         if _is_async_or_generator(func):
@@ -283,14 +291,6 @@ class _FSMTransitionDescriptor(TransitionDescriptor):
         if self.commit_hook is not None:
             raise TypeError("Only one commit hook per transition")
         self.commit_hook = func
-        return func
-
-    def guard(self, func):
-        if _is_async_or_generator(func):
-            raise TypeError("Expected a synchronous row guard")
-        if self.row_guard is not None:
-            raise TypeError("Only one guard per transition")
-        self.row_guard = func
         return func
 
     def __get__(self, instance: Any, owner: Any = None) -> Any:
@@ -311,14 +311,10 @@ class _FSMTransitionDescriptor(TransitionDescriptor):
                         "Use reconcile(via=...) instead of on_error with persistent transitions"
                     )
             return _PersistentFieldMethod(field._state, self._func, self, instance)
-        if (
-            self.commit_hook
-            or self.row_guard
-            or any(
-                isinstance(rule, _FSMTransition)
-                and (rule.inputs is not None or rule.results is not None)
-                for rule in self.get_transitions()
-            )
+        if self.commit_hook or any(
+            isinstance(rule, _FSMTransition)
+            and (rule.inputs is not None or rule.results is not None or rule.guards)
+            for rule in self.get_transitions()
         ):
             raise TypeError("Storage options require persistent=True")
         return _FSMTransitionBoundMethod(field._state, self._func, self, instance)
@@ -347,6 +343,7 @@ def _field_transition(
     on_error,
     inputs,
     results,
+    guards,
 ):
     if target is None:
         raise ValueError(
@@ -382,6 +379,7 @@ def _field_transition(
                     on_error=on_error,
                     inputs=inputs,
                     results=results,
+                    guards=guards,
                 )
             )
         return descriptor
@@ -566,6 +564,7 @@ class FSMFieldMixin(_FieldBase):
         *,
         inputs: Optional[List[str]] = None,
         results: Optional[List[str]] = None,
+        guards: Optional[List[_Guard]] = None,
     ) -> Any:
         return _field_transition(
             self,
@@ -578,6 +577,7 @@ class FSMFieldMixin(_FieldBase):
             on_error,
             inputs,
             results,
+            guards,
         )
 
 
@@ -834,8 +834,10 @@ def _store_state(field, obj, previous, current, transition):
     rows = models.QuerySet(model=model, using=using).filter(
         nulls, pk=obj.pk, **expected
     )
-    if descriptor.row_guard is not None:
-        condition = _require_sync(descriptor.row_guard(obj), "a synchronous guard")
+    for guard in rule.guards:
+        condition = _require_sync(
+            this.resolve(model, guard)(obj), "a synchronous guard"
+        )
         if not isinstance(condition, models.Exists):
             raise TypeError("A persistent guard must return Exists")
         rows = rows.filter(condition)
@@ -1033,6 +1035,7 @@ def transition(
     label: Optional[str] = None,
     inputs: Optional[List[str]] = None,
     results: Optional[List[str]] = None,
+    guards: Optional[List[_Guard]] = None,
 ) -> Any:
     """django-fsm-compatible decorator: ``@transition(field=state, source=..., target=...)``.
 
@@ -1056,4 +1059,5 @@ def transition(
         on_error,
         inputs,
         results,
+        guards,
     )

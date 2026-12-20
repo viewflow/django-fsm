@@ -12,6 +12,7 @@ from django_fsm import (
     FSMField,
     RecoveryConflict,
     RecoveryRequired,
+    this,
     transition,
 )
 
@@ -59,6 +60,20 @@ class Payment(Payable):
         if not self.receipt:
             raise ValueError("Missing receipt")
 
+    def has_invoice(self):
+        return models.Exists(Invoice.objects.filter(payment_id=models.OuterRef("pk")))
+
+    @transition(
+        field=shipping, source="new", target="sent", guards=[has_invoice, this.is_paid]
+    )
+    def dispatch(self, provider):
+        provider(self.dispatch.key)
+
+    def is_paid(self):
+        return models.Exists(
+            Payment.objects.filter(pk=models.OuterRef("pk"), state="paid")
+        )
+
     @shipping.transition(source="new", target="sent", results=[])
     def ship(self):
         pass
@@ -86,6 +101,44 @@ class PersistentFieldTests(TransactionTestCase):
 
     def setUp(self):
         self.payment = Payment.objects.create()
+
+    def test_guards_are_combined_and_checked_on_every_write(self):
+        p = self.payment
+        provider = Mock()
+        self.assertTrue(p.dispatch.can_proceed())  # Preview checks conditions only.
+        Invoice.objects.create(payment=p, receipt="one")
+        with self.assertRaises(ConcurrentTransition):
+            p.dispatch(provider)  # Invoice exists, payment missing.
+        Invoice.objects.all().delete()
+        p.charge(lambda amount, key: "paid")
+        with self.assertRaises(ConcurrentTransition):
+            p.dispatch(provider)  # Payment exists, invoice missing.
+        provider.assert_not_called()
+        Invoice.objects.create(payment=p, receipt="two")
+
+        def lose_invoice(key):
+            Invoice.objects.all().delete()
+
+        with self.assertRaises(ConcurrentTransition):
+            p.dispatch(lose_invoice)  # Claim succeeded, completion lost its guard.
+        p.refresh_from_db()
+        key = p.shipping_key
+        self.assertTrue(key)
+        with self.assertRaises(ConcurrentTransition):
+            p.dispatch.retry(key, provider)
+        provider.assert_not_called()
+        with self.assertRaises(ConcurrentTransition):
+            p.dispatch.reconcile(key)
+        Invoice.objects.create(payment=p, receipt="three")
+        p.dispatch.reconcile(key)
+        self.assertEqual(p.shipping, "sent")
+
+    def test_guard_requires_a_correlated_expression(self):
+        (rule,) = Payment.dispatch.get_transitions()
+        with patch.object(rule, "guards", (lambda obj: True,)):
+            with self.assertRaisesRegex(TypeError, "Exists"):
+                self.payment.dispatch(Mock())
+        self.assertIsNone(self.payment.shipping_key)
 
     def test_hook_catching_integrity_error_cannot_report_success(self):
         def broken_hook(payment):

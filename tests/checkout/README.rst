@@ -1,0 +1,18 @@
+Checkout after a lost dispatch job
+==================================
+
+Read models.py for the reserve, pay and dispatch transitions. In demo.py
+the worker exits immediately after committing the payment, before it can
+schedule shipping. The next worker scans paid orders twice. The receipt
+survives and the receiver records one payment and one shipment.
+
+The tests also cover releasing a reservation after a confirmed decline.
+A timeout alone leaves the reservation in place.
+
+Run from the repository root with Django installed. Both the app and the
+fake receiver use temporary SQLite databases. No network access is needed.
+
+.. code-block:: console
+
+    python -m tests.checkout.demo
+    python -m django test tests.checkout --settings=tests.example_settings

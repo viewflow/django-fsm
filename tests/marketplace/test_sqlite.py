@@ -275,7 +275,11 @@ class Marketplace(unittest.TestCase):
         self.assertEqual(self.bank.calls(), 7)
 
     def test_stale_and_drift(self):
-        from django_fsm import ConcurrentTransition, RecoveryConflict, RecoveryRequired
+        from django_fsm import (
+            ConcurrentTransition,
+            TransitionConditionsUnmet,
+            RecoveryRequired,
+        )
 
         stale = self.Order.objects.get(pk=self.order.pk)
         self.order.capture(self.bank)
@@ -295,7 +299,7 @@ class Marketplace(unittest.TestCase):
             p.verify(self.bank)
         self.Payout.objects.filter(pk=p.pk).update(amount=99)
         p.refresh_from_db()
-        with self.assertRaises(RecoveryConflict):
+        with self.assertRaises(TransitionConditionsUnmet):
             p.transfer.retry(p.state_key, self.bank)
         self.assertEqual(self.bank.calls(), 2)
 
@@ -320,14 +324,14 @@ class Marketplace(unittest.TestCase):
         self.assertEqual(self.order.payouts.count(), 5)
 
     def test_seller_amount_frozen_before_first_transfer(self):
-        from django_fsm import RecoveryConflict
+        from django_fsm import TransitionConditionsUnmet
 
         self.order.capture(self.bank)
         self.order.prepare_payouts()
         p = self.order.payouts.get(seller="acct_1")
         self.Payout.objects.filter(pk=p.pk).update(amount=999)
         p.refresh_from_db()
-        with self.assertRaises(RecoveryConflict):
+        with self.assertRaises(TransitionConditionsUnmet):
             p.transfer(self.bank)
         self.assertEqual(self.bank.calls(), 1)
 
@@ -480,7 +484,7 @@ class Marketplace(unittest.TestCase):
         stripe.transfer.lookup.assert_not_called()
 
     def test_claim_checks_parent_charge_even_outside_worker(self):
-        from django_fsm import ConcurrentTransition, RecoveryConflict
+        from django_fsm import ConcurrentTransition, TransitionConditionsUnmet
 
         self.order.capture(self.bank)
         self.order.prepare_payouts()
@@ -490,7 +494,7 @@ class Marketplace(unittest.TestCase):
             payout.transfer(self.bank)
         self.Order.objects.filter(pk=self.order.pk).update(charge_id="")
         payout = self.Payout.objects.get(pk=payout.pk)
-        with self.assertRaises(RecoveryConflict):
+        with self.assertRaises(TransitionConditionsUnmet):
             payout.transfer(self.bank)
         payout.refresh_from_db()
         self.assertIsNone(payout.state_key)
@@ -561,7 +565,8 @@ class Marketplace(unittest.TestCase):
                 self.Order.objects.filter(charge_id=models.OuterRef("order__charge_id"))
             )
 
-        with patch.object(self.Payout.transfer._descriptor, "row_guard", unsafe):
+        (rule,) = self.Payout.transfer.get_transitions()
+        with patch.object(rule, "guards", (unsafe,)):
             with self.assertRaisesRegex(ValueError, "join"):
                 payout.transfer(self.bank)
         self.assertEqual(self.bank.calls(), 1)
@@ -591,3 +596,29 @@ class Marketplace(unittest.TestCase):
             payout.transfer(self.bank)
         self.assertEqual(self.bank.calls("acct_1"), 0)
         self.assertIsNone(payout.state_key)
+
+    def test_admission_checks_run_before_claiming(self):
+        from django_fsm import TransitionConditionsUnmet
+
+        for shares, charge_id in (
+            ({}, ""),
+            ({"acct": -5}, ""),
+            (self.shares, "charged"),
+        ):
+            with self.subTest(shares=shares, charge_id=charge_id):
+                self.order.shares, self.order.charge_id = shares, charge_id
+                self.assertFalse(self.order.capture.can_proceed())
+                with self.assertRaises(TransitionConditionsUnmet):
+                    self.order.capture(self.bank)
+                self.assertIsNone(self.order.state_key)
+        self.assertEqual(self.bank.calls(), 0)
+        self.order.refresh_from_db()
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        payout = self.order.payouts.first()
+        payout.transfer_id = "sent"
+        self.assertFalse(payout.transfer.can_proceed())
+        with self.assertRaises(TransitionConditionsUnmet):
+            payout.transfer(self.bank)
+        self.assertIsNone(payout.state_key)
+        self.assertEqual(self.bank.calls(), 1)
