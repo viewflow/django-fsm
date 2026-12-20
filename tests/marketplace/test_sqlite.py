@@ -72,12 +72,12 @@ class Marketplace(unittest.TestCase):
             self.order.capture(broken)
         order = self.Order.objects.get(pk=self.order.pk)
         self.assertEqual((order.state, order.charge_id), ("authorized", ""))
-        key = order.read().key
+        key = order.state_key
         self.assertTrue(key)
         with self.assertRaises(ValueError):
             order.verify(broken)
         order = self.Order.objects.get(pk=self.order.pk)
-        self.assertEqual((order.state, order.read().key), ("authorized", key))
+        self.assertEqual((order.state, order.state_key), ("authorized", key))
         order.verify(self.bank)
         order = self.Order.objects.get(pk=self.order.pk)
         self.assertEqual((order.state, order.charge_id), ("paid", "ch_pi_1"))
@@ -92,15 +92,17 @@ class Marketplace(unittest.TestCase):
             payout.transfer(broken)
         payout = self.order.payouts.get(pk=payout.pk)
         self.assertEqual((payout.state, payout.transfer_id), ("pending", ""))
-        key = payout.read().key
+        key = payout.state_key
         self.assertTrue(key)
         with self.assertRaises(ValueError):
             payout.verify(broken)
         payout = self.order.payouts.get(pk=payout.pk)
-        self.assertEqual((payout.state, payout.read().key), ("pending", key))
+        self.assertEqual((payout.state, payout.state_key), ("pending", key))
         payout.verify(self.bank)
         payout = self.order.payouts.get(pk=payout.pk)
-        self.assertEqual((payout.state, payout.transfer_id), ("transferred", "tr_" + key))
+        self.assertEqual(
+            (payout.state, payout.transfer_id), ("transferred", "tr_" + key)
+        )
         self.assertEqual(self.bank.calls(payout.seller), 1)
 
     def test_reconcile_without_charge_reference_keeps_the_capture_open(self):
@@ -115,12 +117,12 @@ class Marketplace(unittest.TestCase):
         for charge_id in ("", "   "):
             with self.subTest(charge_id=charge_id):
                 order = self.Order.objects.get(pk=self.order.pk)
-                key = order.read().key
+                key = order.state_key
                 order.charge_id = charge_id
                 with self.assertRaises(ValueError):
                     order.capture.reconcile(key)
                 order = self.Order.objects.get(pk=self.order.pk)
-                self.assertEqual((order.state, order.read().key), ("authorized", key))
+                self.assertEqual((order.state, order.state_key), ("authorized", key))
 
     def test_reconcile_without_transfer_reference_keeps_the_payout_open(self):
         from types import SimpleNamespace
@@ -136,11 +138,11 @@ class Marketplace(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             payout.transfer(SimpleNamespace(transfer=lost))
         payout = self.order.payouts.get(pk=payout.pk)
-        key = payout.read().key
+        key = payout.state_key
         with self.assertRaises(ValueError):
             payout.transfer.reconcile(key)
         payout = self.order.payouts.get(pk=payout.pk)
-        self.assertEqual((payout.state, payout.read().key), ("pending", key))
+        self.assertEqual((payout.state, payout.state_key), ("pending", key))
 
     def test_order_taken_by_another_worker_does_not_stop_the_payouts(self):
         from tests.marketplace.models import process_order
@@ -165,7 +167,7 @@ class Marketplace(unittest.TestCase):
             self.order.capture(SimpleNamespace(capture=capture))
         order = self.Order.objects.get(pk=self.order.pk)
         self.assertEqual((order.state, order.charge_id), ("authorized", "ch_other"))
-        self.assertTrue(order.read().key)
+        self.assertTrue(order.state_key)
 
     def test_allocation_key_order_does_not_matter(self):
         order = self.Order.objects.get(pk=self.order.pk)
@@ -225,15 +227,15 @@ class Marketplace(unittest.TestCase):
                 "acct_5": "transferred",
             },
         )
-        self.assertTrue(self.order.payouts.get(seller="acct_2").read().key)
+        self.assertTrue(self.order.payouts.get(seller="acct_2").state_key)
 
     def test_order_and_payout_restore_their_own_status(self):
         self.order.capture(self.bank)
         self.order.prepare_payouts()
         self.order.refresh_from_db()
         payout = self.order.payouts.first()
-        self.assertIs(self.order.fsm, self.Order.Status.SETTLING)
-        self.assertIs(payout.fsm, self.Payout.Status.PENDING)
+        self.assertIs(self.order.state, self.Order.Status.SETTLING)
+        self.assertIs(payout.state, self.Payout.Status.PENDING)
         self.assertEqual((self.order.state, payout.state), ("settling", "pending"))
 
     def test_reconcile_after_crash(self):
@@ -241,7 +243,7 @@ class Marketplace(unittest.TestCase):
 
         self.crash()
         p = self.order.payouts.get(seller="acct_3")
-        self.assertTrue(p.read().key)
+        self.assertTrue(p.state_key)
         self.assertEqual(self.order.payouts.filter(state="transferred").count(), 2)
         self.order.refresh_from_db()
         self.assertEqual(self.order.state, "settling")
@@ -264,7 +266,7 @@ class Marketplace(unittest.TestCase):
         self.crash()
         self.order.refresh_from_db()
         p = self.order.payouts.get(seller="acct_3")
-        p.transfer.retry(p.read().key, self.bank)
+        p.transfer.retry(p.state_key, self.bank)
         process_order(self.order, self.bank)
         self.assertEqual(self.order.state, "settled")
         self.assertEqual(self.bank.calls("acct_3"), 2)
@@ -294,7 +296,7 @@ class Marketplace(unittest.TestCase):
         self.Payout.objects.filter(pk=p.pk).update(amount=99)
         p.refresh_from_db()
         with self.assertRaises(RecoveryConflict):
-            p.transfer.retry(p.read().key, self.bank)
+            p.transfer.retry(p.state_key, self.bank)
         self.assertEqual(self.bank.calls(), 2)
 
     def test_atomic_prepare(self):
@@ -418,7 +420,7 @@ class Marketplace(unittest.TestCase):
         with self.assertRaises(RecoveryConflict):
             p.verify(stripe)
         stripe.transfer.lookup.assert_not_called()
-        p.operation = {"key": "wrong", "transition": "other"}
+        p.state_key, p.state_transition = "wrong", "other"
         with self.assertRaises(RecoveryConflict):
             p.verify(stripe)
         stripe.transfer.lookup.assert_not_called()
@@ -491,7 +493,7 @@ class Marketplace(unittest.TestCase):
         with self.assertRaises(RecoveryConflict):
             payout.transfer(self.bank)
         payout.refresh_from_db()
-        self.assertIsNone(payout.read().key)
+        self.assertIsNone(payout.state_key)
         self.assertEqual(self.bank.calls(), 1)
 
     def test_worker_refreshes_parent_before_payout_scan(self):
@@ -544,4 +546,35 @@ class Marketplace(unittest.TestCase):
         ]
         self.assertEqual(len(claims), 1)
         self.assertNotIn("IN (SELECT", claims[0])
-        self.assertIn('"marketplace_payout"."version" = 0', claims[0])
+        self.assertIn('"marketplace_payout"."state_version" = 0', claims[0])
+
+    def test_guard_cannot_join_the_update_through_outer_ref(self):
+        from unittest.mock import patch
+        from django.db import models
+
+        self.order.capture(self.bank)
+        self.order.prepare_payouts()
+        payout = self.order.payouts.first()
+
+        def unsafe(row):
+            return models.Exists(
+                self.Order.objects.filter(charge_id=models.OuterRef("order__charge_id"))
+            )
+
+        with patch.object(self.Payout.transfer._descriptor, "row_guard", unsafe):
+            with self.assertRaisesRegex(ValueError, "join"):
+                payout.transfer(self.bank)
+        self.assertEqual(self.bank.calls(), 1)
+        self.assertIsNone(payout.state_key)
+
+    def test_retry_with_empty_receipt_leaves_claim_active(self):
+        self.bank.lose_response = True
+        with self.assertRaises(TimeoutError):
+            self.order.capture(self.bank)
+        self.bank.lose_response = False
+        key = self.order.state_key
+        with self.assertRaises(ValueError):
+            self.order.capture.retry(key, self.empty_reference(self.bank.capture))
+        self.order.refresh_from_db()
+        self.assertEqual((self.order.state_key, self.order.charge_id), (key, ""))
+        self.assertEqual(self.bank.effects(), 1)

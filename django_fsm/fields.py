@@ -18,9 +18,13 @@ from typing import Any, List, Optional, TYPE_CHECKING
 from asgiref.sync import sync_to_async
 from django.db import models
 from django.db.models.query_utils import DeferredAttribute
+from django.db.models.signals import class_prepared
 
+from . import _django_persistence as storage
 from .base import (
     DEFAULT,
+    _PersistentMethod,
+    _is_async_or_generator,
     State,
     StateValue,
     Transition,
@@ -78,15 +82,29 @@ class _FSMFieldState(State):
     """
 
     def __init__(self, field: "FSMFieldMixin"):
-        super().__init__(states=None, default=None)
+        super().__init__(states=None, default=None, persistent=field.persistent)
         self._field = field
+        if field.persistent:
+            self.getter()(partial(storage.record, field))
+            self.setter()(partial(storage.store, field))
 
     @property
     def propname(self) -> str:
         return self._field.attname
 
     def get(self, instance: Any) -> Any:
+        if self._persistence:
+            execution = self._persistence.current(instance)
+            if execution:
+                return execution.value
+        return self.stored_value(instance)
+
+    def stored_value(self, instance: Any) -> Any:
         value = DeferredAttribute(self._field).__get__(instance)
+        if self._field.persistent and isinstance(
+            self._field.default, models.TextChoices
+        ):
+            return type(self._field.default)(value)
         if isinstance(instance, ConcurrentTransitionMixin):
             instance._fsm_initial_states.setdefault(self.propname, value)
         return value
@@ -96,7 +114,8 @@ class _FSMFieldState(State):
 
 
 class _FSMTransition(Transition):
-    def __init__(self, *args, on_error=None, **kwargs):
+    def __init__(self, *args, on_error=None, inputs=None, results=None, **kwargs):
+        self.inputs, self.results = inputs, results
         super().__init__(*args, **kwargs)
         self.on_error = on_error
 
@@ -132,6 +151,8 @@ class _FSMTransitionInfo(_FSMTransition):
             item.permission,
             item.custom,
             on_error=item.on_error,
+            inputs=item.inputs,
+            results=item.results,
         )
 
     def __eq__(self, other):
@@ -236,12 +257,38 @@ class _FSMTransitionBoundMethod(TransitionBoundMethod):
             post_transition.send(**self.success_signal())
 
 
+class _PersistentFieldMethod(_PersistentMethod):
+    class Wrapper(TransitionBoundMethod.Wrapper):
+        def lookup(self):
+            obj = self.parent._instance
+            storage.write_database(obj)
+            super().lookup()
+            storage.selection(type(obj), self.transition)
+
+
 class _FSMTransitionDescriptor(TransitionDescriptor):
     """Resolve the model field on binding, including inherited mixin methods."""
 
     def __init__(self, field, func):
         super().__init__(None, func)
         self._field = field
+        self.commit_hook = self.row_guard = None
+
+    def commit(self, func):
+        if _is_async_or_generator(func):
+            raise TypeError("Expected a synchronous commit hook")
+        if self.commit_hook is not None:
+            raise TypeError("Only one commit hook per transition")
+        self.commit_hook = func
+        return func
+
+    def guard(self, func):
+        if _is_async_or_generator(func):
+            raise TypeError("Expected a synchronous row guard")
+        if self.row_guard is not None:
+            raise TypeError("Only one guard per transition")
+        self.row_guard = func
+        return func
 
     def __get__(self, instance: Any, owner: Any = None) -> Any:
         if owner is None:
@@ -252,6 +299,25 @@ class _FSMTransitionDescriptor(TransitionDescriptor):
             raise TypeError(f"{owner.__name__}.{name} is not an FSM field")
         if instance is None:
             return TransitionMethod(field._state, self._func, self, owner)
+        if field.persistent:
+            field._state._check_sync(self._func, "transition")
+            for rule in self.get_transitions():
+                field._state._check_transition_hooks(rule.conditions, rule.target)
+                if rule.on_error is not None:
+                    raise TypeError(
+                        "Use reconcile(via=...) instead of on_error with persistent transitions"
+                    )
+            return _PersistentFieldMethod(field._state, self._func, self, instance)
+        if (
+            self.commit_hook
+            or self.row_guard
+            or any(
+                isinstance(rule, _FSMTransition)
+                and (rule.inputs is not None or rule.results is not None)
+                for rule in self.get_transitions()
+            )
+        ):
+            raise TypeError("Storage options require persistent=True")
         return _FSMTransitionBoundMethod(field._state, self._func, self, instance)
 
     def get_transition(self, source_state):
@@ -268,7 +334,16 @@ def _has_django_permission(permission, instance, user):
 
 
 def _field_transition(
-    field, source, target, label, conditions, permission, custom, on_error
+    field,
+    source,
+    target,
+    label,
+    conditions,
+    permission,
+    custom,
+    on_error,
+    inputs,
+    results,
 ):
     if target is None:
         raise ValueError(
@@ -302,6 +377,8 @@ def _field_transition(
                     permission,
                     custom,
                     on_error=on_error,
+                    inputs=inputs,
+                    results=results,
                 )
             )
         return descriptor
@@ -342,10 +419,14 @@ class FSMFieldMixin(_FieldBase):
         self,
         *args: Any,
         protected: bool = False,
+        persistent: bool = False,
         enforce_initial: bool = False,
         state_choices=None,
         **kwargs: Any,
     ):
+        if persistent and (not isinstance(self, FSMField) or state_choices is not None):
+            raise TypeError("Persistence requires an FSMField without proxy states")
+        self.persistent = persistent
         self.protected = protected
         self.enforce_initial = enforce_initial
         self.state_choices = tuple(state_choices) if state_choices is not None else None
@@ -367,6 +448,8 @@ class FSMFieldMixin(_FieldBase):
 
     def deconstruct(self):
         name, path, args, kwargs = super().deconstruct()
+        if self.persistent:
+            kwargs["persistent"] = True
         if self.protected:
             kwargs["protected"] = True
         if self.enforce_initial:
@@ -381,6 +464,8 @@ class FSMFieldMixin(_FieldBase):
     ) -> None:
         super().contribute_to_class(cls, name, private_only=private_only, **kwargs)
         setattr(cls, self.attname, self)
+        if self.persistent:
+            class_prepared.connect(storage.prepare_model, sender=cls)
         for prefix, helper in (
             ("get_all", get_all_FIELD_transitions),
             ("get_available", get_available_FIELD_transitions),
@@ -389,6 +474,12 @@ class FSMFieldMixin(_FieldBase):
             setattr(
                 cls, f"{prefix}_{name}_transitions", partialmethod(helper, field=self)
             )
+
+    def ready(self, value):
+        """Filter fresh work. A competing worker may still win the claim."""
+        if not self.persistent:
+            raise TypeError("ready() requires persistent=True")
+        return models.Q(**{self.attname: value, self.attname + "_key__isnull": True})
 
     def get_state(self, instance):
         return self._state.get(instance)
@@ -441,7 +532,11 @@ class FSMFieldMixin(_FieldBase):
         return self._state.get(instance)
 
     def __set__(self, instance: object, value: StateValue) -> None:
-        if self.protected and self.attname in instance.__dict__:
+        if (
+            (self.protected or self.persistent)
+            and self.attname in instance.__dict__
+            and not (self.persistent and getattr(instance, "_fsm_loading", False))
+        ):
             raise AttributeError(
                 f"Direct assignment to '{self.attname}' is not allowed;"
                 " use a transition method instead"
@@ -449,6 +544,8 @@ class FSMFieldMixin(_FieldBase):
         self.set_state(instance, value)
 
     def pre_save(self, model_instance: models.Model, add: bool) -> Any:
+        if self.persistent and not add and hasattr(model_instance, "_fsm_columns"):
+            raise ValueError("Persistent state can only be updated by a transition")
         value = super().pre_save(model_instance, add)
         if self.enforce_initial and add and value != self.get_default():
             raise NonInitialStateOnCreate(self, value)
@@ -463,9 +560,21 @@ class FSMFieldMixin(_FieldBase):
         permission: Optional[Permission | str] = DEFAULT,
         custom: Optional[Any] = None,
         on_error: Optional[StateValue] = None,
+        *,
+        inputs: Optional[List[str]] = None,
+        results: Optional[List[str]] = None,
     ) -> Any:
         return _field_transition(
-            self, source, target, label, conditions, permission, custom, on_error
+            self,
+            source,
+            target,
+            label,
+            conditions,
+            permission,
+            custom,
+            on_error,
+            inputs,
+            results,
         )
 
 
@@ -677,6 +786,8 @@ def transition(
     custom: Optional[Any] = None,
     *,
     label: Optional[str] = None,
+    inputs: Optional[List[str]] = None,
+    results: Optional[List[str]] = None,
 ) -> Any:
     """django-fsm-compatible decorator: ``@transition(field=state, source=..., target=...)``.
 
@@ -690,5 +801,14 @@ def transition(
     if target is None:
         target = DEFAULT
     return _field_transition(
-        field, source, target, label, conditions, permission, custom, on_error
+        field,
+        source,
+        target,
+        label,
+        conditions,
+        permission,
+        custom,
+        on_error,
+        inputs,
+        results,
     )

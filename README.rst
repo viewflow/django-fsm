@@ -75,6 +75,8 @@ because the post is already published.
 Recovering after a crash
 ------------------------
 
+For Django models see `Durable Django transitions`_ for built-in storage.
+
 A provider can accept a payment just before your worker stops. To recover,
 save the pending payment and its amount before scheduling work. Give each
 external operation its own synchronous transition. The first read of
@@ -356,6 +358,125 @@ A direct call to ``post.hide()`` skips the permission check. In a view,
 
     post.hide()
     post.save()
+
+Durable Django transitions
+--------------------------
+
+Set ``persistent=True`` to let a transition save its own state and results.
+Load the row from the write database in autocommit mode, outside request transactions.
+
+.. code-block:: python
+
+    from django.db import models
+    from django_fsm import FSMField
+
+    class Payment(models.Model):
+        class Status(models.TextChoices):
+            PENDING = "pending"
+            PAID = "paid"
+            FAILED = "failed"
+
+        state = FSMField(choices=Status.choices, default=Status.PENDING,
+                         persistent=True)
+        amount = models.PositiveIntegerField()
+        receipt = models.CharField(max_length=100, default="")
+
+        @state.transition(source=Status.PENDING, target=Status.PAID)
+        def charge(self, stripe):
+            self.receipt = stripe.charge(self.amount, key=self.charge.key)
+
+        @state.transition(source=Status.PENDING, target=Status.FAILED, results=[])
+        def fail(self):
+            pass
+
+Run ``makemigrations`` and ``migrate``. Existing rows keep their state.
+Django adds ``state_version`` (initially zero), nullable ``state_key`` and
+``state_transition`` columns and an index on state and key. Each persistent
+field gets its own prefix. The first read of ``self.charge.key`` commits a
+claim before the request. A successful return commits the receipt and paid
+state together and clears the claim. Do not call ``save()`` afterward.
+
+Run a worker from a management command, Celery or Django Tasks. Schedule
+periodic scans so a crash between commit and enqueue cannot lose work.
+
+.. code-block:: python
+
+    from django_fsm import ConcurrentTransition
+
+    def charge_pending(stripe):
+        ready = Payment.state.ready(Payment.Status.PENDING)
+        for payment in Payment.objects.filter(ready):
+            try:
+                payment.charge(stripe)
+            except ConcurrentTransition:
+                continue  # Discard the stale instance.
+
+Inspect ``Payment.objects.filter(state_key__isnull=False)`` separately.
+After establishing recovery ownership, reload the row. For an interrupted
+``charge``, check ``payment.state_transition`` and use the saved ``payment.state_key``.
+
+- If the provider still deduplicates this request, call
+  ``payment.charge.retry(payment.state_key, stripe)``.
+- For verified success, assign the verified ``payment.receipt`` and call
+  ``payment.charge.reconcile(payment.state_key)`` without resending.
+- For a confirmed decline, call
+  ``payment.charge.reconcile(payment.state_key, via=payment.fail)``.
+- Leave unknown outcomes active. A timeout alone cannot establish failure.
+
+See `Recovering after a crash`_ for the full recovery contract and custom
+storage with ``State``. Persistent transitions are synchronous. They use
+the persistent execution path without Django transition signals or ``on_error``.
+
+Choosing fields and writing related rows
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Start with a fresh instance. Each conditional update compares the primary
+key, original state, version and active operation, plus the original values
+of all regular local columns by default. Only changed business fields are
+written on completion. To allow concurrent edits to unrelated fields,
+narrow both lists. Both decorator forms accept these options.
+
+.. code-block:: python
+
+    @state.transition(source=Status.PENDING, target=Status.PAID,
+                      inputs=["amount"], results=["receipt"])
+    def charge(self, stripe):
+        self.receipt = stripe.charge(self.amount, key=self.charge.key)
+
+    @charge.commit
+    def create_invoice(self):
+        if not self.receipt.strip():
+            raise ValueError("Missing payment receipt")
+        Invoice.objects.using(self._state.db).create(payment=self, receipt=self.receipt)
+
+The comparison includes both lists so a competing receipt cannot be
+overwritten. Each omitted list defaults to all business columns. Use
+``results=[]`` for a transition that only changes state. Load every compared
+field and keep inputs stable between attempts. A reloaded instance has no
+copy of earlier request data.
+
+The optional commit hook runs inside the completion transaction, including
+retry and reconciliation. It sees the target in ``self.state``. The next
+version is ``self.state_version + 1``. Use the hook to validate results
+and write related rows on the same database. Raising rolls back the
+completion and related writes together. Keep network calls outside the
+hook. Insert an outbox row for notifications that must survive a crash.
+
+Automatic comparison covers one table with a single primary key. Use
+local names such as ``order_id``. A foreign key does not freeze its parent.
+An optional ``@charge.guard`` method can return a correlated ``models.Exists``
+condition checked on each write. Reference only local columns in ``OuterRef``.
+
+Direct state assignment and full saves of existing instances are blocked.
+Use ``save(update_fields=[...])`` for unrelated edits. Bulk updates and raw SQL
+bypass this protection. Reload after conflicts or errors. The adapter supports
+``FSMField`` without proxy states. Use the standalone callbacks for other layouts.
+
+From a checkout, run ``python -m tests.marketplace.demo`` for a payout
+worker crash and ``python -m unittest -v tests.marketplace.test_integrations``
+for checkout, transfer compensation, webhook redelivery and delayed order
+checks. The models in ``tests/marketplace/integrations.py`` use a separate
+local receiver database and need no credentials.
 
 Async transitions
 -----------------

@@ -75,4 +75,5 @@ class ConcurrentPayoutTests(TransactionTestCase):
         key, charge_id = sent.get_nowait()
         self.assertEqual(charge_id, "ch_1")
         self.assertEqual(payout.transfer_id, "tr_" + key)
-        self.assertEqual(payout.operation, {})
+        self.assertIsNone(payout.state_key)
+        self.assertIsNone(payout.state_transition)
