@@ -484,6 +484,12 @@ before the claim or a change to an input outside ``results`` raises
 Local transitions without a key and verified reconciliation write changed
 results directly, including edits made before the call.
 
+SQLite stores timestamps, times and JSON as text. If the conditional update
+finds no match, django-fsm checks whether only the formatting differs, as
+can happen with ``Now()`` or compact JSON. In that case it retries the update
+once with the stored text and the same guards. This never repeats the
+transition method or the external call.
+
 The optional commit hook runs inside the completion transaction, including
 retry and reconciliation. It sees the target in ``self.state``. The next
 version is ``self.state_version + 1``. Use the hook to validate results
@@ -533,7 +539,9 @@ Saving and reloading models
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 On an existing row, ``save()`` writes only business fields changed on that
-instance since loading or saving. An unchanged instance issues no update.
+instance since loading or saving. An unchanged instance skips the update
+and the ``pre_save`` and ``post_save`` signals. Saving edits after another
+writer deletes the row raises ``DatabaseError`` and leaves the row deleted.
 You can still pass ``update_fields`` explicitly. State and operation columns
 are reserved for transitions. Bulk updates and raw SQL bypass this protection.
 
@@ -555,6 +563,9 @@ workflow writes, including claims. Ordinary edits do not increment it.
   ``post_save`` signal.
 - Reload after a conflict, an error or a rolled-back transaction before
   reusing the instance. Django leaves in-memory edits in place.
+- With manual transaction management, ``save()`` and ``refresh_from_db()``
+  update the instance's snapshot immediately. Restore autocommit before
+  running a durable transition.
 - When reusing an instance in ``transaction.on_commit()``, register the
   callback after the last ``save()`` or ``refresh_from_db()`` so it sees the
   committed snapshot. You can also reload the row by primary key in the callback.

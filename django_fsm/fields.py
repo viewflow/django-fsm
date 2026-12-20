@@ -20,6 +20,7 @@ from asgiref.sync import sync_to_async
 from django.core.exceptions import ImproperlyConfigured
 from django.core.files import File
 from django.db import models, router, transaction
+from django.db.models.functions import Cast
 from django.db.models.query_utils import DeferredAttribute
 from django.db.models.signals import class_prepared, post_init, post_save, pre_save
 
@@ -692,13 +693,14 @@ def _snapshot(sender, instance, update_fields=None, using=None, **kwargs):
         ):
             values[name] = _snapshot_value(instance.__dict__[name])
 
-    # Keep saves and refreshes in order, including across savepoints.
-    # Only post_init has no database alias.
-    if using is None or transaction.get_autocommit(using):
-        original.update(values)
-    else:
+    # Under manual transaction management even the outer atomic() is only a
+    # savepoint. Its callback could overwrite a later save outside that block.
+    db = transaction.get_connection(using) if using is not None else None
+    if db is not None and db.in_atomic_block and db.commit_on_exit:
         instance._fsm_pending = True
         transaction.on_commit(_PendingSave(original, values), using=using)
+    else:
+        original.update(values)
 
 
 def _protect_save(sender, instance, update_fields, raw, **kwargs):
@@ -943,6 +945,37 @@ def _changed_fields(obj, using):
     return changed | timestamps if changed else changed
 
 
+def _retry_sqlite_update(rows, expected, changes):
+    """Retry a conditional update if only the SQLite text representation differs."""
+    if transaction.get_connection(rows.db).vendor != "sqlite":
+        return False
+    text_types = (models.DateTimeField, models.TimeField, models.JSONField)
+    fields = {
+        field.attname: field
+        for field in rows.model._meta.local_concrete_fields
+        if field.attname in expected and isinstance(field, text_types)
+    }
+    if not fields:
+        return False
+
+    # Keep the version, claim, guards and all other inputs on both queries.
+    other = {name: value for name, value in expected.items() if name not in fields}
+    rows = rows.filter(**other)
+    as_text = [Cast(name, models.TextField()) for name in fields]
+    stored = rows.order_by("pk").values_list(*fields, *as_text).first()
+    if stored is None:
+        return False
+
+    values, texts = stored[: len(fields)], stored[len(fields) :]
+    exact = {}
+    for (name, field), value, text in zip(fields.items(), values, texts):
+        if not _same_value(field, value, expected[name]):
+            return False
+        # Pass the stored text through without re-encoding it.
+        exact[name] = models.Value(text)
+    return rows.filter(**exact).update(**changes) == 1
+
+
 def _store_state(field, obj, previous, current, transition):
     using = _write_database(obj)
     model = type(obj)
@@ -994,9 +1027,7 @@ def _store_state(field, obj, previous, current, transition):
 
     # Bypass default manager joins. A joined UPDATE may put the version check
     # in a snapshot subquery, allowing two waiting PostgreSQL writers to win.
-    rows = models.QuerySet(model=model, using=using).filter(
-        nulls, pk=obj.pk, **expected
-    )
+    rows = models.QuerySet(model=model, using=using).filter(nulls, pk=obj.pk)
     for guard in rule.guards:
         condition = _require_sync(
             this.resolve(model, guard)(obj), "a synchronous guard"
@@ -1006,7 +1037,8 @@ def _store_state(field, obj, previous, current, transition):
         rows = rows.filter(condition)
 
     # Even an Exists can introduce a join through OuterRef("parent__field").
-    if rows.query.count_active_tables() != 1:
+    matched = rows.filter(**expected)
+    if matched.query.count_active_tables() != 1:
         raise ValueError("Durable updates cannot join related tables")
 
     # Freeze the actual values to be written before hooks can mutate them.
@@ -1019,7 +1051,9 @@ def _store_state(field, obj, previous, current, transition):
             obj._update_initial_state((field.attname,))
 
     with transaction.atomic(using=using, durable=True):
-        if rows.update(**changes) != 1:
+        if matched.update(**changes) != 1 and not _retry_sqlite_update(
+            rows, expected, changes
+        ):
             raise ConcurrentTransition("Durable state or inputs changed")
         # Run first, even when an application callback subsequently raises.
         transaction.on_commit(sync_instance, using=using)

@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from threading import Lock
 from unittest.mock import Mock, patch
 
@@ -8,8 +10,9 @@ from django.core.files.uploadedfile import TemporaryUploadedFile
 from django.db import IntegrityError, connection, models, transaction
 from django.db.migrations.autodetector import MigrationAutodetector
 from django.db.migrations.state import ModelState, ProjectState
+from django.db.models.functions import Now
 from django.test import TransactionTestCase
-from django.test.utils import isolate_apps
+from django.test.utils import CaptureQueriesContext, isolate_apps
 from django.utils.text import slugify
 
 from django_fsm import (
@@ -116,6 +119,134 @@ class Payment(Payable):
 class PaymentProxy(Payment):
     class Meta:
         proxy = True
+
+
+class TimedPayment(Payable):
+    created = models.DateTimeField(db_default=Now())
+    scheduled = models.TimeField(null=True)
+
+
+class StoredValueTests(TransactionTestCase):
+    def test_db_default_and_update_now(self):
+        TimedPayment.objects.create()
+        TimedPayment.objects.get().fail()
+        payment = TimedPayment.objects.create()
+        TimedPayment.objects.filter(pk=payment.pk).update(created=Now())
+        payment.refresh_from_db()
+        payment.fail()
+        self.assertEqual(TimedPayment.objects.filter(state="failed").count(), 2)
+
+    def test_multiple_time_values_with_millisecond_precision(self):
+        TimedPayment.objects.create()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE testapp_timedpayment SET scheduled = %s", ["12:34:56.123"]
+            )
+        TimedPayment.objects.get().fail()
+        self.assertEqual(TimedPayment.objects.get().scheduled.microsecond, 123000)
+
+    def test_microsecond_change_still_blocks_claim(self):
+        created = datetime(2026, 1, 1, microsecond=123000, tzinfo=timezone.utc)
+        payment = TimedPayment.objects.create(created=created)
+        TimedPayment.objects.update(created=created.replace(microsecond=123001))
+        provider = Mock()
+        with self.assertRaises(ConcurrentTransition):
+            payment.charge(provider)
+        provider.assert_not_called()
+
+    def payment_with_compact_json(self):
+        Payment.objects.create()
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE testapp_payment SET notes = %s", ['{"flag":1}'])
+        return Payment.objects.get()
+
+    def test_compact_json_allows_one_claim_and_completion(self):
+        payment = self.payment_with_compact_json()
+        stale = Payment.objects.get()
+        provider = Mock(return_value="receipt")
+        payment.charge(provider)
+        with self.assertRaises(ConcurrentTransition):
+            stale.charge(provider)
+        provider.assert_called_once()
+        payment.refresh_from_db()
+        self.assertEqual((payment.state, payment.state_version), ("paid", 2))
+        self.assertEqual(payment.notes, {"flag": 1})
+
+    def test_json_type_change_still_blocks_claim(self):
+        payment = Payment.objects.create(notes={"flag": 1})
+        Payment.objects.update(notes={"flag": True})
+        provider = Mock()
+        with self.assertRaises(ConcurrentTransition):
+            payment.charge(provider)
+        provider.assert_not_called()
+
+    def test_change_during_external_call_preserves_compact_json_claim(self):
+        payment = self.payment_with_compact_json()
+
+        def charge(amount, *, key):
+            Payment.objects.update(amount=amount + 1)
+            return "receipt"
+
+        with self.assertRaises(ConcurrentTransition):
+            payment.charge(charge)
+        payment.refresh_from_db()
+        self.assertEqual((payment.amount, payment.receipt), (101, ""))
+        self.assertIsNotNone(payment.state_key)
+
+    def test_matching_json_needs_no_select(self):
+        payment = Payment.objects.create(notes={"flag": 1})
+        with CaptureQueriesContext(connection) as queries:
+            payment.fail()
+        self.assertFalse(any(q["sql"].startswith("SELECT") for q in queries))
+
+
+@contextmanager
+def manual_transaction():
+    transaction.set_autocommit(False)
+    try:
+        yield
+        transaction.commit()
+    except BaseException:
+        transaction.rollback()
+        raise
+    finally:
+        transaction.set_autocommit(True)
+
+
+class ManualTransactionTests(TransactionTestCase):
+    def test_save_and_refresh_after_manual_rollback(self):
+        payment = Payment.objects.create()
+        with manual_transaction():
+            payment.amount = 250
+            payment.save()
+            self.assertEqual(Payment.objects.get().amount, 250)
+            transaction.rollback()
+            payment.refresh_from_db()
+            self.assertEqual(payment.amount, 100)
+            payment.amount = 300
+            payment.save()
+        payment.fail()
+        self.assertEqual(Payment.objects.get().amount, 300)
+
+    def test_deferred_read_in_manual_transaction(self):
+        Payment.objects.create()
+        payment = Payment.objects.defer("amount").get()
+        with manual_transaction():
+            self.assertEqual(payment.amount, 100)
+        payment.fail()
+
+    def test_savepoint_does_not_mask_a_later_manual_save(self):
+        payment = Payment.objects.create()
+        with manual_transaction():
+            with transaction.atomic():
+                payment.amount = 250
+                payment.save()
+            payment.amount = 300
+            payment.save()
+            payment.amount = 250
+            payment.save()
+        self.assertEqual(Payment.objects.get().amount, 250)
+        payment.fail()
 
 
 def make_cancel(state):
