@@ -147,15 +147,23 @@ class PersistentFieldTests(TransactionTestCase):
             p.charge(provider)
         provider.assert_not_called()
 
-    def test_bulk_generated_identity_needs_a_reload(self):
-        p = Payment.objects.bulk_create([Payment()])[0]
-        if p.pk is None:
+    def test_bulk_created_rows_can_transition_without_reloading(self):
+        payment, stale = Payment.objects.bulk_create([Payment(), Payment()])
+        if payment.pk is None:
             self.skipTest("Database does not return bulk-created IDs")
-        with self.assertRaisesRegex(ValueError, "refresh_from_db"):
-            p.ship()
-        p.refresh_from_db()
-        p.ship()
-        self.assertEqual(Payment.objects.get(pk=p.pk).shipping, "sent")
+
+        payment.ship()
+        payment.charge(lambda amount, key: "receipt")
+        saved = Payment.objects.get(pk=payment.pk)
+        self.assertEqual(
+            (saved.shipping, saved.state, saved.receipt), ("sent", "paid", "receipt")
+        )
+
+        Payment.objects.filter(pk=stale.pk).update(amount=999)
+        provider = Mock()
+        with self.assertRaises(ConcurrentTransition):
+            stale.charge(provider)
+        provider.assert_not_called()
 
     def test_ready_matches_only_unclaimed_rows_in_requested_state(self):
         p = self.payment

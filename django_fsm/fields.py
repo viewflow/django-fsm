@@ -748,12 +748,6 @@ def _field_selection(model, transition):
 def _write_database(obj):
     if obj._state.adding or obj.pk is None:
         raise ValueError("Save the model before running a persistent transition")
-    # bulk_create may populate an AutoField without emitting post_save.
-    # Never adopt a new primary key from a mutable instance as its baseline.
-    if obj._fsm_original.get(obj._meta.pk.attname) is None:
-        raise ValueError(
-            "Call refresh_from_db() after bulk_create() assigns a primary key"
-        )
     if obj._meta.parents or len(obj._meta.pk_fields) != 1:
         raise ValueError(
             "Persistent transitions require a single table and primary key"
@@ -776,7 +770,6 @@ def _store_state(field, obj, previous, current, transition):
     compared, results = _field_selection(model, rule)
     original = obj._fsm_original
     expected = _columns(field.attname, previous)
-    expected[obj._meta.pk.attname] = obj.pk
     if any(
         name not in original or original[name] != value
         for name, value in expected.items()
@@ -811,7 +804,9 @@ def _store_state(field, obj, previous, current, transition):
 
     # Bypass default manager joins. A joined UPDATE may put the version check
     # in a snapshot subquery, allowing two waiting PostgreSQL writers to win.
-    rows = models.QuerySet(model=model, using=using).filter(nulls, **expected)
+    rows = models.QuerySet(model=model, using=using).filter(
+        nulls, pk=obj.pk, **expected
+    )
     if descriptor.row_guard is not None:
         condition = _require_sync(descriptor.row_guard(obj), "a synchronous guard")
         if not isinstance(condition, models.Exists):

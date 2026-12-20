@@ -467,10 +467,6 @@ local names such as ``order_id``. A foreign key does not freeze its parent.
 An optional ``@charge.guard`` method can return a correlated ``models.Exists``
 condition checked on each write. Reference only local columns in ``OuterRef``.
 
-After ``bulk_create()`` assigns a primary key, call ``refresh_from_db()``
-before running a transition. If the database does not return generated
-keys, fetch the row by a unique business identifier instead.
-
 Direct state assignment and full saves of existing instances are blocked.
 Use ``save(update_fields=[...])`` for unrelated edits. Bulk updates and raw SQL
 bypass this protection. Reload after conflicts or errors. The adapter supports
