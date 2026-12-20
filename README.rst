@@ -369,6 +369,7 @@ Load the row from the write database in autocommit mode, outside request transac
 
     from django.db import models
     from django_fsm import FSMField
+    from .services import charge_card
 
     class Payment(models.Model):
         class Status(models.TextChoices):
@@ -382,12 +383,17 @@ Load the row from the write database in autocommit mode, outside request transac
         receipt = models.CharField(max_length=100, default="")
 
         @state.transition(source=Status.PENDING, target=Status.PAID)
-        def charge(self, stripe):
-            self.receipt = stripe.charge(self.amount, key=self.charge.key)
+        def charge(self):
+            self.receipt = charge_card(self.charge.key, amount=self.amount)
 
         @state.transition(source=Status.PENDING, target=Status.FAILED, results=[])
         def fail(self):
             pass
+
+Put the provider call in your app's ``services.py``. The ``charge_card``
+function sends the operation key to the provider for deduplication and
+returns a receipt on success. See ``tests/django_tasks/services.py`` for
+a runnable example with a simulated bank.
 
 Run ``makemigrations`` and ``migrate``. Existing rows keep their state.
 Django adds ``state_version`` (initially zero), nullable ``state_key`` and
@@ -403,11 +409,11 @@ periodic scans so a crash between commit and enqueue cannot lose work.
 
     from django_fsm import ConcurrentTransition
 
-    def charge_pending(stripe):
+    def charge_pending():
         ready = Payment.state.ready(Payment.Status.PENDING)
         for payment in Payment.objects.filter(ready):
             try:
-                payment.charge(stripe)
+                payment.charge()
             except ConcurrentTransition:
                 continue  # Discard the stale instance.
 
@@ -416,7 +422,7 @@ After establishing recovery ownership, reload the row. For an interrupted
 ``charge``, check ``payment.state_transition`` and use the saved ``payment.state_key``.
 
 - If the provider still deduplicates this request, call
-  ``payment.charge.retry(payment.state_key, stripe)``.
+  ``payment.charge.retry(payment.state_key)``.
 - For verified success, assign the verified ``payment.receipt`` and call
   ``payment.charge.reconcile(payment.state_key)`` without resending.
 - For a confirmed decline, call
@@ -440,8 +446,8 @@ narrow both lists. Both decorator forms accept these options.
 
     @state.transition(source=Status.PENDING, target=Status.PAID,
                       inputs=["amount"], results=["receipt"])
-    def charge(self, stripe):
-        self.receipt = stripe.charge(self.amount, key=self.charge.key)
+    def charge(self):
+        self.receipt = charge_card(self.charge.key, amount=self.amount)
 
     @charge.commit
     def create_invoice(self):
@@ -471,7 +477,8 @@ condition makes ``can_proceed()`` false and a call raises
 reconciliation skips them because the external effect already happened.
 
 Use ``guards`` when a related row must still match at write time. For
-example, a payout worker may hold a cached copy of the order.
+example, a payout worker may hold a cached copy of the order. The marketplace
+example passes a bank client directly to the transition.
 
 .. code-block:: python
 
@@ -506,9 +513,9 @@ Runnable Django examples
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
 From a checkout with Django installed, run any example below. Each folder
-contains a model, a demo and tests. The demos use temporary SQLite databases
-for the application and the simulated services. No credentials or broker are
-required.
+contains a model, a demo and tests. Start with ``tests/checkout/models.py``
+and follow the imports to ``services.py``. The demos use temporary SQLite
+databases for the application and the simulated services.
 
 .. list-table::
    :header-rows: 1
@@ -526,6 +533,19 @@ required.
      - Independent checks finish while the fraud response is delayed.
    * - ``python -m tests.marketplace.demo``
      - Payouts use conditions, database guards and atomic related writes.
+
+Two more examples run workers in separate processes. Each task takes a
+primary key and reloads the row. Schedule the scan in ``tasks.py`` to pick
+up lost work. It skips operations with an active key. The demos run the
+scan explicitly so you can see when recovery starts.
+
+- ``python -m tests.celery_worker.demo`` loses a shipping task after
+  payment. Two scans schedule the same shipment. The warehouse receives
+  one request. Install ``celery>=5.5,<6`` to run it.
+- ``python -m tests.django_tasks.demo`` stops after the bank accepts a
+  charge. A new worker skips the duplicate. The app looks up the receipt
+  by key and reconciles the payment. Use Django 6.0 with
+  ``django-tasks-db>=0.13,<0.14``.
 
 Async transitions
 -----------------

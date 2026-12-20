@@ -9,6 +9,9 @@ survives and the receiver records one payment and one shipment.
 The tests also cover releasing a reservation after a confirmed decline.
 A timeout alone leaves the reservation in place.
 
+Call order.pay() to charge the card. The transition imports charge_card
+from services.py, where the example sends the order ID and operation key.
+
 Run from the repository root with Django installed. Both the app and the
 fake receiver use temporary SQLite databases. No network access is needed.
 

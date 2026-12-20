@@ -3,6 +3,8 @@
 from django.db import transaction
 from tests.example_support import crash_worker, run
 
+from .services import verify_delivery
+
 
 @transaction.atomic
 def enqueue(event):
@@ -12,22 +14,22 @@ def enqueue(event):
         OrderPaid.objects.get_or_create(event=event, destination=name)
 
 
-def deliver(remote):
+def deliver():
     from .models import OrderPaid
 
     for row in OrderPaid.objects.filter(OrderPaid.state.ready("pending")).order_by(
         "pk"
     ):
-        row.send(remote.endpoint(row.destination))
+        row.send()
 
 
 def worker(remote):
     remote.crash = "billing"  # Stop after billing accepts the event.
-    deliver(remote)
+    deliver()
 
 
-def confirm(row, remote):
-    remote.verify(row.destination, row.state_key, event=row.event)
+def confirm(row):
+    verify_delivery(row.destination, row.state_key, event=row.event)
     row.send.reconcile(row.state_key)
 
 
@@ -36,13 +38,13 @@ def demo(remote):
 
     enqueue("order-42-paid")
     crash_worker(__package__, remote)
-    deliver(remote)
+    deliver()
     print(
         "After restart:",
         list(OrderPaid.objects.order_by("pk").values_list("destination", "state")),
     )
     billing = OrderPaid.objects.get(destination="billing")
-    confirm(billing, remote)
+    confirm(billing)
     print("Verified billing:", billing.state, "total deliveries:", remote.effects())
 
 

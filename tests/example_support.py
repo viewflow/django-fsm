@@ -1,7 +1,6 @@
 """Shared test equipment. Only the example's own Django app runs in each demo."""
 
 from contextlib import closing
-from functools import partial
 import json
 import os
 from pathlib import Path
@@ -38,9 +37,6 @@ class Receiver:
                 CREATE TABLE IF NOT EXISTS calls(service, key);
                 CREATE TABLE IF NOT EXISTS effects(key PRIMARY KEY, service, payload);
             """)
-
-    def endpoint(self, service):
-        return partial(self.send, service)
 
     def send(self, service, key, **payload):
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -88,6 +84,9 @@ class ExampleTestCase(TransactionTestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.remote = Receiver(Path(directory.name) / "receiver.sqlite3")
+        override = self.settings(EXAMPLE_RECEIVER=self.remote)
+        override.enable()
+        self.addCleanup(override.disable)
 
 
 def crash_worker(package, remote):
@@ -107,9 +106,10 @@ def crash_worker(package, remote):
         raise RuntimeError(f"Expected a crash, worker returned {child.returncode}")
 
 
-def configure(package, database):
+def configure(package, database, receiver):
     settings.configure(
         INSTALLED_APPS=[package],
+        EXAMPLE_RECEIVER=receiver,
         DEFAULT_AUTO_FIELD="django.db.models.AutoField",
         DATABASES={
             "default": {"ENGINE": "django.db.backends.sqlite3", "NAME": database}
@@ -120,16 +120,19 @@ def configure(package, database):
 
 def run(package, demo, worker=None):
     if worker is not None and sys.argv[1:2] == ["--worker"]:
-        configure(package, sys.argv[2])
-        worker(Receiver(sys.argv[3]))
+        configure(package, sys.argv[2], Receiver(sys.argv[3]))
+        worker(settings.EXAMPLE_RECEIVER)
         return
 
     with TemporaryDirectory() as directory:
-        configure(package, Path(directory) / "app.sqlite3")
+        directory = Path(directory)
+        configure(
+            package, directory / "app.sqlite3", Receiver(directory / "receiver.sqlite3")
+        )
         with connection.schema_editor() as editor:
             for model in apps.get_models():
                 editor.create_model(model)
         try:
-            demo(Receiver(Path(directory) / "receiver.sqlite3"))
+            demo(settings.EXAMPLE_RECEIVER)
         finally:
             connection.close()

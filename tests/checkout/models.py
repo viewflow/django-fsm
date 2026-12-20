@@ -2,6 +2,8 @@ from django.db import models
 
 from django_fsm import FSMField
 
+from .services import charge_card, release_stock, reserve_stock, ship_order
+
 
 class Checkout(models.Model):
     state = FSMField(default="new", persistent=True)
@@ -9,21 +11,23 @@ class Checkout(models.Model):
     receipt = models.CharField(max_length=100, default="")
 
     @state.transition(source="new", target="reserved")
-    def reserve(self, warehouse):
-        self.reservation = warehouse(self.reserve.key, order=self.pk)
+    def reserve(self):
+        self.reservation = reserve_stock(self.reserve.key, order=self.pk)
 
     @state.transition(source="reserved", target="paid")
-    def pay(self, bank):
-        self.receipt = bank(self.pay.key, order=self.pk)
+    def pay(self):
+        self.receipt = charge_card(self.pay.key, order=self.pk)
 
     @state.transition(source="paid", target="sent")
-    def dispatch(self, shipper):
-        shipper(self.dispatch.key, reservation=self.reservation, receipt=self.receipt)
+    def dispatch(self):
+        ship_order(
+            self.dispatch.key, reservation=self.reservation, receipt=self.receipt
+        )
 
     @state.transition(source="reserved", target="declined")
     def decline(self):
         pass
 
     @state.transition(source="declined", target="cancelled")
-    def release(self, warehouse):
-        warehouse(self.release.key, reservation=self.reservation)
+    def release(self):
+        release_stock(self.release.key, reservation=self.reservation)

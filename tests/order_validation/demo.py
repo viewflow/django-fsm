@@ -3,6 +3,8 @@
 from django.db import transaction
 from tests.example_support import Declined, run
 
+from .services import verify_check
+
 
 @transaction.atomic
 def start_review():
@@ -14,33 +16,33 @@ def start_review():
     return review
 
 
-def run_checks(review, remote):
+def run_checks(review):
     from .models import Check
 
     for check in review.checks.filter(Check.state.ready("pending")).order_by("service"):
         try:
-            check.validate(remote.endpoint(check.service))
+            check.validate()
         except TimeoutError:
             continue  # Other checks can finish while this reply is missing.
         except Declined as refusal:
             check.validate.reconcile(refusal.key, via=check.reject)
 
 
-def confirm(check, key, remote):
-    remote.verify(check.service, key, order=check.review_id)
+def confirm(check, key):
+    verify_check(check.service, key, order=check.review_id)
     check.validate.reconcile(key)
 
 
 def demo(remote):
     review = start_review()
     remote.timeout = "fraud"
-    run_checks(review, remote)
+    run_checks(review)
     print(
         "While fraud reply is missing:",
         list(review.checks.order_by("service").values_list("service", "state")),
     )
     fraud = review.checks.get(service="fraud")
-    confirm(fraud, fraud.state_key, remote)
+    confirm(fraud, fraud.state_key)
     if review.approve.can_proceed():
         review.approve()
     print("After verified reply:", review.state)

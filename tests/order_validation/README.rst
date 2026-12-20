@@ -10,6 +10,9 @@ The tests exercise a duplicate reply, a failed inventory check and a missing
 check. The demo uses a sequential worker to make the order of events visible.
 The checks live on separate rows and can run in different workers.
 
+The validate transition imports run_check from services.py. Each check
+selects the service using the name stored on its row.
+
 Run from the repository root with Django installed. Both the app and the
 fake receiver use temporary SQLite databases. No network access is needed.
 

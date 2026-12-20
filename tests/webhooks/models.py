@@ -2,6 +2,8 @@ from django.db import models
 
 from django_fsm import FSMField
 
+from .services import post_webhook
+
 
 class OrderPaid(models.Model):
     """One independently recoverable delivery per destination and event."""
@@ -14,5 +16,5 @@ class OrderPaid(models.Model):
         unique_together = ("event", "destination")
 
     @state.transition(source="pending", target="sent")
-    def send(self, post):
-        post(self.send.key, event=self.event)
+    def send(self):
+        post_webhook(self.destination, self.send.key, event=self.event)

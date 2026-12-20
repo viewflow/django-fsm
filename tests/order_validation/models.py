@@ -2,6 +2,8 @@ from django.db import models
 
 from django_fsm import FSMField
 
+from .services import run_check
+
 
 class OrderReview(models.Model):
     state = FSMField(default="pending", persistent=True)
@@ -27,9 +29,9 @@ class Check(models.Model):
         unique_together = ("review", "service")
 
     @state.transition(source="pending", target="passed")
-    def validate(self, check):
+    def validate(self):
         # The adapter must verify a pass. A missing reply leaves the claim open.
-        check(self.validate.key, order=self.review_id)
+        run_check(self.service, self.validate.key, order=self.review_id)
 
     @state.transition(source="pending", target="failed")
     def reject(self):

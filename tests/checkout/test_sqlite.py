@@ -12,7 +12,7 @@ class CheckoutTests(ExampleTestCase):
         self.assertTrue(order.receipt)
         self.assertFalse(self.remote.calls("dispatch"))
         for _ in range(2):
-            dispatch_paid(self.remote.endpoint("dispatch"))
+            dispatch_paid()
         order.refresh_from_db()
         self.assertEqual(order.state, "sent")
         for service in ("reserve", "pay", "dispatch"):
@@ -21,24 +21,24 @@ class CheckoutTests(ExampleTestCase):
 
     def test_release_only_after_confirmed_decline(self):
         order = Checkout.objects.create()
-        order.reserve(self.remote.endpoint("reserve"))
+        order.reserve()
         self.remote.decline = "pay"
         with self.assertRaises(Declined) as outcome:
-            order.pay(self.remote.endpoint("pay"))
+            order.pay()
         self.assertFalse(order.release.can_proceed())
         order.pay.reconcile(outcome.exception.key, via=order.decline)
-        order.release(self.remote.endpoint("release"))
-        dispatch_paid(self.remote.endpoint("dispatch"))
+        order.release()
+        dispatch_paid()
         self.assertEqual(Checkout.objects.get().state, "cancelled")
         self.assertEqual(len(self.remote.calls("release")), 1)
         self.assertFalse(self.remote.calls("dispatch"))
 
     def test_timeout_keeps_the_reservation(self):
         order = Checkout.objects.create()
-        order.reserve(self.remote.endpoint("reserve"))
+        order.reserve()
         self.remote.timeout = "pay"
         with self.assertRaises(TimeoutError):
-            order.pay(self.remote.endpoint("pay"))
+            order.pay()
         order.refresh_from_db()
         self.assertTrue(order.state_key)
         self.assertFalse(order.release.can_proceed())
