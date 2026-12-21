@@ -15,6 +15,6 @@ class OrderPaid(models.Model):
     class Meta:
         unique_together = ("event", "destination")
 
-    @state.transition(source="pending", target="sent")
+    @state.transition(source="pending", target="sent", inputs=["event", "destination"])
     def send(self):
         post_webhook(self.destination, self.send.key, event=self.event)

@@ -59,7 +59,7 @@ class CheckoutEditTests(ExampleTestCase):
         self.assertTrue(form.is_valid(), form.errors)
         order.reserve()
         order.pay()
-        form.save()
+        form.save(commit=False).save(update_fields=["note"])
         saved = Checkout.objects.get()
         self.assertEqual((saved.note, saved.receipt), ("gift", order.receipt))
         self.assertEqual(saved.state, "paid")
@@ -72,6 +72,11 @@ class CheckoutEditTests(ExampleTestCase):
             class Meta:
                 model = Checkout
                 fields = "__all__"
+
+            def update(self, instance, validated_data):
+                instance.note = validated_data["note"]
+                instance.save(update_fields=["note"])
+                return instance
 
         order = Checkout.objects.create()
         serializer = CheckoutSerializer(

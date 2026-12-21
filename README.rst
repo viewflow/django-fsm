@@ -120,11 +120,15 @@ the request.
 Initialize a new row with ``StateData(PaymentStatus.PENDING)``. When loading
 a row, convert the stored string back with ``PaymentStatus(row.state)``.
 With ``durable=True``, the setter receives two immutable snapshots and
-the transition name.
+the name of the method making the write. ``StateData.transition`` identifies
+the method that claimed the active key. Both fields clear on completion.
+For example, when ``charge.reconcile(key, via=payment.fail)`` completes,
+``previous.transition`` is ``"charge"``, ``current.transition`` is ``None``
+and the setter receives ``"fail"`` as its last argument.
 Ordinary states keep their existing ``setter(self, value)`` signature.
 
-- Match the row ID, immutable amount and the ``value``, ``version`` and
-  ``key`` from ``previous``. Raise on conflict.
+- Match the row ID, immutable amount and the ``value``, ``version``,
+  ``key`` and ``transition`` from ``previous``. Raise on conflict.
 - Save ``current`` on every write. Use ``current.value`` for the database
   state column. It is the state itself, so a ``str`` enum such as
   ``PaymentStatus`` stores its text. For a plain ``Enum``, store
@@ -383,11 +387,12 @@ Load the row from the write database in autocommit mode, outside request transac
         amount = models.PositiveIntegerField()
         receipt = models.CharField(max_length=100, default="", editable=False)
 
-        @state.transition(source=Status.PENDING, target=Status.PAID)
+        @state.transition(source=Status.PENDING, target=Status.PAID,
+                          inputs=["amount"], results=["receipt"])
         def charge(self):
             self.receipt = charge_card(self.charge.key, amount=self.amount)
 
-        @state.transition(source=Status.PENDING, target=Status.FAILED, results=[])
+        @state.transition(source=Status.PENDING, target=Status.FAILED)
         def fail(self):
             pass
 
@@ -419,15 +424,32 @@ periodic scans so a crash between commit and enqueue cannot lose work.
                 continue  # Discard the stale instance.
 
 Inspect ``Payment.objects.filter(state_key__isnull=False)`` separately.
-After establishing recovery ownership, reload the row. For an interrupted
-``charge``, check ``payment.state_transition`` and use the saved ``payment.state_key``.
+Establish recovery ownership first, then reload the row. The key identifies
+the request. The method name in ``state_transition`` identifies the operation
+to recover. Several transitions can start from the same state.
 
-- If the provider still deduplicates this request, call
-  ``payment.charge.retry(payment.state_key)``.
-- For verified success, assign the verified ``payment.receipt`` and call
-  ``payment.charge.reconcile(payment.state_key)`` without resending.
+For a lost reply, ask the provider for the original outcome. In the example,
+``lookup_charge`` returns a receipt only if the bank confirms a charge for
+that key and amount. If verification raises, the operation stays open.
+
+.. code-block:: python
+
+    from .services import lookup_charge
+
+    payment = Payment.objects.get(pk=payment_id)
+    if payment.state_transition == "charge" and payment.state_key:
+        key = payment.state_key
+        payment.receipt = lookup_charge(key, amount=payment.amount)
+        payment.charge.reconcile(key)
+
+Reconciliation writes the declared receipt and paid state together without
+sending a second charge. See ``tests/django_tasks/models.py`` and
+``tests/django_tasks/services.py`` for the complete example.
+
 - For a confirmed decline, call
-  ``payment.charge.reconcile(payment.state_key, via=payment.fail)``.
+  ``payment.charge.reconcile(key, via=payment.fail)``.
+- To retry while the provider still deduplicates this request, call
+  ``payment.charge.retry(key)``.
 - Leave unknown outcomes active. A timeout alone cannot establish failure.
 
 See `Recovering after a crash`_ for the full recovery contract and custom
@@ -442,11 +464,21 @@ Use a regular method for shared logic. Separate fields commit independently.
 Choosing fields and writing related rows
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Start with a fresh instance. Each conditional update compares the primary
-key, original state, version and active operation, plus the original values
-of regular local columns by default. Only changed business fields are
-written on completion. To allow concurrent edits to unrelated fields,
-narrow both lists. Both decorator forms accept these options.
+By default a transition checks the primary key, state, version, operation
+key and method name. It writes only its own four workflow columns. Both
+decorator forms accept two optional lists of local field names.
+
+- ``inputs=["amount"]`` compares the stored amount with its value at the
+  start of this attempt on claim, renewal and completion. A mismatch raises
+  ``ConcurrentTransition``. Keep request inputs stable between attempts.
+- ``results=["receipt"]`` writes the current receipt on completion, including
+  retry and reconciliation. Claims and renewals leave results untouched.
+  Only the completing method's results apply when using ``via=``.
+
+Both lists default to empty. A result is always written, even if its value
+hasn't changed. Listing a result alone adds no comparison. Give each result
+a single writer or add an explicit check for competing edits. Assignments to
+other attributes stay in memory.
 
 .. code-block:: python
 
@@ -461,34 +493,14 @@ narrow both lists. Both decorator forms accept these options.
             raise ValueError("Missing payment receipt")
         Invoice.objects.using(self._state.db).create(payment=self, receipt=self.receipt)
 
-The comparison includes both lists so a competing receipt cannot be
-overwritten. Each omitted list defaults to local business columns except
-``FileField``, ``ImageField`` and ``BinaryField``. Use
-``results=[]`` for a transition that only changes state. Load every compared
-field and keep inputs stable between attempts. A reloaded instance has no
-copy of earlier request data.
-
 With ``only()``, load ``state``, ``state_version``, ``state_key`` and
-``state_transition`` together. A transition or ``can_proceed()`` raises
-``ValueError`` if the record is incomplete. To skip large binary data,
-use ``defer("attachment")``.
+``state_transition`` together, plus the declared inputs. Load or assign
+each declared result before completion. Use concrete values. For a file,
+the value is its name in storage. Save uploads before the transition.
 
-List a file or binary field explicitly to compare or write its stored
-value. For a file, this is the name in storage. A transition never uploads
-files. Save new uploads through a regular form or ``save()`` before calling
-the transition. An unsaved upload raises ``ValueError``.
-
-Read the operation key before changing any compared field. A local edit
-before the claim or a change to an input outside ``results`` raises
-``ValueError``. A failed database comparison raises ``ConcurrentTransition``.
-Local transitions without a key and verified reconciliation write changed
-results directly, including edits made before the call.
-
-SQLite stores timestamps, times and JSON as text. If the conditional update
-finds no match, django-fsm checks whether only the formatting differs, as
-can happen with ``Now()`` or compact JSON. In that case it retries the update
-once with the stored text and the same guards. This never repeats the
-transition method or the external call.
+Inputs use database equality. On SQLite, differences in the stored text
+of JSON or timestamps can cause a conflict. Choose inputs with a stable
+representation. A fresh attempt reads its own inputs from the instance.
 
 The optional commit hook runs inside the completion transaction, including
 retry and reconciliation. It sees the target in ``self.state``. The next
@@ -522,6 +534,7 @@ example passes a bank client directly to the transition.
         ))
 
     @state.transition(source="pending", target="transferred",
+                      inputs=["order_id", "amount"], results=["transfer_id"],
                       conditions=[can_transfer], guards=[captured_charge])
     def transfer(self, bank):
         self.transfer_id = bank.transfer(
@@ -538,37 +551,23 @@ provider request.
 Saving and reloading models
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-On an existing row, ``save()`` writes only business fields changed on that
-instance since loading or saving. An unchanged instance skips the update
-and the ``pre_save`` and ``post_save`` signals. Saving edits after another
-writer deletes the row raises ``DatabaseError`` and leaves the row deleted.
-You can still pass ``update_fields`` explicitly. State and operation columns
-are reserved for transitions. Bulk updates and raw SQL bypass this protection.
+Django saves business fields as usual. On an UPDATE, django-fsm excludes
+the durable state, version, key and transition name. Explicitly listing any
+of those columns in ``save(update_fields=...)`` raises ``ValueError``.
+Queryset updates, bulk updates and raw SQL bypass this protection.
 
-An ordinary ``ModelAdmin``, ``ModelForm`` or DRF ``ModelSerializer`` can edit
-the model. Django excludes the durable state and its companion columns from
-forms. Set ``editable=False`` on worker-owned results such as ``receipt`` too.
-The admin reloads the row on POST, so an old value submitted by a browser
-can look like a new edit. To reject edits after a transition, see the
-optional version check in ``tests/checkout/admin.py``. The version tracks
-workflow writes, including claims. Ordinary edits do not increment it.
+A stale ``save()`` can overwrite a receipt or other business data. When
+editing just a note, use ``order.save(update_fields=["note"])``.
+``editable=False`` hides a field from model forms but a full save still
+writes it. See ``tests/checkout/test_admin.py`` for form and serializer
+examples and ``tests/checkout/admin.py`` for an optional version check.
+Ordinary edits do not increment the workflow version.
 
-- An ordinary edit also updates loaded ``auto_now`` fields. Transitions use
-  a conditional SQL update and skip field ``pre_save()`` methods, including
-  ``auto_now``. Assign a timestamp explicitly in the transition if needed.
-- With an explicit primary key, create rows with ``objects.create()`` or
-  ``save(force_insert=True)``. A plain ``save()`` can try to update an existing row.
-- After ``bulk_create()``, reload rows before running transitions. Values such
-  as ``auto_now_add`` timestamps can change during insertion without a
-  ``post_save`` signal.
-- Reload after a conflict, an error or a rolled-back transaction before
-  reusing the instance. Django leaves in-memory edits in place.
-- With manual transaction management, ``save()`` and ``refresh_from_db()``
-  update the instance's snapshot immediately. Restore autocommit before
-  running a durable transition.
-- When reusing an instance in ``transaction.on_commit()``, register the
-  callback after the last ``save()`` or ``refresh_from_db()`` so it sees the
-  committed snapshot. You can also reload the row by primary key in the callback.
+Transitions use a conditional SQL update and skip field ``pre_save()``
+methods, including ``auto_now``. Assign a timestamp and list it in
+``results`` if the transition should save it. Any ``save()`` in the
+transition body is a separate application write. Reload after errors,
+conflicts or rollbacks before reusing an instance.
 
 Use a concrete model with a single table and a single primary key. Proxy
 models, proxy states and multi-table inheritance are unsupported. For
@@ -596,8 +595,10 @@ choose which fields the user can edit.
             return ["note"] if slug == "reserve" else []
 
 Both transition views load the object from the write database, even when
-the button has no editable fields. Django commits any form edits first,
-then calls the transition synchronously via ``transaction.on_commit()``.
+the button has no editable fields. Before saving edits to a durable model,
+the view rechecks the workflow columns and requests a row lock in the form
+transaction. Django commits the edits first, then calls the transition
+synchronously via ``transaction.on_commit()``.
 A rollback cancels the call. A timeout after the claim leaves the edits
 and key in the database. An active claim blocks another submission.
 See ``tests/checkout/test_actions.py`` for both integrations.

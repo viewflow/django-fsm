@@ -41,11 +41,16 @@ class Payable(models.Model):
     class Meta:
         abstract = True
 
-    @state.transition(source=Status.PENDING, target=Status.PAID)
+    @state.transition(
+        source=Status.PENDING,
+        target=Status.PAID,
+        inputs=["amount"],
+        results=["receipt"],
+    )
     def charge(self, stripe):
         self.receipt = stripe(self.amount, key=self.charge.key)
 
-    @state.transition(source=Status.PENDING, target=Status.FAILED, results=[])
+    @state.transition(source=Status.PENDING, target=Status.FAILED)
     def fail(self):
         pass
 
@@ -60,14 +65,25 @@ class Payment(Payable):
     def upload(self, content):
         self.attachment = content
 
-    @shipping.transition(source="new", target="sent", inputs=["attachment"], results=[])
+    @shipping.transition(source="new", target="sent", inputs=["attachment"])
     def send_attachment(self):
         pass
 
-    @transition(field="state", source="pending", target="paid")
-    def premature_result(self, provider):
-        self.receipt = "too early"
-        provider(self.premature_result.key)
+    @transition(field="state", source="pending", target="paid", results=["receipt"])
+    def early_result(self, provider):
+        self.receipt = "local"
+        provider(self.early_result.key)
+
+    @shipping.transition(
+        source="new", target="sent", inputs=("notes",), results=("notes",)
+    )
+    def amend_notes(self):
+        self.notes["send"] = False
+
+    def no_receipt(self):
+        return models.Exists(
+            Payment.objects.filter(pk=models.OuterRef("pk"), receipt="")
+        )
 
     @transition(
         field="state",
@@ -75,6 +91,7 @@ class Payment(Payable):
         target="paid",
         inputs=["amount"],
         results=["receipt"],
+        guards=[no_receipt],
     )
     def capture(self, provider):
         self.receipt = provider(self.capture.key)
@@ -99,9 +116,9 @@ class Payment(Payable):
             Payment.objects.filter(pk=models.OuterRef("pk"), state="paid")
         )
 
-    @shipping.transition(source="new", target="sent", results=[])
+    @shipping.transition(source="new", target="sent")
     def ship(self):
-        pass
+        self.notes = {"sent": True}
 
     @transition(field=shipping, source="new", target="sent", inputs=["user__id"])
     def invalid(self):
@@ -145,14 +162,13 @@ class StoredValueTests(TransactionTestCase):
         TimedPayment.objects.get().fail()
         self.assertEqual(TimedPayment.objects.get().scheduled.microsecond, 123000)
 
-    def test_microsecond_change_still_blocks_claim(self):
+    def test_unlisted_timestamp_does_not_block_claim(self):
         created = datetime(2026, 1, 1, microsecond=123000, tzinfo=timezone.utc)
         payment = TimedPayment.objects.create(created=created)
         TimedPayment.objects.update(created=created.replace(microsecond=123001))
-        provider = Mock()
-        with self.assertRaises(ConcurrentTransition):
-            payment.charge(provider)
-        provider.assert_not_called()
+        payment.charge(lambda amount, key: "paid")
+        payment.refresh_from_db()
+        self.assertEqual(payment.created.microsecond, 123001)
 
     def payment_with_compact_json(self):
         Payment.objects.create()
@@ -172,13 +188,11 @@ class StoredValueTests(TransactionTestCase):
         self.assertEqual((payment.state, payment.state_version), ("paid", 2))
         self.assertEqual(payment.notes, {"flag": 1})
 
-    def test_json_type_change_still_blocks_claim(self):
+    def test_explicit_json_input_blocks_a_competing_change(self):
         payment = Payment.objects.create(notes={"flag": 1})
         Payment.objects.update(notes={"flag": True})
-        provider = Mock()
         with self.assertRaises(ConcurrentTransition):
-            payment.charge(provider)
-        provider.assert_not_called()
+            payment.amend_notes()
 
     def test_change_during_external_call_preserves_compact_json_claim(self):
         payment = self.payment_with_compact_json()
@@ -250,7 +264,7 @@ class ManualTransactionTests(TransactionTestCase):
 
 
 def make_cancel(state):
-    @state.transition(source="new", target="cancelled", results=[])
+    @state.transition(source="new", target="cancelled")
     def _cancel(self):
         pass
 
@@ -273,7 +287,7 @@ class Document(FSMModelMixin, models.Model):
     def approve(self):
         pass
 
-    @state.transition(source="new", target="done", results=[])
+    @state.transition(source="new", target="done")
     def finish(self):
         pass
 
@@ -288,7 +302,7 @@ class WrappedPayment(Payable):
 
 
 class DocumentTests(TransactionTestCase):
-    def test_custom_save_computes_slug_before_dirty_check(self):
+    def test_custom_save_computes_slug(self):
         doc = Document.objects.create()
         doc.title = "New Title"
         doc.save()
@@ -304,7 +318,7 @@ class DocumentTests(TransactionTestCase):
         with self.assertRaises(ValueError):
             doc.save(update_fields=["state"])
 
-    def test_protected_field_refreshed_with_business_snapshot(self):
+    def test_refresh_includes_ordinary_protected_field(self):
         doc = Document.objects.create()
         other = Document.objects.get()
         doc.approve()
@@ -406,8 +420,9 @@ class DurableModelTests(TransactionTestCase):
         article.approve()
         article.refresh_from_db()
         self.assertEqual(article.updated, created)
-        with self.assertNumQueries(0):
+        with self.assertNumQueries(1):
             article.save()
+        self.assertGreater(article.updated, created)
         article.notes = "edited"
         article.save()
         article.refresh_from_db()
@@ -468,15 +483,15 @@ class DurableModelTests(TransactionTestCase):
         self.assertEqual(article.state, "archived")
         self.assertFalse(article.approve.can_proceed())
 
-    def test_explicit_primary_key_requires_an_insert(self):
-        article = Article(pk="one")
-        with self.assertRaisesRegex(ValueError, "force_insert=True"):
-            article.save()
-        article.save(force_insert=True)
-        article.approve()
-        with self.assertRaisesRegex(ValueError, "force_insert=True"):
-            Article(pk="one").save()
-        self.assertEqual(Article.objects.get().state, "approved")
+    def test_explicit_primary_key_uses_normal_insert_and_update(self):
+        Payment(pk=300, amount=100).save()
+        payment = Payment.objects.get(pk=300)
+        payment.charge(lambda amount, key: "receipt")
+        Payment(pk=300, amount=200).save()
+        payment.refresh_from_db()
+        self.assertEqual(
+            (payment.amount, payment.state, payment.state_version), (200, "paid", 2)
+        )
 
 
 class DurableFieldTests(TransactionTestCase):
@@ -545,22 +560,6 @@ class DurableFieldTests(TransactionTestCase):
         )
         self.assertFalse(Invoice.objects.exists())
 
-    def test_hook_cannot_reload_uncommitted_state(self):
-        payment = self.payment
-        with patch.object(
-            Payment.capture._descriptor, "commit_hook", Payment.refresh_from_db
-        ):
-            with self.assertRaisesRegex(ValueError, "refresh"):
-                payment.capture(lambda key: "receipt")
-        row = Payment.objects.get()
-        self.assertTrue(row.state_key)
-        self.assertEqual(
-            (payment.state, payment.state_version, payment.state_key),
-            ("pending", 1, row.state_key),
-        )
-        payment.refresh_from_db()
-        self.assertEqual(payment.receipt, "")
-
     def test_callback_reads_committed_record_even_if_it_raises(self):
         seen = []
 
@@ -578,23 +577,22 @@ class DurableFieldTests(TransactionTestCase):
         self.assertEqual(seen, [("paid", 2, None)])
         self.assertEqual((p.state, p.state_version, p.state_key), ("paid", 2, None))
         self.assertEqual(Payment.objects.get().state, "paid")
-        p.ship()  # Its full-row comparison must see the committed receipt.
+        p.ship()
 
-    def test_result_before_claim_is_a_local_error(self):
-        provider = Mock()
-        with self.assertRaisesRegex(ValueError, "receipt"):
-            self.payment.premature_result(provider)
-        provider.assert_not_called()
-        self.assertTrue(Payment.objects.filter(Payment.state.ready("pending")).exists())
-        stored = Payment.objects.get()
-        self.assertEqual((stored.state_version, stored.receipt), (0, ""))
+    def test_claim_never_writes_declared_results(self):
+        def check_claim(key):
+            row = Payment.objects.get()
+            self.assertEqual((row.state_key, row.receipt), (key, ""))
 
-    def test_binary_snapshot_on_load_and_completion(self):
+        self.payment.early_result(check_claim)
+        self.assertEqual(Payment.objects.get().receipt, "local")
+
+    def test_binary_input_compared_at_transition_start(self):
         payment = Payment.objects.create(attachment=memoryview(b"input"))
         output = bytearray(b"output")
         payment.upload(memoryview(output))
         output[0] = ord("O")
-        with self.assertRaisesRegex(ValueError, "attachment"):
+        with self.assertRaises(ConcurrentTransition):
             payment.send_attachment()
         payment.refresh_from_db()
         self.assertEqual(
@@ -636,36 +634,12 @@ class DurableFieldTests(TransactionTestCase):
         with self.assertRaisesRegex(ValueError, "proxy"):
             PaymentProxy.objects.get().ship()
 
-    def test_json_number_to_boolean_is_a_change(self):
-        p = Payment.objects.create(notes={"flags": [0], "tag": "ok"})
-        p.notes["flags"][0] = False
-        provider = Mock()
-        with self.assertRaisesRegex(ValueError, "notes"):
-            p.charge(provider)
-        provider.assert_not_called()
-
-        p.notes = {"tag": "ok", "flags": [0]}  # A different key order is equivalent.
-
-        def charge(amount, key):
-            p.notes["flags"][0] = False
-            return "receipt"
-
-        p.charge(charge)
-        p.refresh_from_db()
-        self.assertIs(p.notes["flags"][0], False)
-
-    def test_json_result_does_not_lose_a_type_change(self):
+    def test_mutable_input_is_frozen_before_the_body(self):
         p = Payment.objects.create(notes={"send": 0})
+        p.amend_notes()
+        self.assertIs(Payment.objects.get(pk=p.pk).notes["send"], False)
 
-        def charge(amount, key):
-            p.notes["send"] = False
-            return "receipt"
-
-        p.charge(charge)
-        p.refresh_from_db()
-        self.assertIs(p.notes["send"], False)
-
-    def test_ordinary_save_rollback_preserves_committed_snapshot(self):
+    def test_transition_after_rollback_and_restoring_input(self):
         p = self.payment
         original = p.amount
         with transaction.atomic():
@@ -676,18 +650,19 @@ class DurableFieldTests(TransactionTestCase):
         p.ship()
         self.assertEqual(Payment.objects.get().shipping, "sent")
 
-    def test_snapshot_captures_saved_value_before_commit(self):
+    def test_transition_rejects_an_unsaved_edit_after_commit(self):
         p = self.payment
         with transaction.atomic():
             p.notes["x"] = 1
             p.save(update_fields=["notes"])
             p.notes["x"] = 2
-        with self.assertRaisesRegex(ValueError, "notes"):
-            p.ship()
-        p.notes["x"] = 1
-        p.ship()
+        with self.assertRaises(ConcurrentTransition):
+            p.amend_notes()
+        p.refresh_from_db()
+        self.assertEqual(p.notes, {"x": 1})
+        p.amend_notes()
 
-    def test_json_null_and_sql_null(self):
+    def test_unlisted_json_null_and_concurrent_edit_are_preserved(self):
         json_null = (
             models.JSONNull()
             if hasattr(models, "JSONNull")
@@ -701,10 +676,8 @@ class DurableFieldTests(TransactionTestCase):
             Payment.objects.filter(shipping="sent", meta__isnull=False).exists()
         )
         Payment.objects.update(meta={"edited": True})
-        provider = Mock()
-        with self.assertRaises(ConcurrentTransition):
-            p.charge(provider)
-        provider.assert_not_called()
+        p.charge(lambda amount, key: "receipt")
+        self.assertEqual(Payment.objects.get().meta, {"edited": True})
 
     def test_bulk_created_rows_use_generated_primary_keys(self):
         payment, stale = Payment.objects.bulk_create([Payment(), Payment()])
@@ -856,6 +829,23 @@ class DurableFieldTests(TransactionTestCase):
         with self.assertRaises(RecoveryConflict):
             p.capture.reconcile(key)
 
+    def test_recovery_binds_key_to_the_claimed_method(self):
+        p = self.payment
+        with self.assertRaises(TimeoutError):
+            p.charge(Mock(side_effect=TimeoutError))
+        key = p.state_key
+        provider = Mock()
+        with self.assertRaises(RecoveryConflict):
+            p.capture.retry(key, provider)
+        with self.assertRaises(RecoveryConflict):
+            p.capture.reconcile(key)
+        provider.assert_not_called()
+        p.receipt = "verified"
+        p.notes = {"local": True}
+        p.charge.reconcile(key)
+        p.refresh_from_db()
+        self.assertEqual((p.state, p.receipt, p.notes), ("paid", "verified", {}))
+
     def test_alternative_reconciliation_skips_the_interrupted_commit_hook(self):
         with self.assertRaises(TimeoutError):
             self.payment.capture(Mock(side_effect=TimeoutError))
@@ -875,36 +865,81 @@ class DurableFieldTests(TransactionTestCase):
         self.assertEqual(p.state_version, 3)
         self.assertEqual(Invoice.objects.get().receipt, "verified")
 
-    def test_full_row_compare_and_in_place_edit(self):
+    def test_state_only_transition_ignores_all_business_fields(self):
         p = self.payment
-        provider = Mock()
-        Payment.objects.update(notes={"changed": True})
-        with self.assertRaises(ConcurrentTransition):
-            p.charge(provider)
+        p.amount = 999
+        Payment.objects.update(notes={"other": True}, amount=50)
+        with CaptureQueriesContext(connection) as queries:
+            p.ship()
+        updates = [q["sql"] for q in queries if q["sql"].startswith("UPDATE")]
+        self.assertEqual(len(updates), 1)
+        for name in ("amount", "notes", "receipt", "state_version"):
+            self.assertNotIn(f'"{name}"', updates[0])
         p.refresh_from_db()
-        p.notes["changed"] = False
-        with self.assertRaisesRegex(ValueError, "notes"):
-            p.charge(provider)
-        provider.assert_not_called()
+        self.assertEqual((p.shipping, p.notes, p.amount), ("sent", {"other": True}, 50))
+
+    def test_refresh_does_not_replace_input_during_charge(self):
+        p = self.payment
+
+        def charge(amount, *, key):
+            Payment.objects.filter(pk=p.pk).update(amount=amount + 1)
+            p.refresh_from_db(fields=["amount"])
+            return "old amount"
+
+        with self.assertRaises(ConcurrentTransition):
+            p.charge(charge)
+        p.refresh_from_db()
+        self.assertEqual((p.amount, p.receipt, p.state), (101, "", "pending"))
+        self.assertTrue(p.state_key)
+
+    def test_only_selected_columns_are_copied_at_transition_start(self):
+        with patch("django_fsm.fields.deepcopy", wraps=lambda v: v) as snapshot:
+            p = Payment.objects.get()
+            p.refresh_from_db()
+            p.save()
+            snapshot.assert_not_called()
+            p.capture(lambda key: "receipt")
+        snapshot.assert_called_once_with(100)
 
     def test_stale_save_and_assignment(self):
         stale = Payment.objects.get()
         self.payment.charge(lambda *a, **kw: "receipt")
         with self.assertRaises(AttributeError):
             stale.state = "failed"
-        with self.assertNumQueries(0):
-            stale.save()
-        with self.assertRaises(ValueError):
-            stale.save(update_fields=["state_key"])
         stale.notes["saved"] = True
-        stale.save()
+        with self.assertRaises(ValueError):
+            stale.save(update_fields=["notes", "state_key"])
+        stale.save(update_fields=["notes"])
         stale.refresh_from_db()
         self.assertEqual(
             (stale.state, stale.receipt, stale.state_version), ("paid", "receipt", 2)
         )
         self.assertEqual(stale.notes, {"saved": True})
 
-    def test_partial_save_preserves_active_claim(self):
+    def test_ordinary_save_preserves_only_workflow_columns(self):
+        stale = Payment.objects.get()
+        self.payment.charge(lambda *a, **kw: "receipt")
+        stale.receipt = "ordinary edit"
+        stale.save()
+        stale.refresh_from_db()
+        self.assertEqual(
+            (stale.state, stale.state_version, stale.receipt),
+            ("paid", 2, "ordinary edit"),
+        )
+
+    def test_update_or_create_preserves_active_claim(self):
+        p = self.payment
+        with self.assertRaises(TimeoutError):
+            p.charge(Mock(side_effect=TimeoutError))
+        edited, created = Payment.objects.update_or_create(
+            pk=p.pk, defaults={"notes": {"review": True}}
+        )
+        self.assertFalse(created)
+        edited.refresh_from_db()
+        self.assertEqual((edited.state_key, edited.state_version), (p.state_key, 1))
+        self.assertEqual(edited.notes, {"review": True})
+
+    def test_ordinary_save_preserves_active_claim(self):
         stale = Payment.objects.get()
         with self.assertRaises(TimeoutError):
             self.payment.charge(Mock(side_effect=TimeoutError))
@@ -916,7 +951,7 @@ class DurableFieldTests(TransactionTestCase):
         self.assertEqual((stale.state_transition, stale.state_version), ("charge", 1))
         self.assertEqual(stale.notes, {"review": True})
 
-    def test_save_tracks_nested_json_types_and_publishes_after_commit(self):
+    def test_saved_json_used_by_next_transition(self):
         payment = Payment.objects.create(notes={"n": [0]})
         payment.notes["n"][0] = False
         payment.save()
@@ -933,7 +968,7 @@ class DurableFieldTests(TransactionTestCase):
         self.assertEqual(Payment.objects.get().amount, 100)
         payment.ship()
 
-    def test_refresh_after_save_is_the_snapshot_at_commit(self):
+    def test_refresh_before_transition_on_commit(self):
         payment = self.payment
         with transaction.atomic():
             payment.amount = 250
@@ -944,7 +979,7 @@ class DurableFieldTests(TransactionTestCase):
         self.assertEqual(payment.amount, 999)
         self.assertEqual(Payment.objects.get().state, "failed")
 
-    def test_partial_refresh_replaces_pending_value_before_next_save(self):
+    def test_partial_refresh_before_next_save(self):
         payment = self.payment
         with transaction.atomic():
             payment.amount = 250
@@ -1001,7 +1036,7 @@ class DurableFieldTests(TransactionTestCase):
         self.assertEqual(Payment.objects.get().amount, 100)
         self.payment.ship()
 
-    def test_pending_saves_are_scoped_to_the_write_connection(self):
+    def test_ordinary_saves_on_different_connections(self):
         payment = self.payment
         Payment.objects.using("secondary").create(pk=payment.pk)
         with transaction.atomic():
@@ -1013,11 +1048,31 @@ class DurableFieldTests(TransactionTestCase):
         self.assertEqual(Payment.objects.get().amount, 100)
 
     def test_deferred_save_only_writes_assigned_fields(self):
-        payment = Payment.objects.only("pk", "amount").get()
+        payment = Payment.objects.only("pk", "amount", "state", "state_key").get()
+        with self.assertRaises(TimeoutError):
+            self.payment.charge(Mock(side_effect=TimeoutError))
         payment.notes = {"ok": True}
         with self.assertNumQueries(1):
             payment.save()
-        self.assertEqual(Payment.objects.get().notes, {"ok": True})
+        saved = Payment.objects.get()
+        self.assertEqual(saved.notes, {"ok": True})
+        self.assertEqual(saved.state_key, self.payment.state_key)
+        self.assertEqual((saved.state_transition, saved.state_version), ("charge", 1))
+
+    def test_ordinary_save_sends_signals_even_without_edits(self):
+        before, after = Mock(), Mock()
+        for signal, receiver in (
+            (models.signals.pre_save, before),
+            (models.signals.post_save, after),
+        ):
+            signal.connect(receiver, sender=Payment)
+            self.addCleanup(signal.disconnect, receiver, sender=Payment)
+        self.payment.save()
+        for receiver in (before, after):
+            receiver.assert_called_once()
+            self.assertIs(receiver.call_args.kwargs["instance"], self.payment)
+            self.assertIsNone(receiver.call_args.kwargs["update_fields"])
+        self.assertFalse(after.call_args.kwargs["created"])
 
     def test_deferred_custom_save_accepts_foreign_key_name(self):
         Refund.objects.create(payment=self.payment)
@@ -1029,14 +1084,16 @@ class DurableFieldTests(TransactionTestCase):
         saved = Refund.objects.get()
         self.assertEqual((saved.payment_id, saved.note), (other.pk, ""))
 
-    def test_save_during_transition_cannot_publish_partial_results(self):
+    def test_explicit_business_save_during_transition_remains_independent(self):
         def charge(amount, *, key):
-            self.payment.receipt = "partial"
-            self.payment.save()
+            self.payment.notes = {"started": True}
+            self.payment.save(update_fields=["notes"])
+            raise TimeoutError
 
-        with self.assertRaisesRegex(ValueError, "transition"):
+        with self.assertRaises(TimeoutError):
             self.payment.charge(charge)
         stored = Payment.objects.get()
+        self.assertEqual(stored.notes, {"started": True})
         self.assertEqual(stored.receipt, "")
         self.assertTrue(stored.state_key)
 
@@ -1046,13 +1103,13 @@ class DurableFieldTests(TransactionTestCase):
             Payment().charge(provider)
         with transaction.atomic(), self.assertRaises(RuntimeError):
             self.payment.charge(provider)
-        partial = Payment.objects.defer("notes").get()
-        with self.assertRaisesRegex(ValueError, "notes"):
+        partial = Payment.objects.defer("amount").get()
+        with self.assertRaisesRegex(ValueError, "amount"):
             partial.charge(provider)
         with self.assertRaisesRegex(ValueError, "user__id"):
             self.payment.invalid()
         provider.assert_not_called()
-        partial.capture(lambda key: "ok")
+        partial.ship()
 
     def test_load_from_write_database(self):
         provider = Mock()

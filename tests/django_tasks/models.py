@@ -10,7 +10,9 @@ class Payment(models.Model):
     amount = models.PositiveIntegerField()
     receipt = models.CharField(max_length=100, default="")
 
-    @state.transition(source="pending", target="paid")
+    @state.transition(
+        source="pending", target="paid", inputs=["amount"], results=["receipt"]
+    )
     def charge(self):
         self.receipt = charge_card(self.charge.key, amount=self.amount)
 

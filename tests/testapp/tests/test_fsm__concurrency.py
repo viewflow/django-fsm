@@ -1,7 +1,11 @@
 """Optimistic state checks on ordinary and partial model saves."""
 
+import warnings
+
 from django.db import DatabaseError, models, transaction
+from django.db.migrations.state import ModelState, ProjectState
 from django.test import TestCase
+from django.test.utils import isolate_apps
 
 from django_fsm import (
     ConcurrentTransition,
@@ -109,6 +113,32 @@ class RunningConcurrentJob(ProxyConcurrentJob):
 
 
 class ConcurrentTransitionTests(TestCase):
+    @isolate_apps("testapp")
+    def test_deprecation_warns_only_at_direct_mixin_use(self):
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always", DeprecationWarning)
+
+            class LegacyJob(ConcurrentTransitionMixin, models.Model):
+                status = FSMField(default="new")
+
+            class ChildJob(LegacyJob):
+                pass
+
+            class DurableJob(models.Model):
+                status = FSMField(default="new", durable=True)
+
+            LegacyJob()
+            ChildJob()
+            DurableJob()
+            project = ProjectState()
+            project.add_model(ModelState.from_model(LegacyJob))
+            project.apps.get_model("testapp", "LegacyJob")
+
+        self.assertEqual(len(seen), 1)
+        self.assertIs(seen[0].category, DeprecationWarning)
+        self.assertIn("ConcurrentTransitionMixin is deprecated", str(seen[0].message))
+        self.assertEqual(seen[0].filename, __file__)
+
     def test_successful_saves_advance_baseline(self):
         job = ConcurrentJob.objects.create()
         job.start()

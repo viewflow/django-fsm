@@ -12,18 +12,24 @@ class Checkout(models.Model):
     receipt = models.CharField(max_length=100, default="", editable=False)
 
     @state.transition(
-        source="new", target="reserved", permission="checkout.change_checkout"
+        source="new",
+        target="reserved",
+        results=["reservation"],
+        permission="checkout.change_checkout",
     )
     def reserve(self):
         self.reservation = reserve_stock(self.reserve.key, order=self.pk)
 
     @state.transition(
-        source="reserved", target="paid", permission="checkout.change_checkout"
+        source="reserved",
+        target="paid",
+        results=["receipt"],
+        permission="checkout.change_checkout",
     )
     def pay(self):
         self.receipt = charge_card(self.pay.key, order=self.pk)
 
-    @state.transition(source="paid", target="sent")
+    @state.transition(source="paid", target="sent", inputs=["reservation", "receipt"])
     def dispatch(self):
         ship_order(
             self.dispatch.key, reservation=self.reservation, receipt=self.receipt
@@ -33,6 +39,6 @@ class Checkout(models.Model):
     def decline(self):
         pass
 
-    @state.transition(source="declined", target="cancelled")
+    @state.transition(source="declined", target="cancelled", inputs=["reservation"])
     def release(self):
         release_stock(self.release.key, reservation=self.reservation)

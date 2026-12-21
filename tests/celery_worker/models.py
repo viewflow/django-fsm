@@ -10,10 +10,12 @@ class Order(models.Model):
     receipt = models.CharField(max_length=100, default="")
     shipment = models.CharField(max_length=100, default="")
 
-    @state.transition(source="confirmed", target="paid")
+    @state.transition(source="confirmed", target="paid", results=["receipt"])
     def charge(self):
         self.receipt = charge_card(self.charge.key, order=self.pk)
 
-    @state.transition(source="paid", target="shipped")
+    @state.transition(
+        source="paid", target="shipped", inputs=["receipt"], results=["shipment"]
+    )
     def ship(self):
         self.shipment = ship_order(self.ship.key, order=self.pk, receipt=self.receipt)

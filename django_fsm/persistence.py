@@ -15,7 +15,10 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class StateData:
-    """Durable state with at most one active invocation."""
+    """Durable state with at most one active invocation.
+
+    ``transition`` names the method that claimed ``key``. Both clear on completion.
+    """
 
     value: Any
     version: int = 0
@@ -48,7 +51,7 @@ class Execution:
 
     def __init__(self, record: StateData, method: TransitionBoundMethod):
         self.transition = method._func.__name__
-        self.descriptor = method._descriptor
+        self.wrapper: TransitionBoundMethod.Wrapper
         self.owner = get_ident()
         self.value = record.value
         self.record = record
@@ -158,7 +161,7 @@ class Persistence:
             raise TransitionNotAllowed(
                 "An external effect requires an outer transition"
             )
-        if method._descriptor is not run.descriptor:
+        if method._descriptor is not run.wrapper.parent._descriptor:
             raise RuntimeError("Key belongs to a different transition")
         if run.nested:
             raise TransitionNotAllowed(
@@ -273,10 +276,15 @@ class Persistence:
                 ):
                     raise RecoveryConflict("Unknown operation or transition")
                 self._validate_via(method, attempt)
+                if attempt.via is not None:
+                    # The recovery method has its own source, guards and results.
+                    execution.resolving = True
+                    method = attempt.via
+                    execution.transition = method._func.__name__
             wrapper = method.Wrapper(method, args, kwargs)
-            if not (attempt and attempt.via):
-                # via replaces the interrupted method, whose sources may differ.
-                wrapper.lookup()
+            if outer:
+                execution.wrapper = wrapper
+            wrapper.lookup()
             if outer and record.transition and not attempt:
                 if record.transition != execution.transition:
                     raise TransitionNotAllowed(
@@ -286,13 +294,6 @@ class Persistence:
             if attempt and attempt.reconcile and attempt.via is None:
                 self._reconcile(wrapper, attempt)
             else:
-                if attempt and attempt.via is not None:
-                    execution.resolving = True
-                    method = attempt.via
-                    execution.transition = method._func.__name__
-                    execution.descriptor = method._descriptor
-                    wrapper = method.Wrapper(method, (), {})
-                    wrapper.lookup()
                 execution.preparing = True
                 try:
                     wrapper.prepare()

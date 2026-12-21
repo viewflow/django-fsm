@@ -56,10 +56,19 @@ class Order(models.Model):
             and all(type(n) is int and n > 0 for n in self.shares.values())
         )
 
+    def uncaptured(self):
+        return models.Exists(
+            Order.objects.filter(
+                pk=models.OuterRef("pk"), charge_id="", shares=allocation(self.shares)
+            )
+        )
+
     @state.transition(
         source=Status.AUTHORIZED,
         target=Status.PAID,
         conditions=[can_capture],
+        inputs=["intent"],
+        guards=[uncaptured],
         results=["charge_id"],
     )
     def capture(self, stripe):
@@ -81,7 +90,7 @@ class Order(models.Model):
         self.charge_id = stripe.capture.lookup(self.state_key, self.inputs())
         self.capture.reconcile(self.state_key)
 
-    @state.transition(source=Status.PAID, target=Status.SETTLING, results=[])
+    @state.transition(source=Status.PAID, target=Status.SETTLING, inputs=["charge_id"])
     def prepare_payouts(self):
         pass
 
@@ -101,7 +110,10 @@ class Order(models.Model):
         return bool(self.shares) and dict(paid) == self.shares
 
     @state.transition(
-        source=Status.SETTLING, target=Status.SETTLED, conditions=[all_paid], results=[]
+        source=Status.SETTLING,
+        target=Status.SETTLED,
+        conditions=[all_paid],
+        inputs=["charge_id"],
     )
     def complete(self):
         pass
@@ -148,6 +160,7 @@ class Payout(models.Model):
         target=Status.TRANSFERRED,
         conditions=[can_transfer],
         guards=[captured_charge],
+        inputs=["order_id", "seller", "amount"],
         results=["transfer_id"],
     )
     def transfer(self, stripe):

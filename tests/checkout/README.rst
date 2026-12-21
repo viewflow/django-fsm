@@ -18,6 +18,9 @@ Editing an order in Django admin
 With ``admin.site.register(Checkout)``, staff can correct the note even if
 payment finished while the form was open. The reservation and receipt
 belong to the worker, so the model declares both with ``editable=False``.
+This hides them from the form. To protect a result that changes between
+validation and saving, write only the note with ``update_fields=["note"]``.
+See the form and serializer examples in ``test_admin.py``.
 
 If a workflow change requires a fresh review, use
 ``admin.site.register(Checkout, form=VersionCheckedForm)`` instead.

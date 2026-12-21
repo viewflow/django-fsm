@@ -1,6 +1,9 @@
+from unittest.mock import patch
+
 from django.tasks import TaskResultStatus
 from django_tasks_db.models import DBTaskResult
 
+from django_fsm import RecoveryConflict, RecoveryRequired
 from tests.example_support import ExampleTestCase
 
 from .demo import worker
@@ -9,6 +12,21 @@ from .tasks import charge_payment, scan_pending
 
 
 class PaymentTests(ExampleTestCase):
+    def test_unverified_charge_stays_open(self):
+        payment = Payment.objects.create(amount=100)
+        with patch("tests.django_tasks.models.charge_card", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                payment.charge()
+        key = payment.state_key
+        with self.assertRaises(RecoveryRequired):
+            payment.confirm_charge()
+        self.remote.send("charge", key, amount=200)
+        with self.assertRaises(RecoveryConflict):
+            payment.confirm_charge()
+        payment.refresh_from_db()
+        self.assertEqual((payment.state, payment.state_key), ("pending", key))
+        self.assertEqual(payment.receipt, "")
+
     def test_worker_dies_after_bank_accepts_charge(self):
         payment = Payment.objects.create(amount=100)
         original = charge_payment.enqueue(payment.pk)

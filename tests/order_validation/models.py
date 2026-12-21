@@ -44,7 +44,9 @@ class Check(models.Model):
     class Meta:
         unique_together = ("review", "service")
 
-    @state.transition(source="pending", target="passed")
+    @state.transition(
+        source="pending", target="passed", inputs=["service", "review_id"]
+    )
     def validate(self):
         # The adapter must verify a pass. A missing reply leaves the claim open.
         run_check(self.service, self.validate.key, order=self.review_id)

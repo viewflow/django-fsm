@@ -11,6 +11,7 @@ from django.core.exceptions import PermissionDenied
 from django.db import transaction
 from django.test import RequestFactory, override_settings
 from django.urls import path, reverse
+from django_fsm import ConcurrentTransition
 from django_fsm.admin import FlowAdminMixin
 
 from tests.example_support import ExampleTestCase
@@ -103,6 +104,23 @@ class ActionTests(ExampleTestCase):
             self.assertEqual(self.client.post(decline, {}).status_code, 403)
             self.order.refresh_from_db()
             self.assertEqual(self.order.state, "reserved")
+
+    def test_claim_after_validation_blocks_stale_form_save(self):
+        model_admin = site.get_model_admin(Checkout)
+        submit = model_admin._submit_durable
+        self.remote.timeout = "reserve"
+
+        def competing_claim(*args):
+            with self.assertRaises(TimeoutError):
+                self.order.reserve()
+            return submit(*args)
+
+        with patch.object(model_admin, "_submit_durable", competing_claim):
+            with self.assertRaises(ConcurrentTransition):
+                self.client.post(self.reserve, {"note": "too late"})
+        row = Checkout.objects.get()
+        self.assertEqual((row.note, row.state_key), ("", self.order.state_key))
+        self.assertEqual(self.remote.calls("reserve"), [row.state_key])
 
     def test_rollback_cancels_action(self):
         with transaction.atomic():
