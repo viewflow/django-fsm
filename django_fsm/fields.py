@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import warnings
+from contextlib import contextmanager
 from copy import deepcopy
 from functools import partial, partialmethod, wraps
 from typing import Any, Callable, List, Optional, TYPE_CHECKING
@@ -46,7 +47,11 @@ from .base import (
     can_proceed as can_proceed,
     has_transition_perm as has_transition_perm,
 )
-from .persistence import Execution, StateData
+from .persistence import (
+    ConcurrentTransition as ConcurrentTransition,
+    Execution,
+    StateData,
+)
 from .this_object import ThisObject, this
 from .typing import Condition, Permission
 from .signals import post_transition, pre_transition
@@ -74,10 +79,6 @@ class NonInitialStateOnCreate(TransitionNotAllowed):
             f" new rows must start at the declared initial state"
             f" {field.get_default()!r}"
         )
-
-
-class ConcurrentTransition(Exception):
-    """The persisted state changed after this model observed it."""
 
 
 class _FSMFieldState(State):
@@ -513,7 +514,11 @@ class FSMFieldMixin(_FieldBase):
         return name, path, args, kwargs
 
     def contribute_to_class(
-        self, cls: type, name: str, private_only: bool = False, **kwargs: Any
+        self,
+        cls: type[models.Model],
+        name: str,
+        private_only: bool = False,
+        **kwargs: Any,
     ) -> None:
         super().contribute_to_class(cls, name, private_only=private_only, **kwargs)
         setattr(cls, self.attname, self)
@@ -521,7 +526,9 @@ class FSMFieldMixin(_FieldBase):
         # override to update_fields. Our checks are insert-only.
         if self.enforce_initial or self.durable:
             setattr(self, "pre_save", self._validated_pre_save)
-        if self.durable:
+        # Abstract fields are copied onto concrete models. Migration models
+        # already have the companion columns as separate fields.
+        if self.durable and not cls._meta.abstract and cls.__module__ != "__fake__":
             class_prepared.connect(_prepare_durable_model, sender=cls)
         for prefix, helper in (
             ("get_all", get_all_FIELD_transitions),
@@ -725,10 +732,9 @@ def _column_value(obj, name):
 
 def _prepare_durable_model(sender, **kwargs):
     """Install companion columns once, after all user fields have been bound."""
+    # Django 5.2 keeps the sender's id after a temporary model is collected.
+    class_prepared.disconnect(_prepare_durable_model, sender=sender)
     opts = sender._meta
-    # Historical models already contain the columns as separate migration fields.
-    if sender.__module__ == "__fake__":
-        return
     columns = set()
     for field in tuple(opts.local_concrete_fields):
         if not isinstance(field, FSMField) or not field.durable:
@@ -753,6 +759,8 @@ def _prepare_durable_model(sender, **kwargs):
         opts.indexes = [*opts.indexes, index]
         opts.original_attrs["indexes"] = opts.indexes
 
+    if not columns:
+        return
     sender._fsm_columns = frozenset(columns)
 
     # update_or_create() adds fields with a custom pre_save() to update_fields.
@@ -946,6 +954,14 @@ def _skip_refresh(field):
     )
 
 
+def _configured_flow_state(view):
+    # A model field is a descriptor. Do not bind it to the view.
+    field = inspect.getattr_static(view, "flow_state", None)
+    if isinstance(field, FSMFieldMixin):
+        return field
+    return getattr(view, "flow_state", None)
+
+
 class _ModelFlowMixin:
     """Bind admin and Viewflow actions to a flow class or a durable model."""
 
@@ -958,11 +974,7 @@ class _ModelFlowMixin:
         )
 
     def get_flow_state(self, request):
-        # A model field is a descriptor. Do not bind it to the view.
-        field = inspect.getattr_static(self, "flow_state", None)
-        if isinstance(field, FSMFieldMixin):
-            return field
-        return getattr(self, "flow_state", None)
+        return _configured_flow_state(self)
 
     def _state_descriptor(self, request):
         state = self.get_flow_state(request)
@@ -1010,26 +1022,53 @@ class _ModelFlowMixin:
             return queryset.using(router.db_for_write(queryset.model))
         return queryset
 
-    def _submit_durable(self, request, form, method, save):
+    def _check_transition(self, request, method, expected=None):
+        state = self._state_descriptor(request)
+        if method.is_async or not state._matches_state(method._state):
+            raise PermissionDenied
+
+        # A custom getter can read a separate store on every invocation.
+        # Authorize the action against one record and keep it through commit.
+        flow = method._instance
+        storage = method._state._persistence
+        if storage:
+            if isinstance(method._state, _FSMFieldState) and _durable_model_error(flow):
+                raise PermissionDenied
+            record = storage.read(flow)
+            if expected is not None and record != expected:
+                raise ConcurrentTransition("Durable state changed during form save")
+            if record.key is not None:
+                raise PermissionDenied
+            rule = method._descriptor.get_transition(record.value)
+        else:
+            record = None
+            rule = method._current_transition()
+        if rule is None or not rule.has_perm(flow, request.user):
+            raise PermissionDenied
+        if not rule.conditions_met(flow):
+            raise PermissionDenied(_("Transition is not allowed"))
+        return record
+
+    @contextmanager
+    def _submit_durable(self, request, form, method, save, expected):
         # The form's snapshot must be committed before the first claim.
         # on_commit also respects an enclosing ATOMIC_REQUESTS transaction.
         obj = form.instance
         model = type(obj)
         using = router.db_for_write(model, instance=obj)
+        storage = method._state._persistence
+        run = partial(storage.run, method, (), {}, expected=expected)
 
         def run_deferred():
             # With ATOMIC_REQUESTS the view has already returned its redirect.
             try:
-                method()
+                run()
             except ConcurrentTransition:
                 messages.warning(request, self._conflict_message, fail_silently=True)
 
-        run = method if transaction.get_autocommit(using) else run_deferred
-        with transaction.atomic(using=using):
-            # Admin forms may lock the row in clean(). Viewflow has already
-            # validated its form, so Django reuses the cached result there.
-            if not form.is_valid():
-                return False
+        callback = run if transaction.get_autocommit(using) else run_deferred
+
+        def submit():
             if form.has_changed():
                 # A full form save can overwrite a claim in custom State storage.
                 rows = models.QuerySet(model=model, using=using)
@@ -1037,16 +1076,18 @@ class _ModelFlowMixin:
                     locked = rows.select_for_update().get(pk=obj.pk)
                 except model.DoesNotExist:
                     raise ConcurrentTransition("Row deleted before form save") from None
-                storage = method._state._persistence
                 current = storage.read(self.get_object_flow(request, locked))
-                if current.key is not None or current != storage.read(method._instance):
+                if current != expected:
                     raise ConcurrentTransition("Durable state changed before form save")
                 save()
                 # Edits can invalidate both conditions and permissions.
-                if not method.has_perm(request.user) or not method.can_proceed():
-                    raise PermissionDenied("Transition is not allowed")
-            transaction.on_commit(run, using=using)
-        return True
+                self._check_transition(request, method, expected)
+            transaction.on_commit(callback, using=using)
+
+        # Keep locks taken in clean() through the form save. The caller
+        # submits only if its normal form validation and hooks allow it.
+        with transaction.atomic(using=using):
+            yield submit
 
 
 class FSMModelMixin(_ModelBase):

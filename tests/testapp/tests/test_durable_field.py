@@ -14,6 +14,7 @@ from django.db import IntegrityError, connection, models, transaction
 from django.db.migrations.autodetector import MigrationAutodetector
 from django.db.migrations.state import ModelState, ProjectState
 from django.db.models.functions import Now
+from django.db.models.signals import class_prepared
 from django.test import TransactionTestCase
 from django.test.utils import CaptureQueriesContext, isolate_apps
 from django.utils.text import slugify
@@ -1351,6 +1352,39 @@ class DurableFieldTests(TransactionTestCase):
 
 
 class SchemaTests(TransactionTestCase):
+    @isolate_apps("testapp")
+    def test_preparation_does_not_leave_model_signal_receivers(self):
+        from django_fsm.fields import _prepare_durable_model
+
+        class Base(models.Model):
+            state = FSMField(default="new", durable=True)
+
+            class Meta:
+                abstract = True
+
+        class Job(Base):
+            delivery = FSMField(default="new", durable=True)
+
+        self.assertIn("state_version", Job._fsm_columns)
+        self.assertIn("delivery_version", Job._fsm_columns)
+        state = ProjectState()
+        state.add_model(ModelState.from_model(Job))
+        historical = state.apps.get_model("testapp", "Job")
+        for model in (Base, Job, historical):
+            with self.subTest(model=model):
+                self.assertFalse(
+                    class_prepared.disconnect(_prepare_durable_model, sender=model)
+                )
+
+        class Plain(FSMModelMixin, models.Model):
+            state = FSMField(default="new", protected=True)
+
+        # Simulate a stale receiver matching a reused sender ID on Django 5.2.
+        _prepare_durable_model(Plain)
+        self.assertFalse(hasattr(Plain, "_fsm_columns"))
+        self.assertIs(Plain.save, models.Model.save)
+        self.assertIs(Plain.refresh_from_db, FSMModelMixin.refresh_from_db)
+
     @isolate_apps("testapp")
     def test_enable_on_existing_table(self):
         class Existing(models.Model):

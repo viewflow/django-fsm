@@ -147,15 +147,7 @@ class FlowAdminMixin(_ModelFlowMixin):
         if not transition or not isinstance(transition, TransitionBoundMethod):
             raise DisallowedModelAdminLookup
 
-        if (
-            transition.is_async
-            or not self._state_descriptor(request)._matches_state(transition._state)
-            or not transition.has_perm(request.user)
-        ):
-            raise PermissionDenied
-
-        if not transition.can_proceed():
-            raise PermissionDenied(_("Transition is not allowed"))
+        expected = self._check_transition(request, transition)
 
         # build form
         fields = self.get_transition_fields(request, obj, slug) or []
@@ -191,7 +183,7 @@ class FlowAdminMixin(_ModelFlowMixin):
         )
         media = self.media + adminForm.media
 
-        if transition.is_durable:
+        if transition.is_durable and form.is_bound:
 
             def save():
                 form.save(commit=False)
@@ -199,9 +191,12 @@ class FlowAdminMixin(_ModelFlowMixin):
                 form.save_m2m()
 
             try:
-                valid = form.is_bound and self._submit_durable(
-                    request, form, transition, save
-                )
+                with self._submit_durable(
+                    request, form, transition, save, expected
+                ) as submit:
+                    valid = form.is_valid()
+                    if valid:
+                        submit()
             except ConcurrentTransition:
                 return self._transition_conflict()
         else:

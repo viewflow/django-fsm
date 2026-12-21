@@ -92,13 +92,17 @@ def chart(flow_state: "StateDescriptor | FSMFieldMixin", exclude_guards=True):
                     vertices.add(target)
                     edges.add((transition.source, target, transition))
 
-    # A wildcard may be the only transition from the model's initial state.
+    for _, transition in postponed:
+        vertices.update(transition.declared_targets())
+
+    # A wildcard may be the only transition from a model choice. Keep its
+    # label even when Django has flattened a TextChoices member to a string.
+    choice_labels = {}
     if postponed and field is not None:
         if field.has_default() and not callable(field.default):
             vertices.add(field.default)
-        vertices.update(value for value, _ in field.flatchoices)
-    for _, transition in postponed:
-        vertices.update(transition.declared_targets())
+        choice_labels = dict(field.flatchoices)
+        vertices.update(choice_labels)
 
     for method, transition in postponed:
         for target in transition.declared_targets():
@@ -114,7 +118,10 @@ def chart(flow_state: "StateDescriptor | FSMFieldMixin", exclude_guards=True):
     vertices_definition = "\n".join(
         [
             '"%s" [label="%s"];'
-            % (dot_text(get_state_name(vertex)), dot_text(get_state_label(vertex)))
+            % (
+                dot_text(get_state_name(vertex)),
+                dot_text(choice_labels.get(vertex, get_state_label(vertex))),
+            )
             for vertex in sorted(vertices, key=get_state_name)
         ]
     )

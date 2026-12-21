@@ -4,7 +4,7 @@
 # This work is licensed under AGPL defined in file 'LICENSE' with the
 # additional permissions of 'LICENSE_EXCEPTION', both part of this package.
 
-from django.core.exceptions import PermissionDenied, SuspiciousOperation
+from django.core.exceptions import SuspiciousOperation
 from django.db import transaction
 from django.forms import modelform_factory
 from django.http import HttpResponseRedirect
@@ -68,14 +68,26 @@ class ModelTransitionView(UpdateModelView):
         else:
             return super().get_form_class()
 
+    def post(self, request, *args, **kwargs):
+        if not self.viewset._state_descriptor(request)._state._persistence:
+            return super().post(request, *args, **kwargs)
+
+        self.object = self.get_object()
+        form = self.get_form()
+        # UpdateView normally validates before form_valid() opens a transaction.
+        try:
+            with self.viewset._submit_durable(
+                request, form, self.transition, form.save, self.expected
+            ) as self._submit:
+                if form.is_valid():
+                    return self.form_valid(form)
+                return self.form_invalid(form)
+        except ConcurrentTransition:
+            return self.viewset._transition_conflict()
+
     def form_valid(self, form):
         if self.transition.is_durable:
-            try:
-                self.viewset._submit_durable(
-                    self.request, form, self.transition, form.save
-                )
-            except ConcurrentTransition:
-                return self.viewset._transition_conflict()
+            self._submit()
             return HttpResponseRedirect(self.get_success_url())
         with transaction.atomic():
             self.object = form.save()
@@ -95,17 +107,7 @@ class ModelTransitionView(UpdateModelView):
         ):
             raise SuspiciousOperation
 
-        state = self.viewset._state_descriptor(self.request)
-        if (
-            self.transition.is_async
-            or not state._matches_state(self.transition._state)
-            or not self.transition.has_perm(self.request.user)
-        ):
-            raise PermissionDenied
-
-        if not self.transition.can_proceed():
-            raise PermissionDenied(_("Transition is not allowed"))
-
+        self.expected = self.viewset._check_transition(self.request, self.transition)
         return obj
 
 

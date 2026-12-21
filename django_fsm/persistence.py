@@ -13,6 +13,10 @@ if TYPE_CHECKING:
     from .base import State, TransitionBoundMethod
 
 
+class ConcurrentTransition(Exception):
+    """The persisted state changed after it was observed."""
+
+
 @dataclass(frozen=True)
 class StateData:
     """Durable state with at most one active invocation.
@@ -227,10 +231,13 @@ class Persistence:
         args: Any,
         kwargs: Any,
         attempt: Attempt | None = None,
+        *,
+        expected: StateData | None = None,
     ) -> Any:
         from .base import (
             RecoveryConflict,
             RecoveryRequired,
+            TransitionConditionsUnmet,
             TransitionNotAllowed,
             _require_sync,
         )
@@ -240,6 +247,8 @@ class Persistence:
         obj = method._instance
         execution = self.current(obj)
         outer = execution is None
+        if not outer and expected is not None:
+            raise ConcurrentTransition("A submitted transition cannot be nested")
         if not outer and attempt:
             raise TransitionNotAllowed("Only outer transitions can recover")
         if execution is None:
@@ -248,7 +257,12 @@ class Persistence:
                     raise RuntimeError("Concurrent transition on the same instance")
                 self.active[id(obj)] = get_ident()
             try:
-                execution = Execution(self.read(obj), method)
+                record = self.read(obj)
+                # A submitted action belongs to the version that was authorized.
+                # Use this same read for execution, including the first claim.
+                if expected is not None and record != expected:
+                    raise ConcurrentTransition("Durable state changed before execution")
+                execution = Execution(record, method)
                 with self.lock:
                     self.active[id(obj)] = execution
             except BaseException:
@@ -303,6 +317,10 @@ class Persistence:
                 execution.preparing = True
                 try:
                     wrapper.prepare()
+                except TransitionConditionsUnmet as exc:
+                    if expected is None:
+                        raise
+                    raise ConcurrentTransition("Transition conditions changed") from exc
                 finally:
                     execution.preparing = False
                 execution.depth += 1

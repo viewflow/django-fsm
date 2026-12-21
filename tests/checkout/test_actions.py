@@ -12,7 +12,14 @@ from django.core.exceptions import PermissionDenied
 from django.db import connection, models, transaction
 from django.test import RequestFactory, override_settings
 from django.urls import path, reverse
-from django_fsm import FSMField, chart, transition
+from django_fsm import (
+    FSMField,
+    State,
+    StateData,
+    TransitionNotAllowed,
+    chart,
+    transition,
+)
 from django_fsm.admin import FlowAdminMixin
 
 from tests.example_support import ExampleTestCase
@@ -47,6 +54,24 @@ class Approval(models.Model):
         permission=lambda obj, user: obj.note != "restricted",
     )
     def approve(self):
+        pass
+
+
+class Publication(models.Model):
+    class Status(models.TextChoices):
+        NEW = "new", "New article"
+        DRAFT = "draft", "Draft article"
+        HIDDEN = "hidden", "Hidden article"
+        REMOVED = "removed", "Removed article"
+
+    state = FSMField(default=Status.NEW, choices=Status.choices, durable=True)
+
+    @transition(field=state, source="*", target=Status.HIDDEN)
+    def hide(self):
+        pass
+
+    @transition(field=state, source="+", target=Status.REMOVED)
+    def remove(self):
         pass
 
 
@@ -226,6 +251,24 @@ class ActionTests(ExampleTestCase):
                 self.assertNotIn('"+"', graph)
                 self.assertNotIn('"approved" -> "approved"', graph)
 
+    def test_wildcards_keep_target_and_choice_only_labels(self):
+        graph = chart(Publication.state)
+        self.assertIn('"draft" -> "hidden"', graph)
+        self.assertIn('"draft" -> "removed"', graph)
+        for value, label in Publication.Status.choices:
+            self.assertIn(f'"{value}" [label="{label}"]', graph)
+
+    @requires_viewflow
+    def test_standalone_chart_view_accepts_a_model_field(self):
+        from django_fsm.views import FSMChartView
+
+        class Chart(FSMChartView):
+            flow_state = Publication.state
+
+        self.assertEqual(
+            Chart().get_context_data()["flow_chart"], chart(Publication.state)
+        )
+
     def test_unchanged_form_does_not_save_the_model(self):
         model_admin = site.get_model_admin(Checkout)
         with patch.object(model_admin, "save_model") as save:
@@ -274,6 +317,95 @@ class ActionTests(ExampleTestCase):
         row = Checkout.objects.get()
         self.assertEqual((row.note, row.state_key), ("", self.order.state_key))
         self.assertEqual(self.remote.calls("reserve"), [row.state_key])
+
+    def test_external_getter_cannot_rebase_the_form_onto_a_new_version(self):
+        # The getter reads a separate store, even on an old model instance.
+        class Flow:
+            state = State(str, durable=True)
+
+            def __init__(self, order):
+                self.order = order
+
+            @state.getter()
+            def read(self):
+                return record
+
+            @state.setter()
+            def write(self, previous, current, transition):
+                nonlocal record
+                assert previous == record
+                record = current
+
+            @state.transition(source="new", target="new", permission=None)
+            def reserve(self):
+                calls.append(self.reserve.key)
+
+        model_admin = site.get_model_admin(Checkout)
+        submit = model_admin._submit_durable
+        save = model_admin.save_model
+
+        def compete_before_save(*args):
+            Flow(self.order).reserve()
+            return submit(*args)
+
+        def compete_after_save(*args, **kwargs):
+            save(*args, **kwargs)
+            transaction.on_commit(Flow(self.order).reserve)
+
+        for hook, compete, note, saved in (
+            ("_submit_durable", compete_before_save, "stale", ""),
+            ("_submit_durable", compete_before_save, "", ""),
+            ("save_model", compete_after_save, "committed", "committed"),
+        ):
+            record = StateData("new")
+            calls = []
+            with (
+                self.subTest(hook=hook, note=note),
+                patch.object(model_admin, "get_flow_state", return_value=Flow.state),
+                patch.object(model_admin, hook, compete),
+            ):
+                response = self.client.post(self.reserve, {"note": note})
+                self.assertContains(response, "Reload", status_code=409)
+                self.assertEqual((record.version, len(calls)), (2, 1))
+                self.assertEqual(Checkout.objects.get().note, saved)
+
+    def test_late_condition_failure_is_a_conflict_even_after_commit(self):
+        model_admin = site.get_model_admin(Checkout)
+        save = model_admin.save_model
+        rule = next(iter(Checkout.reserve.get_transitions()))
+
+        def save_then_revoke(*args, **kwargs):
+            save(*args, **kwargs)
+            transaction.on_commit(lambda: allowed.clear())
+
+        for deferred in (False, True):
+            allowed = [True]
+            note = "deferred" if deferred else "immediate"
+            with (
+                self.subTest(deferred=deferred),
+                patch.object(rule, "conditions", [lambda obj: bool(allowed)]),
+                patch.object(model_admin, "save_model", save_then_revoke),
+                patch.dict(connection.settings_dict, ATOMIC_REQUESTS=deferred),
+            ):
+                response = self.client.post(self.reserve, {"note": note})
+                if deferred:
+                    self.assertEqual(response.status_code, 302)
+                    [warning] = get_messages(response.wsgi_request)
+                    self.assertIn("Reload", str(warning))
+                else:
+                    self.assertContains(response, "Reload", status_code=409)
+                self.order.refresh_from_db()
+                self.assertEqual((self.order.note, self.order.state), (note, "new"))
+                self.assertFalse(self.remote.calls("reserve"))
+
+    def test_transition_body_errors_are_not_reported_as_form_conflicts(self):
+        with (
+            patch(
+                "tests.checkout.models.reserve_stock", side_effect=TransitionNotAllowed
+            ),
+            self.assertRaises(TransitionNotAllowed),
+        ):
+            self.client.post(self.reserve, {"note": "gift"})
 
     def test_deferred_conflict_warns_after_the_form_commit(self):
         model_admin = site.get_model_admin(Checkout)
@@ -358,6 +490,52 @@ class ActionTests(ExampleTestCase):
                 view(request, pk=str(obj.pk), slug="approve")
             obj.refresh_from_db()
             self.assertEqual((obj.state, obj.note), ("new", ""))
+
+    @requires_viewflow
+    def test_viewset_validates_and_saves_under_the_same_lock(self):
+        class CheckedForm(VersionCheckedForm):
+            class Meta:
+                model = Checkout
+                fields = ["note"]
+
+            def clean(form):
+                self.assertTrue(connection.in_atomic_block)
+                return super().clean()
+
+        views, _ = self.checkout_views()
+        view = views.transition_view_class.as_view(
+            model=Checkout, viewset=views, form_class=CheckedForm
+        )
+        for version, status in ((1, 200), (0, 302)):
+            request = RequestFactory().post(
+                "/", {"note": "gift", "seen_version": version}
+            )
+            request.user = self.staff
+            response = view(request, pk=str(self.order.pk), slug="reserve")
+            self.assertEqual(response.status_code, status)
+            if status == 200:
+                self.assertTrue(response.context_data["form"].non_field_errors())
+                self.assertFalse(self.remote.calls("reserve"))
+        self.order.refresh_from_db()
+        self.assertEqual((self.order.note, self.order.state), ("gift", "reserved"))
+
+    @requires_viewflow
+    def test_viewset_form_valid_can_reject_before_save_and_claim(self):
+        views, _ = self.checkout_views()
+
+        class Review(views.transition_view_class):
+            def form_valid(self, form):
+                form.add_error(None, "Review required")
+                return self.form_invalid(form)
+
+        view = Review.as_view(model=Checkout, viewset=views)
+        request = RequestFactory().post("/", {"note": "gift"})
+        request.user = self.staff
+        response = view(request, pk=str(self.order.pk), slug="reserve")
+        self.assertEqual(response.status_code, 200)
+        self.order.refresh_from_db()
+        self.assertEqual((self.order.note, self.order.state), ("", "new"))
+        self.assertFalse(self.remote.calls("reserve"))
 
     @requires_viewflow
     def test_viewset_reports_a_conflict_on_an_unchanged_form(self):
