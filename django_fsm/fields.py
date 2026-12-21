@@ -18,12 +18,15 @@ from functools import partial, partialmethod, wraps
 from typing import Any, Callable, List, Optional, TYPE_CHECKING
 
 from asgiref.sync import sync_to_async
+from django.contrib import messages
 from django.core.exceptions import ImproperlyConfigured, PermissionDenied
 from django.core.files import File
 from django.db import models, router, transaction
 from django.db.models.expressions import DatabaseDefault
 from django.db.models.query_utils import DeferredAttribute
 from django.db.models.signals import class_prepared
+from django.http import HttpResponse
+from django.utils.translation import gettext_lazy as _
 
 from .base import (
     DEFAULT,
@@ -43,7 +46,7 @@ from .base import (
     can_proceed as can_proceed,
     has_transition_perm as has_transition_perm,
 )
-from .persistence import StateData
+from .persistence import Execution, StateData
 from .this_object import ThisObject, this
 from .typing import Condition, Permission
 from .signals import post_transition, pre_transition
@@ -276,17 +279,23 @@ class _FSMTransitionBoundMethod(TransitionBoundMethod):
 
 
 class _DurableFieldMethod(_DurableMethod):
-    # One conditional update can apply only one transition's guards and hook.
-    def _is_active(self) -> bool:
+    def _execution(self) -> Execution | None:
         persistence = self._state._persistence
         assert persistence is not None
-        return persistence.current(self._instance) is not None
+        return persistence.current(self._instance)
 
     def _current_transition(self) -> Optional[Transition]:
-        return None if self._is_active() else super()._current_transition()
+        if _durable_model_error(self._instance):
+            return None
+        # Conditions can inspect other transitions before the body starts.
+        execution = self._execution()
+        if execution and not execution.preparing:
+            return None
+        return super()._current_transition()
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        if self._is_active():
+        # One conditional update can apply only one transition's guards and hook.
+        if self._execution() is not None:
             raise TransitionNotAllowed(
                 "Cannot nest transitions on the same durable FSMField"
             )
@@ -839,13 +848,19 @@ def _field_selection(model, transition):
     return inputs, results
 
 
+def _durable_model_error(obj):
+    if obj._meta.proxy:
+        return "Durable transitions are unsupported on proxy models"
+    if obj._meta.parents or len(obj._meta.pk_fields) != 1:
+        return "Durable transitions require a single table and primary key"
+    return None
+
+
 def _write_database(obj):
     if obj._state.adding or obj.pk is None:
         raise ValueError("Save the model before running a durable transition")
-    if obj._meta.proxy:
-        raise ValueError("Durable transitions are unsupported on proxy models")
-    if obj._meta.parents or len(obj._meta.pk_fields) != 1:
-        raise ValueError("Durable transitions require a single table and primary key")
+    if error := _durable_model_error(obj):
+        raise ValueError(error)
     using = router.db_for_write(type(obj), instance=obj)
     if using != obj._state.db:
         raise ValueError(
@@ -935,6 +950,12 @@ class _ModelFlowMixin:
     """Bind admin and Viewflow actions to a flow class or a durable model."""
 
     flow_state: Any
+    _conflict_message = _("The object changed. Reload it to check its current state.")
+
+    def _transition_conflict(self):
+        return HttpResponse(
+            self._conflict_message, content_type="text/plain", status=409
+        )
 
     def get_flow_state(self, request):
         # A model field is a descriptor. Do not bind it to the view.
@@ -970,6 +991,8 @@ class _ModelFlowMixin:
     def _transition_actions(self, state, flow, user):
         persistence = state._state._persistence
         if persistence:
+            if isinstance(state._state, _FSMFieldState) and _durable_model_error(flow):
+                return []
             value, active = persistence.inspect(flow)
             if active:
                 return []
@@ -993,6 +1016,15 @@ class _ModelFlowMixin:
         obj = form.instance
         model = type(obj)
         using = router.db_for_write(model, instance=obj)
+
+        def run_deferred():
+            # With ATOMIC_REQUESTS the view has already returned its redirect.
+            try:
+                method()
+            except ConcurrentTransition:
+                messages.warning(request, self._conflict_message, fail_silently=True)
+
+        run = method if transaction.get_autocommit(using) else run_deferred
         with transaction.atomic(using=using):
             # Admin forms may lock the row in clean(). Viewflow has already
             # validated its form, so Django reuses the cached result there.
@@ -1013,7 +1045,7 @@ class _ModelFlowMixin:
                 # Edits can invalidate both conditions and permissions.
                 if not method.has_perm(request.user) or not method.can_proceed():
                     raise PermissionDenied("Transition is not allowed")
-            transaction.on_commit(method, using=using)
+            transaction.on_commit(run, using=using)
         return True
 
 

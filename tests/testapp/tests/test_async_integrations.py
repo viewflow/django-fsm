@@ -14,7 +14,7 @@ from django.forms.models import BaseModelForm
 from django.http import Http404
 from django.test import RequestFactory, TestCase
 
-from django_fsm import ConcurrentTransition, State, StateData
+from django_fsm import State, StateData
 from . import passthrough
 from .test_fsm__model import Report
 
@@ -250,8 +250,8 @@ class DurableIntegrationTests(TestCase):
                 return super()._submit_durable(*args)
 
         admin = Admin(Report, AdminSite())
-        with self.assertRaises(ConcurrentTransition):
-            admin.transition_view(self.request, str(self.report.pk), "publish")
+        response = admin.transition_view(self.request, str(self.report.pk), "publish")
+        self.assertContains(response, "Reload", status_code=409)
         self.report.refresh_from_db()
         self.assertEqual((self.report.text, self.report.stage), ("original", "claimed"))
 

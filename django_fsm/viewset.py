@@ -18,7 +18,7 @@ from viewflow.forms import ModelForm
 
 
 from .base import TransitionBoundMethod
-from .fields import _ModelFlowMixin
+from .fields import ConcurrentTransition, _ModelFlowMixin
 from .views import FSMChartView, FSMDetailModelView, FSMListModelView
 
 
@@ -70,7 +70,12 @@ class ModelTransitionView(UpdateModelView):
 
     def form_valid(self, form):
         if self.transition.is_durable:
-            self.viewset._submit_durable(self.request, form, self.transition, form.save)
+            try:
+                self.viewset._submit_durable(
+                    self.request, form, self.transition, form.save
+                )
+            except ConcurrentTransition:
+                return self.viewset._transition_conflict()
             return HttpResponseRedirect(self.get_success_url())
         with transaction.atomic():
             self.object = form.save()

@@ -20,7 +20,7 @@ from django.utils.translation import gettext_lazy as _
 
 from .chart import chart
 from .base import TransitionBoundMethod
-from .fields import _ModelFlowMixin
+from .fields import ConcurrentTransition, _ModelFlowMixin
 
 
 class FlowAdminMixin(_ModelFlowMixin):
@@ -198,9 +198,12 @@ class FlowAdminMixin(_ModelFlowMixin):
                 self.save_model(request, obj, form, change=True)
                 form.save_m2m()
 
-            valid = form.is_bound and self._submit_durable(
-                request, form, transition, save
-            )
+            try:
+                valid = form.is_bound and self._submit_durable(
+                    request, form, transition, save
+                )
+            except ConcurrentTransition:
+                return self._transition_conflict()
         else:
             valid = form.is_valid()
             if valid:

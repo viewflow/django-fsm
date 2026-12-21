@@ -7,11 +7,12 @@ from unittest.mock import patch
 from django.conf import settings
 from django.contrib import admin
 from django.contrib.auth.models import User
+from django.contrib.messages import get_messages
 from django.core.exceptions import PermissionDenied
 from django.db import connection, models, transaction
 from django.test import RequestFactory, override_settings
 from django.urls import path, reverse
-from django_fsm import ConcurrentTransition, FSMField, chart, transition
+from django_fsm import FSMField, chart, transition
 from django_fsm.admin import FlowAdminMixin
 
 from tests.example_support import ExampleTestCase
@@ -49,6 +50,15 @@ class Approval(models.Model):
         pass
 
 
+class ApprovalProxy(Approval):
+    class Meta:
+        proxy = True
+
+
+class ApprovalChild(Approval):
+    pass
+
+
 class ApprovalActions:
     def get_flow_state(self, request):
         return Approval.state
@@ -73,7 +83,7 @@ class CheckoutRouter:
 
 site = admin.AdminSite()
 site.register(Checkout, CheckoutAdmin)
-site.register(Approval, ApprovalAdmin)
+site.register([Approval, ApprovalProxy, ApprovalChild], ApprovalAdmin)
 urlpatterns = [path("admin/", site.urls)]
 
 
@@ -187,6 +197,26 @@ class ActionTests(ExampleTestCase):
         obj.approve()
         self.assertEqual(model_admin._transition_actions(state, obj, self.staff), [])
 
+    def test_unsupported_models_cannot_submit_durable_edits(self):
+        for model in (ApprovalProxy, ApprovalChild):
+            with self.subTest(model=model):
+                obj = model.objects.create()
+                self.assertFalse(obj.approve.can_proceed())
+                self.assertEqual(list(obj.get_available_state_transitions()), [])
+                model_admin = site.get_model_admin(model)
+                state = model_admin._state_descriptor(None)
+                self.assertEqual(
+                    model_admin._transition_actions(state, obj, self.staff), []
+                )
+                url = reverse(
+                    f"admin:checkout_{model._meta.model_name}_transition",
+                    args=[obj.pk, "approve"],
+                )
+                response = self.client.post(url, {"note": "edited"})
+                self.assertEqual(response.status_code, 403)
+                obj.refresh_from_db()
+                self.assertEqual((obj.state, obj.note), ("new", ""))
+
     def test_chart_expands_plus_for_a_field_and_its_admin_descriptor(self):
         state = site.get_model_admin(Approval)._state_descriptor(None)
         for source in (Approval.state, state):
@@ -239,11 +269,32 @@ class ActionTests(ExampleTestCase):
             return submit(*args)
 
         with patch.object(model_admin, "_submit_durable", competing_claim):
-            with self.assertRaises(ConcurrentTransition):
-                self.client.post(self.reserve, {"note": "too late"})
+            response = self.client.post(self.reserve, {"note": "too late"})
+        self.assertContains(response, "Reload", status_code=409)
         row = Checkout.objects.get()
         self.assertEqual((row.note, row.state_key), ("", self.order.state_key))
         self.assertEqual(self.remote.calls("reserve"), [row.state_key])
+
+    def test_deferred_conflict_warns_after_the_form_commit(self):
+        model_admin = site.get_model_admin(Checkout)
+        submit = model_admin._submit_durable
+
+        def compete_after_commit(*args):
+            transaction.on_commit(self.order.reserve)
+            return submit(*args)
+
+        with (
+            patch.dict(connection.settings_dict, ATOMIC_REQUESTS=True),
+            patch.object(model_admin, "_submit_durable", compete_after_commit),
+        ):
+            response = self.client.post(self.reserve, {"note": "gift"})
+        self.assertEqual(response.status_code, 302)
+        messages = list(get_messages(response.wsgi_request))
+        self.assertEqual(len(messages), 1)
+        self.assertIn("Reload", str(messages[0]))
+        self.order.refresh_from_db()
+        self.assertEqual((self.order.state, self.order.note), ("reserved", "gift"))
+        self.assertEqual(len(self.remote.calls("reserve")), 1)
 
     def test_rollback_cancels_action(self):
         with transaction.atomic():
@@ -307,6 +358,35 @@ class ActionTests(ExampleTestCase):
                 view(request, pk=str(obj.pk), slug="approve")
             obj.refresh_from_db()
             self.assertEqual((obj.state, obj.note), ("new", ""))
+
+    @requires_viewflow
+    def test_viewset_reports_a_conflict_on_an_unchanged_form(self):
+        views, view = self.checkout_views()
+        submit = views._submit_durable
+
+        def competing_transition(*args):
+            self.order.reserve()
+            return submit(*args)
+
+        request = RequestFactory().post("/", {"note": ""})
+        request.user = self.staff
+        with patch.object(views, "_submit_durable", competing_transition):
+            response = view(request, pk=str(self.order.pk), slug="reserve")
+        self.assertContains(response, "Reload", status_code=409)
+        self.assertEqual(len(self.remote.calls("reserve")), 1)
+
+    @requires_viewflow
+    def test_viewset_hides_unsupported_actions_and_rejects_the_post(self):
+        views, view = self.checkout_views(ApprovalActions, ApprovalChild)
+        obj = ApprovalChild.objects.create()
+        request = RequestFactory().post("/", {"note": "edited"})
+        request.user = self.staff
+        with patch.object(views, "reverse", return_value="/"):
+            self.assertEqual(views.get_detail_page_object_actions(request, obj), ())
+        with self.assertRaises(PermissionDenied):
+            view(request, pk=str(obj.pk), slug="approve")
+        obj.refresh_from_db()
+        self.assertEqual((obj.state, obj.note), ("new", ""))
 
     @requires_viewflow
     def test_viewset_actions_load_from_write_database(self):

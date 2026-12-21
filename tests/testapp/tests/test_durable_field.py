@@ -129,6 +129,12 @@ class Payment(Payable):
     def ship(self):
         self.notes = {"sent": True}
 
+    @shipping.transition(
+        source="new", target="sent", conditions=[lambda obj: obj.ship.can_proceed()]
+    )
+    def express_ship(self):
+        pass
+
     @transition(field=shipping, source="new", target="sent", inputs=["user__id"])
     def invalid(self):
         pass
@@ -774,9 +780,16 @@ class DurableFieldTests(TransactionTestCase):
         full.capture(lambda key: "confirmed")
         self.assertEqual(full.state, "paid")
 
+    def test_condition_can_check_another_transition_on_the_same_field(self):
+        self.assertTrue(self.payment.express_ship.can_proceed())
+        self.payment.express_ship()
+        self.assertEqual(Payment.objects.get().shipping, "sent")
+
     def test_proxy_reports_unsupported_model(self):
+        proxy = PaymentProxy.objects.get()
+        self.assertFalse(proxy.ship.can_proceed())
         with self.assertRaisesRegex(ValueError, "proxy"):
-            PaymentProxy.objects.get().ship()
+            proxy.ship()
 
     def test_mutable_input_is_frozen_before_the_body(self):
         p = Payment.objects.create(notes={"send": 0})
