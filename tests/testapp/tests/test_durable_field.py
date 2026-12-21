@@ -74,6 +74,10 @@ class Payment(Payable):
     def send_attachment(self):
         pass
 
+    @shipping.transition(source="new", target="sent", inputs=["meta"])
+    def send_metadata(self):
+        pass
+
     @transition(field="state", source="pending", target="paid", results=["receipt"])
     def early_result(self, provider):
         self.receipt = "local"
@@ -333,6 +337,12 @@ class Document(FSMModelMixin, models.Model):
     def attach(self, value):
         self.file = value
 
+    @state.transition(source="new", target="done", results=["file"])
+    def clear_file(self, reread):
+        self.file.delete(save=False)
+        if reread:
+            return self.file
+
 
 class WrappedPayment(Payable):
     def fail(self):
@@ -397,6 +407,20 @@ class DocumentTests(TransactionTestCase):
             doc.attach("stored.pdf")
             self.assertEqual(Document.objects.get().file.name, "stored.pdf")
             self.assertEqual(storage.mock_calls, [])
+
+    def test_deleted_file_result_clears_the_stored_name(self):
+        for reread in (False, True):
+            with (
+                self.subTest(reread=reread),
+                patch.object(
+                    Document.file.field, "storage", Mock(spec=Storage)
+                ) as storage,
+            ):
+                doc = Document.objects.create(file="old.pdf")
+                doc.clear_file(reread)
+                storage.delete.assert_called_once_with("old.pdf")
+                doc.refresh_from_db()
+                self.assertEqual((doc.file.name, doc.state), ("", "done"))
 
     def test_transition_cannot_upload_a_file(self):
         doc = Document.objects.create(file="old.pdf")
@@ -474,6 +498,25 @@ class DurableModelTests(TransactionTestCase):
         article.refresh_from_db()
         self.assertGreater(article.updated, created)
         article.publish(Mock())
+
+    def test_on_commit_can_start_the_next_transition_on_the_same_instance(self):
+        article = Article.objects.create(pk="one")
+        notify = Mock()
+
+        def publish():
+            self.assertTrue(article.publish.can_proceed())
+            available = article.get_available_state_transitions()
+            self.assertEqual([rule.name for rule in available], ["publish"])
+            article.publish(notify)
+
+        def hook(obj):
+            transaction.on_commit(publish)
+
+        with patch.object(Article.approve._descriptor, "commit_hook", hook):
+            article.approve()
+        notify.assert_called_once_with()
+        for obj in (article, Article.objects.get()):
+            self.assertEqual((obj.state, obj.state_version), ("published", 2))
 
     def test_nested_transition_is_rejected_before_its_body(self):
         article = Article.objects.create(pk="one")
@@ -733,13 +776,30 @@ class DurableFieldTests(TransactionTestCase):
         self.assertEqual(p.notes, {"x": 1})
         p.amend_notes()
 
-    def test_unlisted_json_null_and_concurrent_edit_are_preserved(self):
-        json_null = (
+    @staticmethod
+    def json_null():
+        return (
             models.JSONNull()
             if hasattr(models, "JSONNull")
             else models.Value(None, output_field=models.JSONField())
         )
-        Payment.objects.update(meta=json_null)
+
+    def test_json_input_matches_both_nulls_and_rejects_a_concurrent_edit(self):
+        for value in (None, self.json_null()):
+            with self.subTest(value=value):
+                payment = Payment.objects.create(meta=value)
+                payment.refresh_from_db()
+                self.assertIsNone(payment.meta)
+                payment.send_metadata()
+                stored = Payment.objects.filter(pk=payment.pk, shipping="sent")
+                self.assertTrue(stored.filter(meta__isnull=value is None).exists())
+
+        Payment.objects.filter(pk=self.payment.pk).update(meta={})
+        with self.assertRaises(ConcurrentTransition):
+            self.payment.send_metadata()
+
+    def test_unlisted_json_null_and_concurrent_edit_are_preserved(self):
+        Payment.objects.update(meta=self.json_null())
         p = Payment.objects.get(meta__isnull=False)
         self.assertIsNone(p.meta)
         p.ship()

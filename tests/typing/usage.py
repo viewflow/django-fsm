@@ -87,6 +87,7 @@ def use(review: Review, job: Job, user: Any) -> None:
     if review.publish.can_proceed() and review.publish.has_perm(user):
         review.publish()
     chart(Review.state)
+    chart(Job.status)
     if can_proceed(job.start) and has_transition_perm(job.start, user):
         job.start(1)
     for item in job.get_available_status_transitions():

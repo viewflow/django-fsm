@@ -6,7 +6,7 @@
 
 import re
 from enum import Enum
-from typing import Any, List, Set, Tuple
+from typing import TYPE_CHECKING, Any, List, Set, Tuple
 
 try:
     from django.db.models import Choices
@@ -14,8 +14,11 @@ except ImportError:
     Choices = None  # type: ignore[assignment,misc]
 
 from .utils import DEFAULT
-from .base import State, StateDescriptor, Transition
+from .base import State, StateDescriptor, Transition, TransitionMethod
 from .typing import StateValue
+
+if TYPE_CHECKING:
+    from .fields import FSMFieldMixin
 
 
 def get_state_name(state_value: StateValue) -> str:
@@ -47,13 +50,13 @@ def dot_text(value: Any) -> str:
     return text.replace('"', "\u201d")
 
 
-def chart(flow_state: StateDescriptor, exclude_guards=True):
+def chart(flow_state: "StateDescriptor | FSMFieldMixin", exclude_guards=True):
     """
     Draws a directed graph (digraph) of the state transitions defined in the
     given `flow_state`.
 
     Args:
-        flow_state (StateDescriptor): The state descriptor object.
+        flow_state: A state descriptor or a model's FSM field.
         exclude_guards (bool): Whether to exclude transitions with no target state.
 
     Returns:
@@ -67,8 +70,11 @@ def chart(flow_state: StateDescriptor, exclude_guards=True):
     declared allowed state; if none are declared, the transition is charted
     with no outgoing edge, since its real target is only known at runtime.
     """
+    if not isinstance(flow_state, StateDescriptor):
+        flow_state = StateDescriptor(flow_state._state, flow_state.model)
+    field = getattr(flow_state._state, "_field", None)
     vertices: Set[StateValue] = set()
-    postponed: List[Transition] = []
+    postponed: List[Tuple[TransitionMethod, Transition]] = []
     edges: Set[Tuple[StateValue, StateValue, Transition]] = set()
 
     # prepare data
@@ -76,23 +82,31 @@ def chart(flow_state: StateDescriptor, exclude_guards=True):
         for transition in transitions:
             if exclude_guards and transition.target is DEFAULT:
                 continue
-            if transition.source == State.ANY:
-                postponed.append(transition)
+            if transition.source == State.ANY or (
+                field is not None and transition.source == "+"
+            ):
+                postponed.append((method, transition))
             else:
                 vertices.add(transition.source)
                 for target in transition.declared_targets():
                     vertices.add(target)
                     edges.add((transition.source, target, transition))
 
-    # Collect every target first: a State.ANY transition has an edge from the
-    # target of each other State.ANY transition, whatever the declaration order.
-    for transition in postponed:
+    # A wildcard may be the only transition from the model's initial state.
+    if postponed and field is not None:
+        if field.has_default() and not callable(field.default):
+            vertices.add(field.default)
+        vertices.update(value for value, _ in field.flatchoices)
+    for _, transition in postponed:
         vertices.update(transition.declared_targets())
 
-    for transition in postponed:
+    for method, transition in postponed:
         for target in transition.declared_targets():
             for vertex in vertices:
-                if vertex == target:
+                if (
+                    vertex == target
+                    or method._descriptor.get_transition(vertex) is not transition
+                ):
                     continue
                 edges.add((vertex, target, transition))
 

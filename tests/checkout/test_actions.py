@@ -8,13 +8,14 @@ from django.conf import settings
 from django.contrib import admin
 from django.contrib.auth.models import User
 from django.core.exceptions import PermissionDenied
-from django.db import models, transaction
+from django.db import connection, models, transaction
 from django.test import RequestFactory, override_settings
 from django.urls import path, reverse
-from django_fsm import ConcurrentTransition, FSMField, transition
+from django_fsm import ConcurrentTransition, FSMField, chart, transition
 from django_fsm.admin import FlowAdminMixin
 
 from tests.example_support import ExampleTestCase
+from .admin import VersionCheckedForm
 from .models import Checkout
 
 requires_viewflow = skipUnless(
@@ -109,6 +110,38 @@ class ActionTests(ExampleTestCase):
         self.assertEqual(self.order.state, "paid")
         self.assertEqual(self.order.note, "gift")
 
+    def test_admin_validates_version_inside_the_form_transaction(self):
+        class CheckedForm(VersionCheckedForm):
+            def clean(form):
+                self.assertTrue(connection.in_atomic_block)
+                return super().clean()
+
+        with patch.object(site.get_model_admin(Checkout), "form", CheckedForm):
+            response = self.client.post(
+                self.reserve, {"note": "gift", "seen_version": 0}
+            )
+        self.assertEqual(response.status_code, 302)
+        self.order.refresh_from_db()
+        self.assertEqual((self.order.state, self.order.note), ("reserved", "gift"))
+
+    @requires_viewflow
+    def test_admin_renders_version_and_rejects_a_stale_form(self):
+        apps = list(settings.INSTALLED_APPS)
+        if "viewflow" not in apps:
+            apps.append("viewflow")
+        with (
+            self.settings(INSTALLED_APPS=apps),
+            patch.object(site.get_model_admin(Checkout), "form", VersionCheckedForm),
+        ):
+            self.assertContains(self.client.get(self.reserve), 'name="seen_version"')
+            response = self.client.post(
+                self.reserve, {"note": "gift", "seen_version": 99}
+            )
+            self.assertContains(response, "Order changed. Reload before saving.")
+        self.order.refresh_from_db()
+        self.assertEqual((self.order.state, self.order.note), ("new", ""))
+        self.assertFalse(self.remote.calls("reserve"))
+
     def test_admin_requires_object_change_permission_even_for_open_transitions(self):
         obj = Approval.objects.create()
         url = reverse("admin:checkout_approval_transition", args=[obj.pk, "approve"])
@@ -146,6 +179,15 @@ class ActionTests(ExampleTestCase):
         obj.approve()
         self.assertEqual(model_admin._transition_actions(state, obj, self.staff), [])
 
+    def test_chart_expands_plus_for_a_field_and_its_admin_descriptor(self):
+        state = site.get_model_admin(Approval).get_flow_state(None)
+        for source in (Approval.state, state):
+            with self.subTest(source=source):
+                graph = chart(source)
+                self.assertIn('"new" -> "approved"', graph)
+                self.assertNotIn('"+"', graph)
+                self.assertNotIn('"approved" -> "approved"', graph)
+
     def test_unchanged_form_does_not_save_the_model(self):
         model_admin = site.get_model_admin(Checkout)
         with patch.object(model_admin, "save_model") as save:
@@ -178,7 +220,7 @@ class ActionTests(ExampleTestCase):
             self.order.refresh_from_db()
             self.assertEqual(self.order.state, "reserved")
 
-    def test_claim_after_validation_blocks_stale_form_save(self):
+    def test_claim_after_loading_blocks_stale_form_save(self):
         model_admin = site.get_model_admin(Checkout)
         submit = model_admin._submit_durable
         self.remote.timeout = "reserve"

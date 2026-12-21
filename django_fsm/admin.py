@@ -159,12 +159,6 @@ class FlowAdminMixin(_ModelFlowMixin):
 
         # build form
         fields = self.get_transition_fields(request, obj, slug) or []
-        readonly_fields = [
-            field
-            for field in flatten_fieldsets(self.get_fieldsets(request, obj))
-            if field not in fields
-        ]
-
         ModelForm = modelform_factory(
             self.model,
             **{
@@ -180,28 +174,38 @@ class FlowAdminMixin(_ModelFlowMixin):
             request.FILES or None,
             instance=obj,
         )
+        fieldsets = list(self.get_fieldsets(request, obj))
+        # A custom form can carry a hidden version across GET and POST.
+        hidden = {field.name for field in form.hidden_fields()}
+        readonly_fields = [
+            field
+            for field in flatten_fieldsets(fieldsets)
+            if field not in fields and field not in hidden
+        ]
         adminForm = helpers.AdminForm(
             form,
-            list(self.get_fieldsets(request, obj)),
+            fieldsets,
             {},
             readonly_fields,
             model_admin=self,
         )
         media = self.media + adminForm.media
 
-        if form.is_valid():
-            if transition.is_durable:
+        if transition.is_durable:
 
-                def save():
-                    form.save(commit=False)
-                    self.save_model(request, obj, form, change=True)
-                    form.save_m2m()
+            def save():
+                form.save(commit=False)
+                self.save_model(request, obj, form, change=True)
+                form.save_m2m()
 
-                self._submit_durable(obj, form, transition, save)
-            else:
+            valid = form.is_bound and self._submit_durable(obj, form, transition, save)
+        else:
+            valid = form.is_valid()
+            if valid:
                 self.save_model(request, obj, form, change=True)
                 transition()
 
+        if valid:
             obj_url = reverse(
                 "admin:%s_%s_change" % (opts.app_label, opts.model_name),
                 args=(quote(obj.pk),),
@@ -215,6 +219,7 @@ class FlowAdminMixin(_ModelFlowMixin):
             "title": _("%(label)s %(name)s")
             % ({"label": transition.label, "name": opts.verbose_name}),
             "adminform": adminForm,
+            "errors": helpers.AdminErrorList(form, ()),
             "has_file_field": form.is_multipart(),
             "object_id": object_id,
             "original": obj,

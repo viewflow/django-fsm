@@ -280,10 +280,11 @@ confirmed decline survives a crash and a second worker scan.
 Run ``python -S -m tests.durable.payment_flow`` from the checkout to
 see a worker resume after a crash.
 
-See the `SQLite store <https://github.com/viewflow/django-fsm/blob/f446220f5be50d140823abfb72ac4bde32f04e2f/tests/durable/durable_payment.py>`_,
-`recovery decisions <https://github.com/viewflow/django-fsm/blob/f446220f5be50d140823abfb72ac4bde32f04e2f/tests/durable/payment_recovery.py>`_,
-`payment and notification flow <https://github.com/viewflow/django-fsm/blob/f446220f5be50d140823abfb72ac4bde32f04e2f/tests/durable/payment_flow.py>`_ and
-`Django marketplace with durable fields <https://github.com/viewflow/django-fsm/blob/f446220f5be50d140823abfb72ac4bde32f04e2f/tests/marketplace/models.py>`_ for complete examples.
+See the `SQLite store <tests/durable/durable_payment.py>`_,
+`recovery decisions <tests/durable/payment_recovery.py>`_,
+`payment and notification flow <tests/durable/payment_flow.py>`_ and
+`Django marketplace with durable fields <tests/marketplace/models.py>`_
+for complete examples.
 
 Django models
 -------------
@@ -466,9 +467,9 @@ See `Recovering after a crash`_ for the full recovery contract and custom
 storage with ``State``. Durable transitions run synchronously without
 Django transition signals or ``on_error``.
 
-Calling a second transition on the same durable field of the same instance
-raises ``TransitionNotAllowed`` before the nested method runs. Call the
-transitions in sequence so each can apply its own guards and commit hook.
+A nested transition on the same durable field of the same instance raises
+``TransitionNotAllowed`` before the nested method runs. Call transitions
+in sequence so each can apply its own guards and commit hook.
 Use a regular method for shared logic. Separate fields commit independently.
 
 Choosing fields and writing related rows
@@ -509,10 +510,14 @@ With ``only()``, load ``state``, ``state_version``, ``state_key`` and
 ``state_transition`` together, plus the declared inputs. Load or assign
 each declared result before completion. Use concrete values. For a file,
 the value is its name in storage. Save uploads before the transition.
+To remove a file, clear its name in a declared result. Schedule deletion
+from storage after commit so a rollback leaves the original file intact.
 
 Inputs use database equality. On SQLite, differences in the stored text
 of JSON or timestamps can cause a conflict. Choose inputs with a stable
-representation. A fresh attempt reads its own inputs from the instance.
+representation. Django loads both SQL ``NULL`` and a top-level JSON ``null``
+as Python ``None``, so a JSON input with that value matches either one.
+A fresh attempt reads its own inputs from the instance.
 
 The optional commit hook runs inside the completion transaction, including
 retry and reconciliation. It sees the target in ``self.state``. The next
@@ -521,7 +526,9 @@ and write related rows on the same database. Raising rolls back the
 completion and related writes together. Keep network calls outside the
 hook. Insert an outbox row for notifications that must survive a crash.
 Do not refresh the transitioning instance in the hook. Its new version
-becomes visible on commit.
+becomes visible on commit. To run another transition on the same instance,
+register ``transaction.on_commit(self.publish, using=self._state.db)`` in
+the hook. If the callback raises, the first transition remains committed.
 
 Automatic comparison covers one table with a single primary key. Use
 local names such as ``order_id``. A foreign key does not freeze its parent.
@@ -654,9 +661,12 @@ even for a button without editable fields.
             return ["note"] if slug == "reserve" else []
 
 Both transition views load the object from the write database, even when
-the button has no editable fields. Before saving edits to a durable model,
-the view rechecks the workflow columns and requests a row lock in the form
-transaction. If the edits invalidate a transition condition, the view
+the button has no editable fields. Admin validates a durable transition's
+form in the same transaction as the save. A custom ``clean()`` can use
+``select_for_update()`` as in ``tests/checkout/admin.py``.
+Before saving edits to a durable model, the view rechecks the workflow
+columns and requests a row lock in the form transaction. If the edits
+invalidate a transition condition, the view
 rolls them back and returns HTTP 403. Otherwise Django commits the edits,
 then calls the transition synchronously via ``transaction.on_commit()``.
 A rollback cancels the call. A timeout after the claim leaves the edits

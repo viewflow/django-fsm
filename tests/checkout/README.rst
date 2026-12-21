@@ -49,6 +49,11 @@ can enter a note when reserving stock. The payment button has no editable
 fields. Each action runs after the form commits. A timeout keeps the note
 and the operation key, and blocks a duplicate submission.
 
+Set ``form = VersionCheckedForm`` on ``CheckoutAdmin`` to check the version
+on transition pages too. The hidden version comes from the page the user
+opened. Validation and saving share a transaction, so PostgreSQL holds
+the lock until the edit commits.
+
 Only a changed note triggers the admin's ``save_model()``. Submitting the
 original note or clicking Pay skips that save. Use ``@pay.commit`` on
 the model to record a successful payment in the same transaction.

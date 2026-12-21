@@ -700,7 +700,11 @@ def _column_value(obj, name):
     if isinstance(value, File):
         if not getattr(value, "_committed", False):
             raise ValueError(f"Save {name} before running a durable transition")
-        return value.name
+        value = value.name
+    if value is None:
+        field = obj._meta.get_field(name)
+        if isinstance(field, models.FileField) and not field.null:
+            return ""
     if isinstance(value, memoryview):
         return bytes(value)
     if hasattr(value, "resolve_expression"):
@@ -848,15 +852,26 @@ def _write_database(obj):
 def _store_state(field, obj, previous, current, transition):
     using = _write_database(obj)
     model = type(obj)
-    wrapper = field._state._persistence.current(obj).wrapper
+    persistence = field._state._persistence
+    execution = persistence.current(obj)
+    wrapper = execution.wrapper
     if obj.pk != wrapper.pk or using != wrapper.using:
         raise ValueError("Cannot change rows during a durable transition")
-    expected = _columns(field.attname, previous)
+    expected = models.Q(**_columns(field.attname, previous))
     for name, value in wrapper.inputs.items():
         if value is None:
-            expected[name + "__isnull"] = True
+            condition = models.Q(**{name + "__isnull": True})
+            if isinstance(model._meta.get_field(name), models.JSONField):
+                # Django loads both SQL NULL and JSON null as Python None.
+                json_null = (
+                    models.JSONNull()
+                    if hasattr(models, "JSONNull")
+                    else models.Value(None, output_field=models.JSONField())
+                )
+                condition |= models.Q(**{name: json_null})
+            expected &= condition
         else:
-            expected[name] = value
+            expected &= models.Q(**{name: value})
     changes = _columns(field.attname, current)
     if current.key is None:
         changes.update({name: _column_value(obj, name) for name in wrapper.results})
@@ -873,7 +888,7 @@ def _store_state(field, obj, previous, current, transition):
         rows = rows.filter(condition)
 
     # Even an Exists can introduce a join through OuterRef("parent__field").
-    matched = rows.filter(**expected)
+    matched = rows.filter(expected)
     if matched.query.count_active_tables() != 1:
         raise ValueError("Durable updates cannot join related tables")
 
@@ -881,6 +896,10 @@ def _store_state(field, obj, previous, current, transition):
         obj.__dict__.update(_columns(field.attname, current))
         if isinstance(obj, ConcurrentTransitionMixin):
             obj._update_initial_state((field.attname,))
+        # Application callbacks can start the next transition after completion.
+        # A claim commits too, but its transition is still running.
+        if current.key is None:
+            persistence.release(obj, execution)
 
     with transaction.atomic(using=using, durable=True):
         if matched.update(**changes) != 1:
@@ -960,8 +979,12 @@ class _ModelFlowMixin:
         # on_commit also respects an enclosing ATOMIC_REQUESTS transaction.
         using = router.db_for_write(type(obj), instance=obj)
         with transaction.atomic(using=using):
+            # Admin forms may lock the row in clean(). Viewflow has already
+            # validated its form, so Django reuses the cached result there.
+            if not form.is_valid():
+                return False
             if form.has_changed():
-                # A worker may have claimed the row since form validation.
+                # A worker may have claimed the row since it was loaded.
                 if isinstance(method._state, _FSMFieldState):
                     field = method._state._field
                     expected = _columns(field.attname, _read_state(field, obj))
@@ -980,6 +1003,7 @@ class _ModelFlowMixin:
                 if not method.can_proceed():
                     raise PermissionDenied("Transition is not allowed")
             transaction.on_commit(method, using=using)
+        return True
 
 
 class FSMModelMixin(_ModelBase):

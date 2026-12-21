@@ -88,6 +88,12 @@ class Persistence:
             raise RuntimeError("Another thread is executing this state")
         return execution
 
+    def release(self, obj: Any, execution: Execution) -> None:
+        # A commit callback may already have started another execution.
+        with self.lock:
+            if self.active.get(id(obj)) is execution:
+                del self.active[id(obj)]
+
     def inspect(self, obj: Any) -> tuple[Any, StateData | None]:
         """Return the state and the record of an unfinished operation.
 
@@ -328,8 +334,7 @@ class Persistence:
             raise
         finally:
             if outer:
-                with self.lock:
-                    del self.active[id(obj)]
+                self.release(obj, execution)
         if outer:
             # Everything is committed. Run every hook, then report the first error.
             errors = []
