@@ -1,9 +1,32 @@
+from django.core.exceptions import ValidationError
+
 from tests.example_support import Declined, ExampleTestCase, crash_worker
 from .demo import dispatch_paid
-from .models import Checkout
+from .models import Checkout, edit_note_before_reservation
 
 
 class CheckoutTests(ExampleTestCase):
+    def test_note_edit_checks_state_at_write_time(self):
+        order = Checkout.objects.create()
+        with self.assertNumQueries(1):
+            edit_note_before_reservation(order.pk, "gift")
+        Checkout.objects.get(pk=order.pk).reserve()
+        with self.assertRaises(ValidationError):
+            edit_note_before_reservation(order.pk, "too late")
+        order.refresh_from_db()
+        self.assertEqual((order.state, order.note), ("reserved", "gift"))
+
+    def test_note_edit_stops_as_soon_as_reservation_starts(self):
+        order = Checkout.objects.create(note="gift")
+        self.remote.timeout = "reserve"
+        with self.assertRaises(TimeoutError):
+            order.reserve()
+        with self.assertRaises(ValidationError):
+            edit_note_before_reservation(order.pk, "too late")
+        order.refresh_from_db()
+        self.assertEqual((order.state, order.note), ("new", "gift"))
+        self.assertTrue(order.state_key)
+
     def test_missing_job_after_payment(self):
         order = Checkout.objects.create()
         crash_worker(__package__, self.remote)

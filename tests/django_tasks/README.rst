@@ -1,6 +1,11 @@
 Django Tasks loses a payment reply
 ==================================
 
+The application creates each payment with its final amount and makes all
+later changes through transitions. Since the amount stays fixed, ``charge``
+omits ``inputs`` and declares ``results=["receipt"]``. The field saves the
+receipt and paid state together.
+
 Read ``tasks.py`` for the task and the periodic scan. Both skip a payment
 with an active key. The demo starts a ``db_worker`` process and stops it
 after the bank accepts the charge, before Django saves the receipt.

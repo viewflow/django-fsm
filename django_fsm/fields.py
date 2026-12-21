@@ -439,10 +439,13 @@ class FSMFieldMixin(_FieldBase):
     ``protected=True`` blocks reassignment after initialization. Transitions
     write through the state adapter instead. ``enforce_initial=True`` checks
     inserted rows against the field default, including ``bulk_create()``.
-    Raw SQL and fixture loading bypass that check. On FSMField, ``durable=True``
-    saves the operation key before external work. Transitions compare only
-    declared ``inputs`` and commit declared ``results`` alongside their state.
-    Both lists default to empty. All three options default to False and are
+    Raw SQL and fixture loading bypass that check.
+
+    On FSMField, ``durable=True`` reserves the state, version, key and
+    transition name for transition writes. The application controls when
+    business fields may be edited. A transition can also compare declared
+    ``inputs`` and commit declared ``results`` alongside its state. Both lists
+    default to empty. All three field options default to False and are
     preserved by field cloning and migrations.
     """
 
@@ -514,7 +517,11 @@ class FSMFieldMixin(_FieldBase):
             )
 
     def ready(self, value):
-        """Filter fresh work. A competing worker may still win the claim."""
+        """Match the given state with no active operation key.
+
+        A worker can claim a row after a read. For a state-dependent edit,
+        use this predicate in the queryset's update() to check at write time.
+        """
         if not self.durable:
             raise TypeError("ready() requires durable=True")
         return models.Q(**{self.attname: value, self.attname + "_key__isnull": True})
@@ -732,6 +739,8 @@ def _prepare_durable_model(sender, **kwargs):
 
     @wraps(do_update)
     def update_model(self, base_qs, using, pk_val, values, *args, **kwargs):
+        # Only workflow columns belong to the field. The application decides
+        # whether a business edit is still allowed if a transition has run.
         values = [item for item in values if item[0].attname not in columns]
         return do_update(self, base_qs, using, pk_val, values, *args, **kwargs)
 

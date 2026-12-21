@@ -598,7 +598,7 @@ class _DurableMethod(TransitionBoundMethod):
         return persistence.run(self, args, kwargs or {}, attempt)
 
     def retry(self, key: str, /, *args: Any, **kwargs: Any) -> Any:
-        """Repeat an authorized request using its active key."""
+        """Reuse the active key after the caller establishes that retry is safe."""
         return self._run(Attempt(key), args, kwargs)
 
     def reconcile(
@@ -608,7 +608,11 @@ class _DurableMethod(TransitionBoundMethod):
         *,
         via: TransitionBoundMethod | None = None,
     ) -> None:
-        """Commit a verified outcome or run a local alternative transition."""
+        """Commit the outcome verified by the caller or run a local alternative.
+
+        The caller supplies any result values. The library checks that the
+        key belongs to this transition without contacting the provider.
+        """
         self._run(Attempt(key, reconcile=True, target=target, via=via))
 
     @property

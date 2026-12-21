@@ -1,3 +1,4 @@
+from django.core.exceptions import ValidationError
 from django.db import models
 
 from django_fsm import FSMField
@@ -42,3 +43,10 @@ class Checkout(models.Model):
     @state.transition(source="declined", target="cancelled", inputs=["reservation"])
     def release(self):
         release_stock(self.release.key, reservation=self.reservation)
+
+
+def edit_note_before_reservation(order_id, note):
+    """Allow edits until a worker claims the order."""
+    editable = Checkout.objects.filter(Checkout.state.ready("new"), pk=order_id)
+    if not editable.update(note=note):
+        raise ValidationError("Order is no longer editable.")

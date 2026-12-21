@@ -366,9 +366,18 @@ A direct call to ``post.hide()`` skips the permission check. In a view,
 Durable Django transitions
 --------------------------
 
-Set ``durable=True`` to save transition results with the state and recover
-interrupted operations by key.
-Load the row from the write database in autocommit mode, outside request transactions.
+Set ``durable=True`` to recover interrupted operations by key. The field
+checks the state, version, key and transition name on each transition
+write. It commits the new state and declared results together.
+
+Your application decides which business fields may change in each state
+and enforces those rules when writing them. It also supplies the key to
+the external service, decides when a retry is safe and verifies the
+outcome before reconciliation.
+
+The simplest workflow creates a payment with its final amount. From then
+on, only transitions change the row. The application keeps ``amount`` fixed,
+so ``charge`` can omit ``inputs`` and declare just the receipt it writes.
 
 .. code-block:: python
 
@@ -387,8 +396,7 @@ Load the row from the write database in autocommit mode, outside request transac
         amount = models.PositiveIntegerField()
         receipt = models.CharField(max_length=100, default="", editable=False)
 
-        @state.transition(source=Status.PENDING, target=Status.PAID,
-                          inputs=["amount"], results=["receipt"])
+        @state.transition(source=Status.PENDING, target=Status.PAID, results=["receipt"])
         def charge(self):
             self.receipt = charge_card(self.charge.key, amount=self.amount)
 
@@ -410,6 +418,8 @@ state together and clears the claim. No extra ``save()`` is needed.
 
 Run a worker from a management command, Celery or Django Tasks. Schedule
 periodic scans so a crash between commit and enqueue cannot lose work.
+Load the row from the write database in autocommit mode, outside request
+transactions.
 
 .. code-block:: python
 
@@ -470,7 +480,9 @@ decorator forms accept two optional lists of local field names.
 
 - ``inputs=["amount"]`` compares the stored amount with its value at the
   start of this attempt on claim, renewal and completion. A mismatch raises
-  ``ConcurrentTransition``. Keep request inputs stable between attempts.
+  ``ConcurrentTransition``. This check cannot prevent other writes or
+  recover the original amount on retry. Keep request inputs stable
+  between attempts.
 - ``results=["receipt"]`` writes the current receipt on completion, including
   retry and reconciliation. Claims and renewals leave results untouched.
   Only the completing method's results apply when using ``via=``.
@@ -556,12 +568,12 @@ the durable state, version, key and transition name. Explicitly listing any
 of those columns in ``save(update_fields=...)`` raises ``ValueError``.
 Queryset updates, bulk updates and raw SQL bypass this protection.
 
-A stale ``save()`` can overwrite a receipt or other business data. When
-editing just a note, use ``order.save(update_fields=["note"])``.
+A stale ``save()`` can overwrite a receipt or other business data.
 ``editable=False`` hides a field from model forms but a full save still
-writes it. See ``tests/checkout/test_admin.py`` for form and serializer
-examples and ``tests/checkout/admin.py`` for an optional version check.
-Ordinary edits do not increment the workflow version.
+writes it. If staff can edit a note in any state, use
+``order.save(update_fields=["note"])``. This limits which columns Django
+writes. It does not check the state. See ``tests/checkout/test_admin.py``
+for form and serializer examples.
 
 Transitions use a conditional SQL update and skip field ``pre_save()``
 methods, including ``auto_now``. Assign a timestamp and list it in
@@ -572,6 +584,39 @@ conflicts or rollbacks before reusing an instance.
 Use a concrete model with a single table and a single primary key. Proxy
 models, proxy states and multi-table inheritance are unsupported. For
 other layouts, use ``State`` with custom storage.
+
+Restricting edits by state
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Suppose staff may edit a note only until stock reservation starts. A
+worker can start the reservation between a check of ``order.state`` and
+``order.save()``. Put the check in the same SQL statement as the edit.
+
+.. code-block:: python
+
+    from django.core.exceptions import ValidationError
+    from .models import Checkout
+
+    def edit_note_before_reservation(order_id, note):
+        editable = Checkout.objects.filter(Checkout.state.ready("new"), pk=order_id)
+        if not editable.update(note=note):
+            raise ValidationError("Order is no longer editable.")
+
+``ready("new")`` requires both ``state="new"`` and ``state_key IS NULL``.
+During a reservation the state is still ``"new"``, but the worker has
+already claimed a key. The update then matches zero rows. Apply this
+rule wherever your application allows the edit. See ``tests/checkout/test_sqlite.py``
+for examples before, during and after reservation.
+
+If you need to validate and save in separate steps, load the row with
+``select_for_update()`` inside ``transaction.atomic()``. Check the state
+and key on the locked row and save before leaving the transaction.
+PostgreSQL supports this lock. SQLite ignores ``select_for_update()``.
+
+To reject a form after any workflow change, even a return to the same
+state, also check the ``state_version`` shown when the form opened.
+Ordinary edits do not advance this version. See ``tests/checkout/admin.py``
+for a version check inside Django admin's POST transaction.
 
 Start a transition from a button
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
