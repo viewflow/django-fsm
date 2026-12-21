@@ -148,7 +148,37 @@ class TimedPayment(Payable):
     scheduled = models.TimeField(null=True)
 
 
+class ServerDefaults(models.Model):
+    state = FSMField(db_default="new", durable=True)
+    note = models.CharField(max_length=80, blank=True)
+
+    def refresh_from_db(self, using=None, fields=None, **kwargs):
+        if fields is None:
+            self.refresh_from_db(using=using, fields=["note"])
+        return super().refresh_from_db(using=using, fields=fields, **kwargs)
+
+
 class StoredValueTests(TransactionTestCase):
+    def test_db_default_writeback_and_nested_refresh(self):
+        row = ServerDefaults.objects.create()
+        if connection.features.can_return_columns_from_insert:
+            self.assertEqual(row.state, "new")
+        ServerDefaults.objects.filter(pk=row.pk).update(note="saved")
+        row.refresh_from_db()
+        self.assertEqual((row.state, row.note), ("new", "saved"))
+        with self.assertRaises(AttributeError):
+            row.state = "changed"
+        with self.assertRaises(AttributeError):
+            row.state = "new"
+
+    def test_db_default_bulk_create_accepts_explicit_and_generated_values(self):
+        ServerDefaults.objects.bulk_create(
+            [ServerDefaults(), ServerDefaults(state="imported")]
+        )
+        self.assertCountEqual(
+            ServerDefaults.objects.values_list("state", flat=True), ["new", "imported"]
+        )
+
     def test_db_default_and_update_now(self):
         TimedPayment.objects.create()
         TimedPayment.objects.get().fail()
@@ -286,6 +316,9 @@ class Document(FSMModelMixin, models.Model):
 
     def save(self, *args, **kwargs):
         self.slug = slugify(self.title)
+        fields = kwargs.get("update_fields")
+        if fields and "title" in fields:
+            fields.append("slug")
         super().save(*args, **kwargs)
 
     @moderation.transition(source="draft", target="approved")
@@ -307,6 +340,12 @@ class WrappedPayment(Payable):
 
 
 class DocumentTests(TransactionTestCase):
+    def test_custom_save_can_extend_update_fields(self):
+        doc = Document.objects.create()
+        doc.title = "Updated"
+        doc.save(update_fields=["title"])
+        self.assertEqual(Document.objects.get().slug, "updated")
+
     def test_custom_save_computes_slug(self):
         doc = Document.objects.create()
         doc.title = "New Title"
@@ -506,6 +545,31 @@ class DurableFieldTests(TransactionTestCase):
 
     def setUp(self):
         self.payment = Payment.objects.create()
+
+    def test_copy_cannot_inherit_an_active_key(self):
+        with self.assertRaises(TimeoutError):
+            self.payment.charge(Mock(side_effect=TimeoutError))
+        key = self.payment.state_key
+        copy = Payment.objects.get()
+        copy.pk = None
+        with self.assertRaisesRegex(ValueError, "active durable operation"):
+            copy.save()
+        copy._state.adding = True
+        with self.assertRaisesRegex(ValueError, "active durable operation"):
+            copy.save()
+        with self.assertRaisesRegex(ValueError, "active durable operation"):
+            Payment.objects.bulk_create([copy])
+        self.assertEqual(Payment.objects.get().state_key, key)
+        self.payment.receipt = "confirmed"
+        self.payment.charge.reconcile(key)
+        self.assertEqual(Payment.objects.get().state, "paid")
+
+    def test_update_fields_iterator_survives_validation(self):
+        self.payment.amount = 7
+        self.payment.save(update_fields=iter(["amount"]))
+        self.assertEqual(Payment.objects.get().amount, 7)
+        with self.assertRaises(ValueError):
+            self.payment.save(update_fields=iter(["amount", "state_key"]))
 
     def test_guards_are_combined_and_checked_on_every_write(self):
         p = self.payment

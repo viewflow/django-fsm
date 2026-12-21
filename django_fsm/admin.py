@@ -110,7 +110,11 @@ class FlowAdminMixin(_ModelFlowMixin):
                 {
                     "state": state,
                     "flow": flow,
-                    "transitions": self._transition_actions(state, flow, request.user),
+                    "transitions": (
+                        self._transition_actions(state, flow, request.user)
+                        if self.has_change_permission(request, obj)
+                        else []
+                    ),
                 }
             )
 
@@ -135,6 +139,8 @@ class FlowAdminMixin(_ModelFlowMixin):
             del request._fsm_transition_admin
         if obj is None:
             return self._get_obj_does_not_exist_redirect(request, opts, object_id)
+        if not self.has_change_permission(request, obj):
+            raise PermissionDenied
 
         flow = self.get_object_flow(request, obj)
         transition = getattr(flow, slug, None) if not slug.startswith("_") else None
@@ -143,7 +149,7 @@ class FlowAdminMixin(_ModelFlowMixin):
 
         if (
             transition.is_async
-            or transition._state is not self.get_flow_state(request)._state
+            or not self.get_flow_state(request)._matches_state(transition._state)
             or not transition.has_perm(request.user)
         ):
             raise PermissionDenied

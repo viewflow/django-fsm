@@ -2,6 +2,7 @@
 
 from enum import Enum
 from importlib.util import find_spec
+from types import SimpleNamespace
 from unittest import skipUnless
 from unittest.mock import patch
 
@@ -43,8 +44,13 @@ class ReportFlow:
         pass
 
 
+class RevisedReportFlow(ReportFlow):
+    # Inherited methods still operate on the same plain state attribute.
+    state = State(ReportStatus, default=ReportStatus.NEW)
+
+
 class ReportActions:
-    flow_state = ReportFlow.state
+    flow_state = RevisedReportFlow.state
 
     def get_transition_fields(self, request, obj, slug):
         return ["text"]
@@ -139,6 +145,17 @@ class SyncIntegrationTests(TestCase):
 
         self.check_rejection(invoke, Serializer, (APIException,))
 
+        view = Views()
+        view.request = self.request
+        view.kwargs = {"pk": self.report.pk}
+        view.basename = "report"
+        self.request._request = SimpleNamespace(
+            resolver_match=SimpleNamespace(namespace="")
+        )
+        with patch("django_fsm.rest.reverse", return_value="/"):
+            actions = view.transitions(self.request).data["transitions"]
+        self.assertEqual([action["label"] for action in actions], ["Publish"])
+
 
 class DurableReport:
     state = State(ReportStatus, default=ReportStatus.NEW, durable=True)
@@ -220,7 +237,9 @@ class DurableIntegrationTests(TestCase):
         from django_fsm.admin import FlowAdminMixin
 
         class Admin(DurableActions, FlowAdminMixin, ModelAdmin):
-            pass
+            def has_change_permission(self, request, obj=None):
+                # Exercise the additional transition permission independently.
+                return True
 
         admin = Admin(Report, AdminSite())
         self.request.user.is_superuser = False

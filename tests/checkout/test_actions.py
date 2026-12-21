@@ -8,10 +8,10 @@ from django.conf import settings
 from django.contrib import admin
 from django.contrib.auth.models import User
 from django.core.exceptions import PermissionDenied
-from django.db import transaction
+from django.db import models, transaction
 from django.test import RequestFactory, override_settings
 from django.urls import path, reverse
-from django_fsm import ConcurrentTransition
+from django_fsm import ConcurrentTransition, FSMField, transition
 from django_fsm.admin import FlowAdminMixin
 
 from tests.example_support import ExampleTestCase
@@ -33,6 +33,31 @@ class CheckoutAdmin(CheckoutActions, FlowAdminMixin, admin.ModelAdmin):
     pass
 
 
+class Approval(models.Model):
+    state = FSMField(default="new", durable=True)
+    note = models.CharField(max_length=80, blank=True)
+
+    @transition(
+        field=state,
+        source="+",
+        target="approved",
+        conditions=[lambda obj: obj.note != "blocked"],
+    )
+    def approve(self):
+        pass
+
+
+class ApprovalActions:
+    flow_state = Approval.state
+
+    def get_transition_fields(self, request, obj, slug):
+        return ["note"]
+
+
+class ApprovalAdmin(ApprovalActions, FlowAdminMixin, admin.ModelAdmin):
+    pass
+
+
 class CheckoutRouter:
     def db_for_read(self, model, **hints):
         if model is Checkout:
@@ -45,6 +70,7 @@ class CheckoutRouter:
 
 site = admin.AdminSite()
 site.register(Checkout, CheckoutAdmin)
+site.register(Approval, ApprovalAdmin)
 urlpatterns = [path("admin/", site.urls)]
 
 
@@ -82,6 +108,53 @@ class ActionTests(ExampleTestCase):
         self.order.refresh_from_db()
         self.assertEqual(self.order.state, "paid")
         self.assertEqual(self.order.note, "gift")
+
+    def test_admin_requires_object_change_permission_even_for_open_transitions(self):
+        obj = Approval.objects.create()
+        url = reverse("admin:checkout_approval_transition", args=[obj.pk, "approve"])
+        staff = User.objects.create_user(username="viewer", is_staff=True)
+        self.assertTrue(obj.approve.has_perm(staff))
+        self.client.force_login(staff)
+        self.assertEqual(self.client.get(url).status_code, 403)
+        self.assertEqual(self.client.post(url, {"note": "edited"}).status_code, 403)
+        self.client.force_login(self.staff)
+        model_admin = site.get_model_admin(Approval)
+        with patch.object(
+            model_admin, "has_change_permission", return_value=False
+        ) as check:
+            self.assertEqual(self.client.post(url, {"note": "edited"}).status_code, 403)
+            self.assertEqual(check.call_args.args[1], obj)
+        obj.refresh_from_db()
+        self.assertEqual((obj.state, obj.note), ("new", ""))
+
+    def test_admin_rechecks_conditions_before_committing_the_edit(self):
+        obj = Approval.objects.create()
+        url = reverse("admin:checkout_approval_transition", args=[obj.pk, "approve"])
+        self.assertEqual(self.client.post(url, {"note": "blocked"}).status_code, 403)
+        obj.refresh_from_db()
+        self.assertEqual((obj.state, obj.state_version, obj.note), ("new", 0, ""))
+        self.assertEqual(self.client.post(url, {"note": "ok"}).status_code, 302)
+        obj.refresh_from_db()
+        self.assertEqual((obj.state, obj.note), ("approved", "ok"))
+
+    def test_admin_lists_plus_until_its_target_is_reached(self):
+        obj = Approval.objects.create()
+        model_admin = site.get_model_admin(Approval)
+        state = model_admin.get_flow_state(None)
+        actions = model_admin._transition_actions(state, obj, self.staff)
+        self.assertEqual([rule.slug for rule, _, _ in actions], ["approve"])
+        obj.approve()
+        self.assertEqual(model_admin._transition_actions(state, obj, self.staff), [])
+
+    def test_unchanged_form_does_not_save_the_model(self):
+        model_admin = site.get_model_admin(Checkout)
+        with patch.object(model_admin, "save_model") as save:
+            self.assertEqual(
+                self.client.post(self.reserve, {"note": ""}).status_code, 302
+            )
+            save.assert_not_called()
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.state, "reserved")
 
     @requires_viewflow
     def test_admin_button_validation_and_permissions(self):
@@ -154,18 +227,33 @@ class ActionTests(ExampleTestCase):
             queryset = site.get_model_admin(Checkout).get_queryset(request)
             self.assertEqual(queryset.db, "replica")
 
-    def checkout_views(self):
+    def checkout_views(self, actions=CheckoutActions, model_class=Checkout):
         from django_fsm.viewset import FlowViewsMixin
         from viewflow.urls import DetailViewMixin, ModelViewset
 
-        class Orders(CheckoutActions, FlowViewsMixin, DetailViewMixin, ModelViewset):
-            model = Checkout
+        class Orders(actions, FlowViewsMixin, DetailViewMixin, ModelViewset):
+            model = model_class
 
             def get_success_url(self, request, obj):
                 return "/"
 
         views = Orders()
-        return views, views.transition_view_class.as_view(model=Checkout, viewset=views)
+        return views, views.transition_view_class.as_view(
+            model=model_class, viewset=views
+        )
+
+    @requires_viewflow
+    def test_viewset_lists_plus_and_rolls_back_disallowed_edits(self):
+        views, view = self.checkout_views(ApprovalActions, Approval)
+        obj = Approval.objects.create()
+        request = RequestFactory().post("/", {"note": "blocked"})
+        request.user = self.staff
+        with patch.object(views, "reverse", return_value="/"):
+            self.assertEqual(len(views.get_detail_page_object_actions(request, obj)), 1)
+        with self.assertRaises(PermissionDenied):
+            view(request, pk=str(obj.pk), slug="approve")
+        obj.refresh_from_db()
+        self.assertEqual((obj.state, obj.note), ("new", ""))
 
     @requires_viewflow
     def test_viewset_actions_load_from_write_database(self):

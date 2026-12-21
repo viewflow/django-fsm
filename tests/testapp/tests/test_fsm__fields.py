@@ -5,6 +5,7 @@ from copy import deepcopy
 from django.db import models, transaction
 from django.db.migrations.state import ModelState
 from django.test import TestCase
+from django.test.utils import isolate_apps
 
 from django_fsm import (
     FSMField,
@@ -193,6 +194,26 @@ class EnforcedJob(models.Model):
 
 
 class TestEnforceInitial(TestCase):
+    @isolate_apps("testapp")
+    def test_pre_save_override_runs_alongside_initial_state_validation(self):
+        calls = []
+
+        class CustomField(FSMField):
+            def pre_save(self, instance, add):
+                calls.append(add)
+                return super().pre_save(instance, add)
+
+        class CustomJob(models.Model):
+            status = CustomField(default="new", enforce_initial=True)
+
+        field = CustomJob.status
+        job = CustomJob()
+        field.pre_save(job, True)
+        field.pre_save(job, False)
+        self.assertEqual(calls, [True, False])
+        with self.assertRaises(NonInitialStateOnCreate):
+            field.pre_save(CustomJob(status="running"), True)
+
     def test_deepcopy_validates_against_its_own_default(self):
         self.assertEqual(EnforcedJob.status.get_default(), "new")
         field = deepcopy(EnforcedJob.status)

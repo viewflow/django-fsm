@@ -568,6 +568,11 @@ the durable state, version, key and transition name. Explicitly listing any
 of those columns in ``save(update_fields=...)`` raises ``ValueError``.
 Queryset updates, bulk updates and raw SQL bypass this protection.
 
+An active operation belongs to one row. Copying a row with an active key
+or transition name raises ``ValueError`` on insert, including ``bulk_create()``.
+For a separate payment, create a new instance with its own request data.
+Recover an interrupted charge on the original payment.
+
 ``loaddata`` loads all four workflow columns from the fixture when it
 inserts a row. If the primary key already exists, it updates business
 fields but keeps the stored state, version, key and transition name.
@@ -631,7 +636,9 @@ Start a transition from a button
 With Viewflow installed, use ``FlowAdminMixin`` or ``FlowViewsMixin`` and
 set ``flow_state`` to the durable model field or a separate flow's ``State``.
 Give the transition a permission and use ``get_transition_fields()`` to
-choose which fields the user can edit.
+choose which fields the user can edit. Django admin requires both
+``has_change_permission(request, obj)`` and the transition's permission,
+even for a button without editable fields.
 
 .. code-block:: python
 
@@ -649,10 +656,17 @@ choose which fields the user can edit.
 Both transition views load the object from the write database, even when
 the button has no editable fields. Before saving edits to a durable model,
 the view rechecks the workflow columns and requests a row lock in the form
-transaction. Django commits the edits first, then calls the transition
-synchronously via ``transaction.on_commit()``.
+transaction. If the edits invalidate a transition condition, the view
+rolls them back and returns HTTP 403. Otherwise Django commits the edits,
+then calls the transition synchronously via ``transaction.on_commit()``.
 A rollback cancels the call. A timeout after the claim leaves the edits
 and key in the database. An active claim blocks another submission.
+
+For durable actions, admin calls ``save_model()`` only when the submitted
+form has changes. An empty or unchanged form still runs the transition.
+To record every successful approval, write the audit row in the model's
+``@approve.commit`` hook. It runs in the completion transaction, including
+when a worker completes the approval through recovery.
 See ``tests/checkout/test_actions.py`` for both integrations.
 
 Runnable Django examples

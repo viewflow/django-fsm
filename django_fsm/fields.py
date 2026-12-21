@@ -18,9 +18,10 @@ from functools import partial, partialmethod, wraps
 from typing import Any, Callable, List, Optional, TYPE_CHECKING
 
 from asgiref.sync import sync_to_async
-from django.core.exceptions import ImproperlyConfigured
+from django.core.exceptions import ImproperlyConfigured, PermissionDenied
 from django.core.files import File
 from django.db import models, router, transaction
+from django.db.models.expressions import DatabaseDefault
 from django.db.models.query_utils import DeferredAttribute
 from django.db.models.signals import class_prepared
 
@@ -483,8 +484,8 @@ class FSMFieldMixin(_FieldBase):
         field._state = _FSMFieldState(field)
         # Both the bound insert check and Django's cached default callable
         # can still refer to the original field after the shallow copy.
-        if self.pre_save == self._check_initial_state:
-            setattr(field, "pre_save", field._check_initial_state)
+        if self.pre_save == self._validated_pre_save:
+            setattr(field, "pre_save", field._validated_pre_save)
             field.__dict__.pop("_get_default", None)
         return field
 
@@ -508,9 +509,9 @@ class FSMFieldMixin(_FieldBase):
         super().contribute_to_class(cls, name, private_only=private_only, **kwargs)
         setattr(cls, self.attname, self)
         # update_or_create() adds every field with a class-level pre_save()
-        # override to update_fields. Initial-state validation is insert-only.
-        if self.enforce_initial:
-            setattr(self, "pre_save", self._check_initial_state)
+        # override to update_fields. Our checks are insert-only.
+        if self.enforce_initial or self.durable:
+            setattr(self, "pre_save", self._validated_pre_save)
         if self.durable:
             class_prepared.connect(_prepare_durable_model, sender=cls)
         for prefix, helper in (
@@ -592,15 +593,33 @@ class FSMFieldMixin(_FieldBase):
             and self.attname in instance.__dict__
             and not getattr(instance, "_fsm_loading", False)
         ):
-            raise AttributeError(
-                f"Direct assignment to '{self.attname}' is not allowed;"
-                " use a transition method instead"
+            # INSERT ... RETURNING resolves a database default or echoes the
+            # value supplied on insert, including during bulk_create().
+            previous = instance.__dict__[self.attname]
+            returning = (
+                self.has_db_default()
+                and isinstance(instance, models.Model)
+                and instance._state.adding
+                and (isinstance(previous, DatabaseDefault) or previous == value)
             )
+            if not returning:
+                raise AttributeError(
+                    f"Direct assignment to '{self.attname}' is not allowed;"
+                    " use a transition method instead"
+                )
         self.set_state(instance, value)
 
-    def _check_initial_state(self, model_instance: models.Model, add: bool) -> Any:
-        value = super().pre_save(model_instance, add)
-        if add and value != self.get_default():
+    def _validated_pre_save(self, model_instance: models.Model, add: bool) -> Any:
+        # Dispatch through the class so a field subclass keeps its pre_save().
+        value = type(self).pre_save(self, model_instance, add)
+        if not add:
+            return value
+        if self.durable and any(
+            model_instance.__dict__.get(self.attname + suffix) is not None
+            for suffix in ("_key", "_transition")
+        ):
+            raise ValueError("Cannot insert a row with an active durable operation")
+        if self.enforce_initial and value != self.get_default():
             raise NonInitialStateOnCreate(self, value)
         return value
 
@@ -729,15 +748,18 @@ def _prepare_durable_model(sender, **kwargs):
     def save_model(self, *args, **kwargs):
         fields = args[3] if len(args) > 3 else kwargs.get("update_fields")
         if fields is not None:
-            fields = frozenset(fields)
-            if columns.intersection(fields):
+            # Materialize single-use iterators only. A custom save() may
+            # extend the list or set supplied by the caller.
+            if iter(fields) is fields:
+                fields = tuple(fields)
+                if len(args) > 3:
+                    args = (*args[:3], fields, *args[4:])
+                else:
+                    kwargs["update_fields"] = fields
+            if not columns.isdisjoint(fields):
                 raise ValueError(
                     "Only transitions can update durable state and operation fields"
                 )
-            if len(args) > 3:
-                args = (*args[:3], fields, *args[4:])
-            else:
-                kwargs["update_fields"] = fields
         return save(self, *args, **kwargs)
 
     sender.save = save_model
@@ -757,11 +779,12 @@ def _prepare_durable_model(sender, **kwargs):
 
     @wraps(refresh)
     def refresh_from_db(self, using=None, fields=None, **kw):
+        loading = getattr(self, "_fsm_loading", False)
         self._fsm_loading = True
         try:
             return refresh(self, using=using, fields=fields, **kw)
         finally:
-            self._fsm_loading = False
+            self._fsm_loading = loading
 
     sender.refresh_from_db = refresh_from_db
 
@@ -952,6 +975,10 @@ class _ModelFlowMixin:
                             "Durable state changed before form save"
                         )
                 save()
+                # Form edits (including m2m changes) can invalidate a condition.
+                # Reject them while the form transaction can still roll back.
+                if not method.can_proceed():
+                    raise PermissionDenied("Transition is not allowed")
             transaction.on_commit(method, using=using)
 
 

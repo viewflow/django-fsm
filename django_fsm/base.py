@@ -717,6 +717,23 @@ class StateDescriptor:
     def __getattr__(self, attr: str) -> Any:
         return getattr(self._state, attr)
 
+    def _matches_state(self, other: "State") -> bool:
+        """A redeclared plain State can share its parent's instance attribute."""
+        state = self._state
+        if state is other:
+            return True
+        # Inherited methods still use the parent's descriptor. A name alone
+        # cannot identify custom storage, model fields or durable operations.
+        return (
+            type(state) is type(other) is State
+            and state._name is not None
+            and state.propname == other.propname
+            and state._default == other._default
+            and state._persistence is other._persistence is None
+            and state._getter is other._getter
+            and state._setter is other._setter
+        )
+
     def get_transitions(self) -> StateTransitions:
         propname = "__fsm_{}_transitions".format(self._state.propname)
         transitions: StateTransitions = self._owner.__dict__.get(propname, None)
@@ -729,22 +746,21 @@ class StateDescriptor:
             transitions = {
                 method: method.get_transitions()
                 for _, method in methods
-                if method._state is self._state
+                if self._matches_state(method._state)
             }
             setattr(self._owner, propname, transitions)
 
         return transitions
 
     def get_outgoing_transitions(self, state: State) -> List[Transition]:
+        # Use the same source precedence as a direct call, including the
+        # model field's "+" fallback when there is no exact match.
         return [
             transition
-            for transitions in self.get_transitions().values()
-            for transition in transitions
-            if transition.source == state
-            or (
-                transition.source == State.ANY
-                and state not in transition.declared_targets()
-            )
+            for method in self.get_transitions()
+            if (transition := method._descriptor.get_transition(state)) is not None
+            if transition.source is not State.ANY
+            or state not in transition.declared_targets()
         ]
 
     def get_available_transitions(self, flow, state: State, user):

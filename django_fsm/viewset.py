@@ -93,7 +93,7 @@ class ModelTransitionView(UpdateModelView):
         state = self.viewset.get_flow_state(self.request)
         if (
             self.transition.is_async
-            or self.transition._state is not state._state
+            or not state._matches_state(self.transition._state)
             or not self.transition.has_perm(self.request.user)
         ):
             raise PermissionDenied

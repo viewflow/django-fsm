@@ -4,6 +4,12 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+- Require object change permission as well as transition permission for
+  Django admin actions. Roll back durable form edits that invalidate
+  transition conditions in admin and Viewflow.
+- Reject inserts that copy an active operation to a second row.
+- Show ``source="+"`` actions outside their target state and preserve
+  inherited transitions when a subclass redeclares the same plain state.
 - Deprecate ``ConcurrentTransitionMixin``. Existing models keep their
   optimistic locking checks. If you rely on those checks for ``save()``,
   move them into your application before removing the mixin. Durable
