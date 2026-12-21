@@ -439,7 +439,8 @@ class FSMFieldMixin(_FieldBase):
     ``protected=True`` blocks reassignment after initialization. Transitions
     write through the state adapter instead. ``enforce_initial=True`` checks
     inserted rows against the field default, including ``bulk_create()``.
-    Raw SQL and fixture loading bypass that check.
+    Raw SQL and fixture loading bypass that check. On existing rows,
+    ``loaddata`` updates business fields and preserves durable workflow columns.
 
     On FSMField, ``durable=True`` reserves the state, version, key and
     transition name for transition writes. The application controls when
@@ -480,6 +481,11 @@ class FSMFieldMixin(_FieldBase):
     def __deepcopy__(self, memo: dict) -> Any:
         field = super().__deepcopy__(memo)
         field._state = _FSMFieldState(field)
+        # Both the bound insert check and Django's cached default callable
+        # can still refer to the original field after the shallow copy.
+        if self.pre_save == self._check_initial_state:
+            setattr(field, "pre_save", field._check_initial_state)
+            field.__dict__.pop("_get_default", None)
         return field
 
     def deconstruct(self):

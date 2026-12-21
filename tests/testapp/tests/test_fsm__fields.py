@@ -1,5 +1,7 @@
 """Tests for the django-fsm-compatible django_fsm.fields.FSMField."""
 
+from copy import deepcopy
+
 from django.db import models, transaction
 from django.db.migrations.state import ModelState
 from django.test import TestCase
@@ -191,6 +193,15 @@ class EnforcedJob(models.Model):
 
 
 class TestEnforceInitial(TestCase):
+    def test_deepcopy_validates_against_its_own_default(self):
+        self.assertEqual(EnforcedJob.status.get_default(), "new")
+        field = deepcopy(EnforcedJob.status)
+        field.default = "queued"
+        self.assertEqual(field.pre_save(EnforcedJob(status="queued"), True), "queued")
+        with self.assertRaises(NonInitialStateOnCreate) as error:
+            field.pre_save(EnforcedJob(status="new"), True)
+        self.assertIs(error.exception.field, field)
+
     def test_create_at_default_succeeds(self):
         job = EnforcedJob.objects.create()
         self.assertEqual(job.status, "new")

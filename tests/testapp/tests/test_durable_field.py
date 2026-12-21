@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from io import StringIO
 from threading import Lock
 from unittest.mock import Mock, patch
 
@@ -7,6 +8,8 @@ from django.core.exceptions import ImproperlyConfigured
 from django.core.files.base import ContentFile
 from django.core.files.storage import Storage
 from django.core.files.uploadedfile import TemporaryUploadedFile
+from django.core.management import call_command
+from django.core.serializers import serialize
 from django.db import IntegrityError, connection, models, transaction
 from django.db.migrations.autodetector import MigrationAutodetector
 from django.db.migrations.state import ModelState, ProjectState
@@ -26,6 +29,8 @@ from django_fsm import (
     this,
     transition,
 )
+
+from . import ignore_concurrent_transition_deprecation
 
 
 class Payable(models.Model):
@@ -386,31 +391,33 @@ class Refund(models.Model):
         super().save(*args, **kwargs)
 
 
-class Article(ConcurrentTransitionMixin, FSMModelMixin, models.Model):
-    class Status(models.TextChoices):
-        DRAFT = "draft"
-        APPROVED = "approved"
-        PUBLISHED = "published"
+with ignore_concurrent_transition_deprecation():
 
-    id = models.CharField(max_length=30, primary_key=True)
-    state = FSMField(
-        default=Status.DRAFT,
-        choices=Status.choices,
-        durable=True,
-        protected=True,
-        null=True,
-    )
-    notes = models.CharField(max_length=100, default="")
-    updated = models.DateTimeField(auto_now=True)
+    class Article(ConcurrentTransitionMixin, FSMModelMixin, models.Model):
+        class Status(models.TextChoices):
+            DRAFT = "draft"
+            APPROVED = "approved"
+            PUBLISHED = "published"
 
-    @state.transition(source=Status.DRAFT, target=Status.APPROVED)
-    def approve(self, then=None):
-        if then:
-            then()
+        id = models.CharField(max_length=30, primary_key=True)
+        state = FSMField(
+            default=Status.DRAFT,
+            choices=Status.choices,
+            durable=True,
+            protected=True,
+            null=True,
+        )
+        notes = models.CharField(max_length=100, default="")
+        updated = models.DateTimeField(auto_now=True)
 
-    @state.transition(source=Status.APPROVED, target=Status.PUBLISHED)
-    def publish(self, notify):
-        notify()
+        @state.transition(source=Status.DRAFT, target=Status.APPROVED)
+        def approve(self, then=None):
+            if then:
+                then()
+
+        @state.transition(source=Status.APPROVED, target=Status.PUBLISHED)
+        def publish(self, notify):
+            notify()
 
 
 class DurableModelTests(TransactionTestCase):
@@ -950,6 +957,29 @@ class DurableFieldTests(TransactionTestCase):
         self.assertEqual(stale.state_key, self.payment.state_key)
         self.assertEqual((stale.state_transition, stale.state_version), ("charge", 1))
         self.assertEqual(stale.notes, {"review": True})
+
+    def test_loaddata_only_sets_workflow_columns_on_insert(self):
+        payment = self.payment
+        with self.assertRaises(TimeoutError):
+            payment.charge(Mock(side_effect=TimeoutError))
+        new_pk = payment.pk + 1
+        rows = [
+            Payment(pk=pk, state="paid", state_version=2, receipt="fixture")
+            for pk in (payment.pk, new_pk)
+        ]
+        with patch("sys.stdin", StringIO(serialize("json", rows))):
+            call_command("loaddata", "-", format="json", verbosity=0)
+
+        saved = Payment.objects.order_by("pk").values_list(
+            "state", "state_version", "state_key", "state_transition", "receipt"
+        )
+        self.assertEqual(
+            list(saved),
+            [
+                ("pending", 1, payment.state_key, "charge", "fixture"),
+                ("paid", 2, None, None, "fixture"),
+            ],
+        )
 
     def test_saved_json_used_by_next_transition(self):
         payment = Payment.objects.create(notes={"n": [0]})

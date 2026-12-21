@@ -3,23 +3,32 @@ import unittest
 import django
 from django.db import models
 from django.test import TestCase
-from django_fsm import FSMField, ConcurrentTransitionMixin, ConcurrentTransition, transition
+from django_fsm import (
+    FSMField,
+    ConcurrentTransitionMixin,
+    ConcurrentTransition,
+    transition,
+)
+
+from . import ignore_concurrent_transition_deprecation
 
 
-class LockedBlogPost(ConcurrentTransitionMixin, models.Model):
-    state = FSMField(default="new")
-    text = models.CharField(max_length=50)
+with ignore_concurrent_transition_deprecation():
 
-    @transition(field=state, source="new", target="published")
-    def publish(self):
-        pass
+    class LockedBlogPost(ConcurrentTransitionMixin, models.Model):
+        state = FSMField(default="new")
+        text = models.CharField(max_length=50)
 
-    @transition(field=state, source="published", target="removed")
-    def remove(self):
-        pass
+        @transition(field=state, source="new", target="published")
+        def publish(self):
+            pass
 
-    class Meta:
-        app_label = "testapp"
+        @transition(field=state, source="published", target="removed")
+        def remove(self):
+            pass
+
+        class Meta:
+            app_label = "testapp"
 
 
 class ExtendedBlogPost(LockedBlogPost):

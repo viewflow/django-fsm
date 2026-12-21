@@ -568,6 +568,13 @@ the durable state, version, key and transition name. Explicitly listing any
 of those columns in ``save(update_fields=...)`` raises ``ValueError``.
 Queryset updates, bulk updates and raw SQL bypass this protection.
 
+``loaddata`` loads all four workflow columns from the fixture when it
+inserts a row. If the primary key already exists, it updates business
+fields but keeps the stored state, version, key and transition name.
+For example, a fixture can replace a receipt while a charge is still
+pending. To restore the full workflow from a fixture, load it into an
+empty table.
+
 A stale ``save()`` can overwrite a receipt or other business data.
 ``editable=False`` hides a field from model forms but a full save still
 writes it. If staff can edit a note in any state, use
