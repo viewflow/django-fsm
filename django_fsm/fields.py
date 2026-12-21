@@ -593,9 +593,11 @@ class FSMFieldMixin(_FieldBase):
             and self.attname in instance.__dict__
             and not getattr(instance, "_fsm_loading", False)
         ):
-            # INSERT ... RETURNING resolves a database default or echoes the
-            # value supplied on insert, including during bulk_create().
             previous = instance.__dict__[self.attname]
+            # Model.full_clean() writes cleaned values back to the instance.
+            if self.durable and previous == value:
+                return
+            # INSERT ... RETURNING may resolve a database default.
             returning = (
                 self.has_db_default()
                 and isinstance(instance, models.Model)
@@ -744,8 +746,13 @@ def _prepare_durable_model(sender, **kwargs):
 
     sender._fsm_columns = frozenset(columns)
 
-    # Only save() can distinguish an explicit field list from the one Django
-    # builds later for deferred instances.
+    # update_or_create() adds fields with a custom pre_save() to update_fields.
+    # They still get filtered out of the UPDATE below.
+    checked = {
+        name
+        for name in columns
+        if type(opts.get_field(name)).pre_save is models.Field.pre_save
+    }
     save = sender.save
 
     @wraps(save)
@@ -760,7 +767,7 @@ def _prepare_durable_model(sender, **kwargs):
                     args = (*args[:3], fields, *args[4:])
                 else:
                     kwargs["update_fields"] = fields
-            if not columns.isdisjoint(fields):
+            if not checked.isdisjoint(fields):
                 raise ValueError(
                     "Only transitions can update durable state and operation fields"
                 )
@@ -927,23 +934,29 @@ def _skip_refresh(field):
 class _ModelFlowMixin:
     """Bind admin and Viewflow actions to a flow class or a durable model."""
 
-    flow_state: Any = None
+    flow_state: Any
 
     def get_flow_state(self, request):
         # A model field is a descriptor. Do not bind it to the view.
-        field = inspect.getattr_static(self, "flow_state")
+        field = inspect.getattr_static(self, "flow_state", None)
         if isinstance(field, FSMFieldMixin):
-            if not field.durable:
+            return field
+        return getattr(self, "flow_state", None)
+
+    def _state_descriptor(self, request):
+        state = self.get_flow_state(request)
+        if isinstance(state, FSMFieldMixin):
+            if not state.durable:
                 raise ImproperlyConfigured(
                     "Direct model actions require a durable FSMField"
                 )
-            return StateDescriptor(field._state, field.model)
-        if self.flow_state is None:
+            return StateDescriptor(state._state, state.model)
+        if state is None:
             raise ValueError("flow_state attribute is not defined.")
-        return self.flow_state
+        return state
 
     def get_object_flow(self, request, obj):
-        state = self.get_flow_state(request)
+        state = self._state_descriptor(request)
         if isinstance(state._state, _FSMFieldState):
             return obj
         try:
@@ -970,37 +983,35 @@ class _ModelFlowMixin:
 
     def _transition_queryset(self, request, queryset):
         # Bind permissions, the form and the durable snapshot to the same row.
-        if self.get_flow_state(request)._state._persistence:
+        if self._state_descriptor(request)._state._persistence:
             return queryset.using(router.db_for_write(queryset.model))
         return queryset
 
-    def _submit_durable(self, obj, form, method, save):
+    def _submit_durable(self, request, form, method, save):
         # The form's snapshot must be committed before the first claim.
         # on_commit also respects an enclosing ATOMIC_REQUESTS transaction.
-        using = router.db_for_write(type(obj), instance=obj)
+        obj = form.instance
+        model = type(obj)
+        using = router.db_for_write(model, instance=obj)
         with transaction.atomic(using=using):
             # Admin forms may lock the row in clean(). Viewflow has already
             # validated its form, so Django reuses the cached result there.
             if not form.is_valid():
                 return False
             if form.has_changed():
-                # A worker may have claimed the row since it was loaded.
-                if isinstance(method._state, _FSMFieldState):
-                    field = method._state._field
-                    expected = _columns(field.attname, _read_state(field, obj))
-                    rows = models.QuerySet(model=type(obj), using=using)
-                    if (
-                        not rows.select_for_update()
-                        .filter(pk=obj.pk, **expected)
-                        .exists()
-                    ):
-                        raise ConcurrentTransition(
-                            "Durable state changed before form save"
-                        )
+                # A full form save can overwrite a claim in custom State storage.
+                rows = models.QuerySet(model=model, using=using)
+                try:
+                    locked = rows.select_for_update().get(pk=obj.pk)
+                except model.DoesNotExist:
+                    raise ConcurrentTransition("Row deleted before form save") from None
+                storage = method._state._persistence
+                current = storage.read(self.get_object_flow(request, locked))
+                if current.key is not None or current != storage.read(method._instance):
+                    raise ConcurrentTransition("Durable state changed before form save")
                 save()
-                # Form edits (including m2m changes) can invalidate a condition.
-                # Reject them while the form transaction can still roll back.
-                if not method.can_proceed():
+                # Edits can invalidate both conditions and permissions.
+                if not method.has_perm(request.user) or not method.can_proceed():
                     raise PermissionDenied("Transition is not allowed")
             transaction.on_commit(method, using=using)
         return True

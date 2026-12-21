@@ -14,7 +14,7 @@ from django.forms.models import BaseModelForm
 from django.http import Http404
 from django.test import RequestFactory, TestCase
 
-from django_fsm import State, StateData
+from django_fsm import ConcurrentTransition, State, StateData
 from . import passthrough
 from .test_fsm__model import Report
 
@@ -61,6 +61,15 @@ class WriteAttempt(Exception):
 
 
 class SyncIntegrationTests(TestCase):
+    def test_admin_finds_flow_state_on_a_later_base(self):
+        from django_fsm.admin import FlowAdminMixin
+
+        class Admin(FlowAdminMixin, ReportActions, ModelAdmin):
+            pass
+
+        flow = Admin(Report, AdminSite()).get_object_flow(self.request, self.report)
+        self.assertIsInstance(flow, RevisedReportFlow)
+
     def setUp(self):
         self.report = Report.objects.create(text="original", stage="new")
         self.request = RequestFactory().post("/", {"text": "edited"})
@@ -165,6 +174,8 @@ class DurableReport:
 
     @state.getter()
     def read(self):
+        if self.report.stage == "claimed":
+            return StateData(ReportStatus.NEW, 1, "worker-key", "publish")
         return StateData(ReportStatus(self.report.stage))
 
     @state.setter()
@@ -229,6 +240,20 @@ class PlainEnumRESTTests(TestCase):
 
 class DurableIntegrationTests(TestCase):
     setUp = SyncIntegrationTests.setUp
+
+    def test_admin_preserves_an_active_claim_in_custom_storage(self):
+        from django_fsm.admin import FlowAdminMixin
+
+        class Admin(DurableActions, FlowAdminMixin, ModelAdmin):
+            def _submit_durable(self, *args):
+                Report.objects.update(stage="claimed")
+                return super()._submit_durable(*args)
+
+        admin = Admin(Report, AdminSite())
+        with self.assertRaises(ConcurrentTransition):
+            admin.transition_view(self.request, str(self.report.pk), "publish")
+        self.report.refresh_from_db()
+        self.assertEqual((self.report.text, self.report.stage), ("original", "claimed"))
 
     @skipUnless(
         find_spec("viewflow") and find_spec("viewflow.urls"), "requires django-viewflow"

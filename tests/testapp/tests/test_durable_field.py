@@ -152,6 +152,16 @@ class TimedPayment(Payable):
     scheduled = models.TimeField(null=True)
 
 
+class CustomStateField(FSMField):
+    def pre_save(self, instance, add):
+        return super().pre_save(instance, add)
+
+
+class CustomJob(models.Model):
+    state = CustomStateField(default="new", durable=True)
+    note = models.CharField(max_length=80, blank=True)
+
+
 class ServerDefaults(models.Model):
     state = FSMField(db_default="new", durable=True)
     note = models.CharField(max_length=80, blank=True)
@@ -172,8 +182,28 @@ class StoredValueTests(TransactionTestCase):
         self.assertEqual((row.state, row.note), ("new", "saved"))
         with self.assertRaises(AttributeError):
             row.state = "changed"
-        with self.assertRaises(AttributeError):
-            row.state = "new"
+        row.full_clean()
+        self.assertEqual(row.state, "new")
+
+    def test_update_or_create_with_a_custom_pre_save_preserves_the_claim(self):
+        job = CustomJob()
+        job.full_clean()
+        job.save()
+        CustomJob.objects.update(
+            state="ready", state_version=1, state_key="worker", state_transition="start"
+        )
+        _, created = CustomJob.objects.update_or_create(
+            pk=job.pk, defaults={"note": "edited"}
+        )
+        self.assertFalse(created)
+        job.save(update_fields=["state"])
+        with self.assertRaises(ValueError):
+            job.save(update_fields=["state_key"])
+        job.refresh_from_db()
+        self.assertEqual(
+            (job.note, job.state, job.state_version, job.state_key),
+            ("edited", "ready", 1, "worker"),
+        )
 
     def test_db_default_bulk_create_accepts_explicit_and_generated_values(self):
         ServerDefaults.objects.bulk_create(

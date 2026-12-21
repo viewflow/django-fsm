@@ -43,13 +43,15 @@ class Approval(models.Model):
         source="+",
         target="approved",
         conditions=[lambda obj: obj.note != "blocked"],
+        permission=lambda obj, user: obj.note != "restricted",
     )
     def approve(self):
         pass
 
 
 class ApprovalActions:
-    flow_state = Approval.state
+    def get_flow_state(self, request):
+        return Approval.state
 
     def get_transition_fields(self, request, obj, slug):
         return ["note"]
@@ -116,7 +118,12 @@ class ActionTests(ExampleTestCase):
                 self.assertTrue(connection.in_atomic_block)
                 return super().clean()
 
-        with patch.object(site.get_model_admin(Checkout), "form", CheckedForm):
+        with (
+            patch.object(site.get_model_admin(Checkout), "form", CheckedForm),
+            patch.object(
+                connection.features, "supports_select_for_update_with_limit", False
+            ),
+        ):
             response = self.client.post(
                 self.reserve, {"note": "gift", "seen_version": 0}
             )
@@ -160,12 +167,13 @@ class ActionTests(ExampleTestCase):
         obj.refresh_from_db()
         self.assertEqual((obj.state, obj.note), ("new", ""))
 
-    def test_admin_rechecks_conditions_before_committing_the_edit(self):
+    def test_admin_rechecks_conditions_and_permission_before_committing(self):
         obj = Approval.objects.create()
         url = reverse("admin:checkout_approval_transition", args=[obj.pk, "approve"])
-        self.assertEqual(self.client.post(url, {"note": "blocked"}).status_code, 403)
-        obj.refresh_from_db()
-        self.assertEqual((obj.state, obj.state_version, obj.note), ("new", 0, ""))
+        for note in ("blocked", "restricted"):
+            self.assertEqual(self.client.post(url, {"note": note}).status_code, 403)
+            obj.refresh_from_db()
+            self.assertEqual((obj.state, obj.state_version, obj.note), ("new", 0, ""))
         self.assertEqual(self.client.post(url, {"note": "ok"}).status_code, 302)
         obj.refresh_from_db()
         self.assertEqual((obj.state, obj.note), ("approved", "ok"))
@@ -173,14 +181,14 @@ class ActionTests(ExampleTestCase):
     def test_admin_lists_plus_until_its_target_is_reached(self):
         obj = Approval.objects.create()
         model_admin = site.get_model_admin(Approval)
-        state = model_admin.get_flow_state(None)
+        state = model_admin._state_descriptor(None)
         actions = model_admin._transition_actions(state, obj, self.staff)
         self.assertEqual([rule.slug for rule, _, _ in actions], ["approve"])
         obj.approve()
         self.assertEqual(model_admin._transition_actions(state, obj, self.staff), [])
 
     def test_chart_expands_plus_for_a_field_and_its_admin_descriptor(self):
-        state = site.get_model_admin(Approval).get_flow_state(None)
+        state = site.get_model_admin(Approval)._state_descriptor(None)
         for source in (Approval.state, state):
             with self.subTest(source=source):
                 graph = chart(source)
@@ -288,14 +296,17 @@ class ActionTests(ExampleTestCase):
     def test_viewset_lists_plus_and_rolls_back_disallowed_edits(self):
         views, view = self.checkout_views(ApprovalActions, Approval)
         obj = Approval.objects.create()
-        request = RequestFactory().post("/", {"note": "blocked"})
-        request.user = self.staff
-        with patch.object(views, "reverse", return_value="/"):
-            self.assertEqual(len(views.get_detail_page_object_actions(request, obj)), 1)
-        with self.assertRaises(PermissionDenied):
-            view(request, pk=str(obj.pk), slug="approve")
-        obj.refresh_from_db()
-        self.assertEqual((obj.state, obj.note), ("new", ""))
+        for note in ("blocked", "restricted"):
+            request = RequestFactory().post("/", {"note": note})
+            request.user = self.staff
+            with patch.object(views, "reverse", return_value="/"):
+                self.assertEqual(
+                    len(views.get_detail_page_object_actions(request, obj)), 1
+                )
+            with self.assertRaises(PermissionDenied):
+                view(request, pk=str(obj.pk), slug="approve")
+            obj.refresh_from_db()
+            self.assertEqual((obj.state, obj.note), ("new", ""))
 
     @requires_viewflow
     def test_viewset_actions_load_from_write_database(self):

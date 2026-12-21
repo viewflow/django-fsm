@@ -47,7 +47,7 @@ class FlowAdminMixin(_ModelFlowMixin):
 
     def save_model(self, request, obj, form, change):
         if not change:
-            state = self.get_flow_state(request)
+            state = self._state_descriptor(request)
             flow = self.get_object_flow(request, obj)
             state.set(flow, state.get(flow))
         super().save_model(request, obj, form, change)
@@ -92,7 +92,7 @@ class FlowAdminMixin(_ModelFlowMixin):
         )
 
     def changelist_view(self, request, extra_context=None):
-        state = self.get_flow_state(request)
+        state = self._state_descriptor(request)
         flow_chart = chart(state)
 
         return super().changelist_view(
@@ -103,7 +103,7 @@ class FlowAdminMixin(_ModelFlowMixin):
         self, request, context, add=False, change=False, form_url="", obj=None
     ):
         if change:
-            state = self.get_flow_state(request)
+            state = self._state_descriptor(request)
             flow = self.get_object_flow(request, obj)
 
             context.update(
@@ -149,7 +149,7 @@ class FlowAdminMixin(_ModelFlowMixin):
 
         if (
             transition.is_async
-            or not self.get_flow_state(request)._matches_state(transition._state)
+            or not self._state_descriptor(request)._matches_state(transition._state)
             or not transition.has_perm(request.user)
         ):
             raise PermissionDenied
@@ -198,7 +198,9 @@ class FlowAdminMixin(_ModelFlowMixin):
                 self.save_model(request, obj, form, change=True)
                 form.save_m2m()
 
-            valid = form.is_bound and self._submit_durable(obj, form, transition, save)
+            valid = form.is_bound and self._submit_durable(
+                request, form, transition, save
+            )
         else:
             valid = form.is_valid()
             if valid:

@@ -570,10 +570,16 @@ provider request.
 Saving and reloading models
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Django saves business fields as usual. On an UPDATE, django-fsm excludes
-the durable state, version, key and transition name. Explicitly listing any
-of those columns in ``save(update_fields=...)`` raises ``ValueError``.
+Django saves business fields as usual. A durable field accepts its current
+value during ``full_clean()`` and rejects direct changes. On an UPDATE,
+django-fsm excludes the durable state, version, key and transition name.
 Queryset updates, bulk updates and raw SQL bypass this protection.
+
+Listing a workflow column in ``save(update_fields=...)`` raises ``ValueError``.
+The state field itself has one exception. If an ``FSMField`` subclass
+overrides ``pre_save()``, Django adds it to ``update_fields`` automatically
+in ``update_or_create()``. In that case ``save()`` ignores the state field
+even when you list it explicitly.
 
 An active operation belongs to one row. Copying a row with an active key
 or transition name raises ``ValueError`` on insert, including ``bulk_create()``.
@@ -664,10 +670,11 @@ Both transition views load the object from the write database, even when
 the button has no editable fields. Admin validates a durable transition's
 form in the same transaction as the save. A custom ``clean()`` can use
 ``select_for_update()`` as in ``tests/checkout/admin.py``.
-Before saving edits to a durable model, the view rechecks the workflow
-columns and requests a row lock in the form transaction. If the edits
-invalidate a transition condition, the view
-rolls them back and returns HTTP 403. Otherwise Django commits the edits,
+Before saving edits, both views request a row lock and compare the
+stored ``StateData`` with the form instance. For a custom durable ``State``,
+the getter must return the full record, including any active key.
+If the edits invalidate a condition or the transition permission, the
+view rolls them back and returns HTTP 403. Otherwise Django commits the edits,
 then calls the transition synchronously via ``transaction.on_commit()``.
 A rollback cancels the call. A timeout after the claim leaves the edits
 and key in the database. An active claim blocks another submission.

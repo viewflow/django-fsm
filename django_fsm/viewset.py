@@ -70,7 +70,7 @@ class ModelTransitionView(UpdateModelView):
 
     def form_valid(self, form):
         if self.transition.is_durable:
-            self.viewset._submit_durable(self.object, form, self.transition, form.save)
+            self.viewset._submit_durable(self.request, form, self.transition, form.save)
             return HttpResponseRedirect(self.get_success_url())
         with transaction.atomic():
             self.object = form.save()
@@ -90,7 +90,7 @@ class ModelTransitionView(UpdateModelView):
         ):
             raise SuspiciousOperation
 
-        state = self.viewset.get_flow_state(self.request)
+        state = self.viewset._state_descriptor(self.request)
         if (
             self.transition.is_async
             or not state._matches_state(self.transition._state)
@@ -120,7 +120,7 @@ class FlowViewsMixin(_ModelFlowMixin, metaclass=ViewsetMeta):
         return super().get_list_page_actions(request, chart_action, *actions)
 
     def get_detail_page_object_actions(self, request, obj, *actions):
-        state = self.get_flow_state(request)
+        state = self._state_descriptor(request)
         flow = self.get_object_flow(request, obj)
         transitions = self._transition_actions(state, flow, request.user)
 

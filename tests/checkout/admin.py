@@ -18,10 +18,10 @@ class VersionCheckedForm(forms.ModelForm):
         if self.instance.pk is None:
             return data
         # The admin's POST transaction holds this lock through save_model().
-        orders = Checkout.objects.select_for_update()
+        orders = Checkout.objects.select_for_update().values("pk")
         if not orders.filter(
             pk=self.instance.pk, state_version=data.get("seen_version")
-        ).exists():
+        ):
             raise forms.ValidationError("Order changed. Reload before saving.")
         return data
 
