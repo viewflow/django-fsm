@@ -24,12 +24,13 @@ checks the current state and your business rules before the method runs.
   `plain Python class <Plain Python_>`_ with no third-party dependencies.
 - **Integrates with Django.** Store state on a `Django model <Django models_>`_,
   check user permissions and save changes through the ORM.
-- **Supports sync and async transitions.** Use the same decorator for
-  ``def`` and ``async def``. Run an `async transition <Async transitions_>`_
-  with ``await``.
-- **Supports recovery after a crash.** A
-  `durable transition <Durable Django transitions_>`_ can record a key
-  before a worker calls an external service.
+- **Ordinary transitions can be sync or async.** Use the same decorator
+  for ``def`` and ``async def``. Run an
+  `async transition <Async transitions_>`_ with ``await``.
+- **Supports recovery after a crash.** Durable transitions run synchronously
+  and can record a key before a worker calls an external service. Use a
+  `Django field <Durable Django transitions_>`_ or
+  `custom storage`_ in plain Python.
 
 Installation
 ------------
@@ -174,7 +175,8 @@ On both Django models and plain Python classes, the transition starts
 when you await it. Here it sets ``post.state`` to ``'published'`` in memory
 before the method runs, so ``asave()`` writes the new state.
 
-This helper checks the user's permission and the 300-character rule.
+The ``publish_post()`` helper checks the user's permission and the
+300-character rule before publishing.
 
 .. code-block:: python
 
@@ -188,6 +190,17 @@ This helper checks the user's permission and the 300-character rule.
             raise PermissionDenied
         await post.publish()
         return post
+
+Try it in an async view with a user who has the ``articles.change_blogpost``
+permission. Create a fresh draft and check the saved state after publication.
+
+.. code-block:: python
+
+    user = await request.auser()
+    draft = await BlogPost.objects.acreate(text='x' * 300)
+    await publish_post(draft.pk, user)
+    saved = await BlogPost.objects.aget(pk=draft.pk)
+    assert saved.state == BlogPost.Status.PUBLISHED
 
 See `Async transitions in depth <https://docs.viewflow.io/fsm/async.html>`_.
 
@@ -203,8 +216,10 @@ Your app supplies two functions in ``services.py``.
 
 - ``charge_card`` sends the operation key as the bank's idempotency key
   and returns a receipt.
-- ``lookup_charge`` returns a receipt only after verifying the original
-  charge. See ``tests/django_tasks/services.py`` for a simulated bank.
+- ``lookup_charge`` returns a receipt only if the bank confirms a charge
+  for that key and amount. Otherwise it returns ``None`` or raises an exception.
+
+See both functions in the `simulated bank example <tests/django_tasks/services.py>`_.
 
 .. code-block:: python
 
@@ -247,11 +262,16 @@ Reading ``self.charge.key`` commits the key before the request. On success,
 the transition saves the new state, writes the fields listed in ``results``
 and clears the key in one transaction. No extra ``save()`` is needed.
 
+Your application decides when users may edit business fields. Keep the
+amount and other request details fixed across attempts.
+
 By default a transition checks and writes only its own workflow columns.
-Add ``inputs=["amount"]`` to the decorator to compare the stored amount
-with its value at the start of this attempt. Your application decides when
-users can edit business fields and keeps the request details stable between
-attempts.
+For an extra check, add ``inputs=["amount"]`` to the decorator. When saving
+the key and again on completion, django-fsm compares the stored amount
+with its value at the start of the attempt. A mismatch raises
+``ConcurrentTransition``. By the second check, the bank may already have
+accepted the charge. If the amount has changed, stop automatic recovery
+and verify the original request with the bank. Never retry with a new amount.
 
 Finding work
 ~~~~~~~~~~~~
@@ -288,16 +308,21 @@ payment. If the bank confirms the charge, use the receipt it returns.
         pk=payment_id, state_transition="charge", state_key__isnull=False,
     )
     key = payment.state_key
-    payment.receipt = lookup_charge(key, amount=payment.amount)
-    payment.charge.reconcile(key)
+    receipt = lookup_charge(key, amount=payment.amount)
+    if receipt:
+        payment.receipt = receipt
+        payment.charge.reconcile(key)
 
 ``reconcile()`` saves the verified receipt and paid state without running
-``charge()`` again. For other outcomes, choose one action.
+``charge()`` again. If the lookup raises or returns no receipt, the key
+stays active. A missing receipt alone leaves the outcome unknown.
 
-- For a confirmed decline, call ``payment.charge.reconcile(key, via=payment.fail)``.
-- To resend the same request while the bank still deduplicates the key,
-  call ``payment.charge.retry(key)``.
-- If the outcome is unknown, leave the key active and check again later.
+- If the bank explicitly confirms a decline for this key, record it with
+  ``payment.charge.reconcile(key, via=payment.fail)``.
+- If the outcome is unknown and the bank still deduplicates this key,
+  you can resend the original request with ``payment.charge.retry(key)``.
+- If the outcome is unknown and you lack that guarantee, leave the key
+  active and check again later.
 
 Run ``python -m tests.checkout.demo`` from the repository root to see a
 worker resume after a crash. The demo uses temporary databases and a
@@ -316,17 +341,26 @@ The same ``key``, ``retry()`` and ``reconcile()`` APIs apply.
 See `Custom storage with State <https://docs.viewflow.io/fsm/persistence.html>`_.
 
 Run ``python -S -m tests.durable.payment_recovery`` without Django.
-The `SQLite store <tests/durable/durable_payment.py>`_,
-`recovery decisions <tests/durable/payment_recovery.py>`_ and
-`payment and notification flow <tests/durable/payment_flow.py>`_ show
-how the parts fit together.
+Explore the examples in the repository.
+
+- `SQLite store <tests/durable/durable_payment.py>`_
+- `Recovery decisions <tests/durable/payment_recovery.py>`_
+- `Payment and notification flow <tests/durable/payment_flow.py>`_
 
 Django admin, Viewflow and REST
 -------------------------------
 
-With ``django-viewflow`` installed, point ``flow_state`` at a durable field.
-For example, staff can reserve stock from the Django admin and enter a
-note before the transition runs.
+For Django admin and Viewflow viewsets, install ``django-viewflow``.
+Both integrations use ``flow_state`` to find the available actions.
+
+- For an ordinary field like ``BlogPost.state``, define actions on a
+  `separate flow class <https://docs.viewflow.io/fsm/models.html#flow-class>`_
+  and use that class's ``State``.
+- For a field with ``durable=True``, use the model field directly.
+
+For example, the `checkout model <tests/checkout/models.py>`_ has a durable
+field. Staff can enter a note when reserving stock in Django admin.
+Django commits the note before starting the transition.
 
 .. code-block:: python
 
@@ -341,19 +375,16 @@ note before the transition runs.
         def get_transition_fields(self, request, obj, slug):
             return ["note"] if slug == "reserve" else []
 
-The `checkout model <tests/checkout/models.py>`_ declares the transition
-permission. Admin also requires permission to change the order. Django
-commits the note before starting the transition.
+Staff need the permission declared on the transition and permission to
+change the order in Django admin.
 
-For ordinary model fields, define actions on a
-`separate flow class <https://docs.viewflow.io/fsm/models.html#flow-class>`_.
 See `Django admin <https://docs.viewflow.io/fsm/admin.html>`_ for ``FlowAdminMixin``
 and `Viewflow viewsets <https://docs.viewflow.io/fsm/viewset.html>`_ for
 ``FlowViewsMixin``.
 
 For `Django REST Framework <https://docs.viewflow.io/fsm/rest.html>`_,
 install ``django-fsm[rest]``. ``FlowRESTMixin`` lists and runs ordinary
-synchronous transitions on a flow class.
+synchronous transitions on a flow class without requiring ``django-viewflow``.
 
 Transition options
 ------------------
@@ -376,9 +407,11 @@ Code that reads ``self.state`` inside the method sees the target state.
 
 If the method raises, django-fsm restores the source state in memory
 unless you specify an ``on_error`` state. Database writes and external
-side effects remain. For synchronous Django code, wrap the transition
-and ``save()`` in ``transaction.atomic()`` when their database writes must
-roll back together.
+side effects remain.
+
+If an ordinary synchronous transition and ``save()`` must roll back together,
+wrap both calls in Django's ``transaction.atomic()``. Durable transitions
+manage their own commits. Call them outside ``transaction.atomic()``.
 
 Documentation and contributing
 ------------------------------
