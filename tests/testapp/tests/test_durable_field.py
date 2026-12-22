@@ -1040,6 +1040,54 @@ class DurableFieldTests(TransactionTestCase):
         self.assertEqual(p.state_version, 3)
         self.assertEqual(Invoice.objects.get().receipt, "verified")
 
+    def _renew_capture(self, key):
+        # Only the version changes. The second attempt also loses its reply.
+        fresh = Payment.objects.get(pk=self.payment.pk)
+        provider = Mock(side_effect=TimeoutError)
+        with self.assertRaises(TimeoutError):
+            fresh.capture.retry(key, provider)
+        provider.assert_called_once_with(key)
+        self.assertEqual(fresh.state_version, 2)
+
+    def _assert_renewed_capture(self, key):
+        row = Payment.objects.get(pk=self.payment.pk)
+        self.assertEqual(
+            (row.state, row.state_version, row.state_key, row.state_transition),
+            ("pending", 2, key, "capture"),
+        )
+        self.assertEqual(row.receipt, "")
+        self.assertFalse(Invoice.objects.exists())
+
+    def test_late_response_cannot_complete_a_renewed_capture(self):
+        def delayed(key):
+            self._renew_capture(key)
+            return "late"
+
+        with self.assertRaises(ConcurrentTransition):
+            self.payment.capture(delayed)
+        self._assert_renewed_capture(self.payment.state_key)
+
+    def test_stale_retry_cannot_send_after_renewal(self):
+        with self.assertRaises(TimeoutError):
+            self.payment.capture(Mock(side_effect=TimeoutError))
+        key = self.payment.state_key
+        self._renew_capture(key)
+        provider = Mock(return_value="late")
+        with self.assertRaises(ConcurrentTransition):
+            self.payment.capture.retry(key, provider)
+        provider.assert_not_called()
+        self._assert_renewed_capture(key)
+
+    def test_stale_reconcile_cannot_complete_a_renewed_capture(self):
+        with self.assertRaises(TimeoutError):
+            self.payment.capture(Mock(side_effect=TimeoutError))
+        key = self.payment.state_key
+        self._renew_capture(key)
+        self.payment.receipt = "late"
+        with self.assertRaises(ConcurrentTransition):
+            self.payment.capture.reconcile(key)
+        self._assert_renewed_capture(key)
+
     def test_state_only_transition_ignores_all_business_fields(self):
         p = self.payment
         p.amount = 999
