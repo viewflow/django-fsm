@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from inspect import isawaitable
+from inspect import CORO_CREATED, getcoroutinestate, isawaitable, iscoroutine
 from threading import Lock, get_ident
 from typing import Any, Callable, Iterator, TYPE_CHECKING
 from uuid import uuid4
@@ -69,7 +69,7 @@ class Execution:
         self.owner = get_ident()
         self.task = _task()
         self.asynchronous = method.is_async
-        self.writer_thread: int | None = None
+        self.storage_thread: int | None = None
         self.writer: asyncio.Task[Any] | None = None
         self.loading = True
         self.value: Any
@@ -102,9 +102,10 @@ class Execution:
         wrapper.resolve_result(result)
 
 
-async def _settle_write(writer: asyncio.Task[None]) -> asyncio.CancelledError | None:
+async def _settle_write(
+    writer: asyncio.Future[None], cancelled: asyncio.CancelledError | None = None
+) -> asyncio.CancelledError | None:
     """Observe the write outcome even if the caller is cancelled repeatedly."""
-    cancelled = None
     # Cancelling wait() leaves its input tasks running. Retrieve the setter
     # result exactly once, including a conflict concurrent with cancellation.
     while not writer.done():
@@ -135,9 +136,9 @@ class Persistence:
         if execution is None:
             return None
         if execution.owner != get_ident():
-            # A synchronous database adapter can run guards and commit hooks
-            # on its writer thread. Never extend this access to its tasks.
-            if execution.writer_thread == get_ident() and _task() is None:
+            # A synchronous adapter can inspect state during routing and
+            # writes. Never extend this access to tasks on the storage thread.
+            if execution.storage_thread == get_ident() and _task() is None:
                 return execution
             raise RuntimeError("Another thread is executing this state")
         task = _task()
@@ -240,7 +241,13 @@ class Persistence:
             # Cancellation of the caller cannot tell us whether the write
             # committed. Keep ownership through repeated cancels and publish
             # a successful snapshot before propagating cancellation.
-            cancelled = await _settle_write(asyncio.create_task(save()))
+            try:
+                cancelled = await _settle_write(asyncio.create_task(save()))
+            except asyncio.CancelledError:
+                # Shutdown can cancel save() before it first awaits the setter.
+                if iscoroutine(result) and getcoroutinestate(result) == CORO_CREATED:
+                    result.close()
+                raise
         if cancelled is not None:
             execution.failed = True
             raise cancelled

@@ -81,6 +81,10 @@ class AsyncPayment(models.Model):
     async def close(self):
         pass
 
+    @state.transition(source="paid", target="archived")
+    def archive(self):
+        pass
+
     @delivery.transition(source="new", target="sent")
     async def send(self):
         pass
@@ -306,6 +310,48 @@ class DurableAsyncTests(TransactionTestCase):
                 await self.p.capture(charge)
         charge.assert_not_awaited()
 
+    async def test_router_can_inspect_state_on_database_thread(self):
+        observed = []
+
+        def route(model, instance=None, **hints):
+            if isinstance(instance, AsyncPayment):
+                observed.append(instance.state)
+            return "default"
+
+        with patch("django.db.router.db_for_write", side_effect=route):
+            await self.p.capture(AsyncMock(return_value="receipt"))
+        self.assertEqual(observed[0], "pending")
+        self.assertIn("paid", observed[1:])
+        self.assertEqual(self.p.state, "paid")
+
+    async def test_on_commit_can_start_the_next_transition(self):
+        for check in (False, True):
+            with self.subTest(check=check):
+                p = await AsyncPayment.objects.acreate()
+                seen = []
+
+                def hook(payment):
+                    def archive_if_ready():
+                        seen.append(
+                            (payment.state, payment.state_version, payment.state_key)
+                        )
+                        if payment.archive.can_proceed():
+                            payment.archive()
+
+                    transaction.on_commit(
+                        archive_if_ready if check else payment.archive
+                    )
+
+                with patch.object(
+                    AsyncPayment.capture._descriptor, "commit_hook", hook
+                ):
+                    await p.capture(AsyncMock(return_value="receipt"))
+                if check:
+                    self.assertEqual(seen, [("paid", 2, None)])
+                self.assertEqual((p.state, p.state_version), ("archived", 3))
+                await p.arefresh_from_db()
+                self.assertEqual((p.state, p.state_version), ("archived", 3))
+
     def test_outer_atomic_rejected_on_the_database_thread(self):
         charge = AsyncMock()
 
@@ -327,8 +373,15 @@ class DurableAsyncTests(TransactionTestCase):
             AsyncPayment.capture._descriptor.commit(invalid)
 
     def test_cancellation_waits_for_commit_or_rollback(self):
-        for pause, receipt in ((1, "receipt"), (2, "receipt"), (2, "")):
-            with self.subTest(write=pause, receipt=receipt):
+        for pause, receipt, shutdown in (
+            (1, "receipt", False),
+            (2, "receipt", False),
+            (2, "", False),
+            (1, "receipt", True),
+            (2, "receipt", True),
+            (2, "", True),
+        ):
+            with self.subTest(write=pause, receipt=receipt, shutdown=shutdown):
                 payment = AsyncPayment.objects.create()
                 provider = AsyncMock(return_value=receipt)
                 release = Event()
@@ -350,13 +403,19 @@ class DurableAsyncTests(TransactionTestCase):
                 async def cancel():
                     nonlocal loop
                     loop = asyncio.get_running_loop()
+                    existing = asyncio.all_tasks()
                     task = asyncio.create_task(payment.capture(provider))
                     try:
                         await asyncio.wait_for(entered.wait(), 5)
+                        # asyncio.run() cancels the storage task too at shutdown.
+                        targets = asyncio.all_tasks() - existing if shutdown else {task}
+                        if shutdown:
+                            self.assertGreaterEqual(len(targets), 2)
                         for _ in range(2):
-                            task.cancel()
+                            for target in targets:
+                                target.cancel()
                             await asyncio.sleep(0)
-                            self.assertFalse(task.done())
+                        self.assertFalse(task.done())
                         self.assertEqual(payment.state_version, pause - 1)
                         with self.assertRaisesRegex(RuntimeError, "Another task"):
                             _ = payment.state

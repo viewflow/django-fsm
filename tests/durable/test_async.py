@@ -1,6 +1,7 @@
 """Drive durable transitions to specific await points without timing races."""
 
 import asyncio
+import inspect
 import unittest
 from functools import wraps
 
@@ -339,6 +340,8 @@ class AsyncDurableTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(store.writes), version)
                 self.assertEqual(store.calls, [key] * calls)
                 self.assertEqual(store.effects, set(store.calls))
+                if phase.startswith("completion"):
+                    self.assertNotIn("notify", p.events)
                 p.pause = None
                 self.assertEqual(await Payment.state.aget(p), expected.value)
                 worker = Payment(store)
@@ -519,6 +522,37 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(fsm.TransitionNotAllowed, "cannot claim"):
             await flow.run.areconcile(claim.key, via=flow.fail)
         self.assertEqual(flow.record, claim)
+
+    async def test_shutdown_before_setter_starts_closes_its_coroutine(self):
+        setters = []
+        existing = asyncio.all_tasks()
+
+        def shutdown():
+            for task in asyncio.all_tasks() - existing:
+                task.cancel()
+
+        class Flow:
+            state = fsm.State(str, default="new", durable=True)
+
+            @state.setter()
+            def save(self, previous, current, transition):
+                async def write():
+                    raise AssertionError("setter started after cancellation")
+
+                setters.append(write())
+                asyncio.get_running_loop().call_soon(shutdown)
+                return setters[-1]
+
+            @state.transition(source="new", target="done")
+            async def run(self):
+                await self.run.akey()
+                raise AssertionError("unexpected dispatch")
+
+        flow = Flow()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.create_task(flow.run())
+        self.assertEqual(inspect.getcoroutinestate(setters[0]), inspect.CORO_CLOSED)
+        self.assertEqual(flow.state, "new")
 
     async def test_cancelled_write_publishes_without_getter(self):
         entered, resume = asyncio.Event(), asyncio.Event()

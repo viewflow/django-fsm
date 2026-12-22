@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import warnings
+from concurrent.futures import Future
 from contextlib import contextmanager
 from copy import deepcopy
 from functools import partial, partialmethod, wraps
@@ -66,6 +67,7 @@ from .persistence import (
     ConcurrentTransition as ConcurrentTransition,
     Execution,
     StateData,
+    _settle_write,
 )
 from .this_object import ThisObject, this
 from .typing import Condition, Permission
@@ -347,16 +349,20 @@ class _DurableFieldBase(TransitionBoundMethod):
             )
 
     class Wrapper(TransitionBoundMethod.Wrapper):
+        @property
+        def execution(self) -> Execution:
+            assert isinstance(self.parent, _DurableFieldBase)
+            execution = self.parent._execution()
+            assert execution is not None
+            return execution
+
         def lookup(self):
             obj = self.parent._instance
             assert isinstance(obj, models.Model)
             # The original method determines the execution mode, even when
             # an async reconciliation uses a synchronous local alternative.
-            assert isinstance(self.parent, _DurableFieldBase)
-            execution = self.parent._execution()
-            assert execution is not None
             self.using = (
-                obj._state.db if execution.asynchronous else _write_database(obj)
+                obj._state.db if self.execution.asynchronous else _write_database(obj)
             )
             self.pk = obj.pk
             super().lookup()
@@ -368,7 +374,9 @@ class _DurableFieldBase(TransitionBoundMethod):
         async def aprepare(self) -> None:
             # Validate the transaction on the same connection as the writes,
             # before admitting an async body or a local recovery via method.
-            await sync_to_async(_write_database)(self.parent._instance)
+            await _on_database_thread(
+                self.execution, _write_database, self.parent._instance
+            )
             await super().aprepare()
 
 
@@ -978,17 +986,41 @@ def _write_database(obj):
 def _store_state(field, obj, previous, current, transition):
     execution = field._state._persistence.current(obj)
     if execution.asynchronous:
-        return sync_to_async(_store_in_thread)(field, obj, previous, current, execution)
+        return _on_database_thread(
+            execution, _commit_state, field, obj, previous, current, execution
+        )
     return _commit_state(field, obj, previous, current, execution)
 
 
-def _store_in_thread(field, obj, previous, current, execution):
-    # The event-loop task keeps ownership until this transaction settles.
-    execution.writer_thread = get_ident()
+async def _on_database_thread(
+    execution: Execution, operation: Callable[..., Any], *args: Any
+) -> None:
+    # Loop shutdown can cancel both the caller and the setter task. Cancelling
+    # sync_to_async does not stop a transaction already running in its thread.
+    finished: Future[None] = Future()
+
+    def run() -> None:
+        if not finished.set_running_or_notify_cancel():
+            return
+        execution.storage_thread = get_ident()
+        try:
+            operation(*args)
+        except BaseException as error:
+            finished.set_exception(error)
+        else:
+            finished.set_result(None)
+        finally:
+            execution.storage_thread = None
+
     try:
-        _commit_state(field, obj, previous, current, execution)
-    finally:
-        execution.writer_thread = None
+        await sync_to_async(run)()
+    except asyncio.CancelledError as cancelled:
+        # Either prevent a queued call from starting, or join the actual
+        # database work before releasing the instance to another transition.
+        if not finished.cancel():
+            await _settle_write(asyncio.wrap_future(finished), cancelled)
+        raise
+    finished.result()
 
 
 def _commit_state(field, obj, previous, current, execution):
@@ -1041,9 +1073,9 @@ def _commit_state(field, obj, previous, current, execution):
         obj.__dict__.update(_columns(field.attname, current))
         if isinstance(obj, ConcurrentTransitionMixin):
             obj._update_initial_state((field.attname,))
-        # Sync callbacks can start the next transition after completion.
-        # An async caller still owns the instance until its writer returns.
-        if current.key is None and not execution.asynchronous:
+        # Publish and release before application on_commit callbacks so they
+        # can start the next transition. A claim still has a running body.
+        if current.key is None:
             persistence.release(obj, execution)
 
     with transaction.atomic(using=using, durable=True):

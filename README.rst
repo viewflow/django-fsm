@@ -307,12 +307,21 @@ version. Keep the method name so a worker can recover an existing claim.
 
 The first ``await self.charge.akey()`` commits the claim. The provider runs
 outside the database transaction. A second transaction saves the receipt
-and the paid state together. No extra ``asave()`` is needed. Keep SQL guard
-factories and ``@charge.commit`` hooks synchronous. The hook runs in the
-completion transaction and can use the synchronous Django ORM.
+and the paid state together. Declare result fields in ``results``. A full
+``await self.asave()`` inside the transition raises ``RuntimeError`` because
+it reads the active field from another thread. The same applies to reading
+``self.state`` inside an application call to ``sync_to_async()``. Read the
+value in the owning task and pass it to the synchronous function.
 
-Give each task its own model instance. If a task is cancelled during a
-write, django-fsm waits for the transaction to finish. Reload the row
+Keep SQL guard factories and ``@charge.commit`` hooks synchronous. The hook
+runs in the completion transaction and can use the synchronous Django ORM.
+A synchronous ``transaction.on_commit()`` callback can start the next
+transition once the new state is committed. For an async next step, await
+the first transition and then await the next one in the worker.
+
+Give each task its own model instance. If cancellation interrupts a database
+write, django-fsm waits for the transaction to commit or roll back, including
+when ``asyncio.run()`` cancels pending tasks at shutdown. Reload the row
 before deciding how to recover. For the decisions in `Recovering after a
 crash`_, use ``await payment.charge.areconcile(key)`` for confirmed success,
 ``await payment.charge.areconcile(key, via=payment.fail)`` for a confirmed
@@ -323,7 +332,7 @@ Finding work
 
 A worker can periodically scan the write database for pending payments
 without an active key. If two workers pick the same payment, only one
-can claim that version.
+can claim that version. This worker uses the synchronous ``charge()`` method.
 
 .. code-block:: python
 
@@ -337,6 +346,18 @@ can claim that version.
                 payment.charge()
             except ConcurrentTransition:
                 continue  # Discard this stale instance.
+
+For the async version of ``charge()``, pass the client and await each call.
+
+.. code-block:: python
+
+    async def charge_pending(client):
+        ready = Payment.state.ready(Payment.Status.PENDING)
+        async for payment in Payment.objects.filter(ready).aiterator():
+            try:
+                await payment.charge(client)
+            except ConcurrentTransition:
+                continue
 
 Recovering after a crash
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -483,12 +504,17 @@ With an async getter, read the stored state with
 reads the live target without I/O. Use ``await acan_proceed(webhook.send)``
 and ``await ahas_transition_perm(webhook.send, user)`` for async checks.
 
-Cancellation before the claim leaves the record unchanged. Once a setter
-starts, the caller waits for it to finish even on cancellation. Give storage
-operations their own timeouts. A cancelled claim can leave a key with no
-request sent. A cancelled completion can leave a committed result. Reload
-before deciding how to recover. Failure or cancellation in a success hook
-leaves the result committed.
+Cancellation before the claim leaves the record unchanged. If the caller
+is cancelled, it waits for a running setter to finish. At event loop shutdown
+the setter itself can also be cancelled. A custom adapter that delegates
+work to a thread must handle that cancellation and wait for its write to
+settle. Give storage operations their own timeouts.
+
+A cancelled claim can leave a key with no request sent. If cancellation
+arrives during completion, the result can commit while ``on_success`` is
+skipped. Skipped hooks are never replayed. Failure or cancellation in a
+success hook leaves the result committed. Reload before deciding how to
+recover.
 
 Run ``python -S -m tests.durable.async_webhook`` to see a
 `second worker recover a lost acknowledgement <tests/durable/async_webhook.py>`_.
