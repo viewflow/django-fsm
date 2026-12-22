@@ -272,6 +272,49 @@ class AsyncDurableTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.calls, [key, key, key])
         self.assertEqual(self.store.effects, {key})
 
+    def test_asyncio_run_cannot_read_live_state_in_a_sync_transition(self):
+        class BridgedPayment(SyncPayment):
+            @SyncPayment.state.transition(source="pending", target="paid")
+            def send(self):
+                async def provider(key):
+                    self.store.calls.append(key)
+                    return self.state
+
+                asyncio.run(provider(self.send.key))
+
+        p = BridgedPayment(self.store)
+        with self.assertRaisesRegex(RuntimeError, "Another task"):
+            p.send()
+        (key,) = self.store.calls
+        self.assertEqual(self.store.record, fsm.StateData("pending", 1, key, "send"))
+        p.send.reconcile(key)
+        self.assertEqual(self.store.record, fsm.StateData("paid", 2))
+
+    async def test_timeout_during_claim_keeps_key_for_retry(self):
+        class TimedPayment(Payment):
+            @Payment.state.transition(source="pending", target="paid")
+            async def send(self):
+                async with asyncio.timeout(5) as self.deadline:
+                    key = await self.send.akey()
+                    self.store.calls.append(key)
+
+        p = TimedPayment(self.store, "claim")
+        task = asyncio.create_task(p.send())
+        await asyncio.wait_for(p.paused.wait(), 2)
+        # Expire the caller's timeout while the setter owns the write.
+        p.deadline.reschedule(0)
+        p.resume.set()
+        with self.assertRaises(TimeoutError):
+            await task
+        key = self.store.record.key
+        self.assertTrue(key)
+        self.assertEqual(self.store.record, fsm.StateData("pending", 1, key, "send"))
+        self.assertEqual(self.store.calls, [])
+
+        await asyncio.wait_for(p.send.aretry(key), 5)
+        self.assertEqual(self.store.calls, [key])
+        self.assertEqual(self.store.record, fsm.StateData("paid", 3))
+
     async def test_same_instance_excludes_other_tasks(self):
         for phase in ("read", "body", "claim", "accepted", "completion"):
             with self.subTest(phase=phase):
@@ -417,6 +460,42 @@ class AsyncDurableTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_async_wrapper_can_consume_a_generator(self):
+        def collect(func):
+            @wraps(func)
+            async def wrapper(self):
+                return list(func(self))
+
+            return wrapper
+
+        class Flow(SyncPayment):
+            @SyncPayment.state.transition(source="pending", target="paid")
+            @collect
+            def finish(self):
+                yield self.state
+
+        flow = Flow(Store())
+        self.assertEqual(await flow.finish(), ["paid"])
+        self.assertEqual(flow.store.record, fsm.StateData("paid", 1))
+
+    def test_generator_wrapping_a_plain_hook_is_rejected_at_registration(self):
+        def notify(self, *args):
+            pass
+
+        @wraps(notify)
+        def generator(self, *args):
+            yield notify(self, *args)
+
+        @wraps(notify)
+        async def async_generator(self, *args):
+            yield notify(self, *args)
+
+        for hook in (generator, async_generator):
+            with self.subTest(hook=hook):
+                state = fsm.State(str, durable=True)
+                with self.assertRaisesRegex(TypeError, "generator"):
+                    state.on_success()(hook)
+
     async def test_async_getter_hint_names_the_state(self):
         class Webhook:
             status = fsm.State(str, durable=True)

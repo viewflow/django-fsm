@@ -65,21 +65,29 @@ async def _await_if_needed(value: Any) -> Any:
     return await value if inspect.isawaitable(value) else value
 
 
+def _is_generator_function(func: Any) -> bool:
+    return inspect.isasyncgenfunction(func) or inspect.isgeneratorfunction(func)
+
+
+def _unwrap_callback(func: Any) -> Any:
+    # Follow transparent decorators. A coroutine or generator wrapper
+    # determines what calling it returns, even if it wraps a different kind.
+    if not hasattr(func, "__wrapped__"):
+        return func
+    return inspect.unwrap(
+        func,
+        stop=lambda f: inspect.iscoroutinefunction(f) or _is_generator_function(f),
+    )
+
+
 def _is_async(func: Any) -> bool:
-    # Classify transparent decorators without bypassing them at call time.
-    if hasattr(func, "__wrapped__"):
-        func = inspect.unwrap(func, stop=inspect.iscoroutinefunction)
-    return inspect.iscoroutinefunction(func)
+    return inspect.iscoroutinefunction(_unwrap_callback(func))
 
 
 def _is_async_or_generator(func: Any) -> bool:
     """A call that returns before running the body: awaitable or generator."""
-    return _is_async(func) or _is_generator(func)
-
-
-def _is_generator(func: Any) -> bool:
-    func = inspect.unwrap(func)
-    return inspect.isasyncgenfunction(func) or inspect.isgeneratorfunction(func)
+    func = _unwrap_callback(func)
+    return inspect.iscoroutinefunction(func) or _is_generator_function(func)
 
 
 def _reject_generator(value: Any) -> Any:
@@ -447,7 +455,9 @@ class TransitionBoundMethod:
                 )
 
         async def aprepare(self) -> None:
-            self.check(await self.transition.aget_unmet_condition(self.parent._instance))
+            self.check(
+                await self.transition.aget_unmet_condition(self.parent._instance)
+            )
             await self.aresolve_target()
 
         async def aresolve_target(self) -> None:
@@ -975,7 +985,7 @@ class State(Generic[_Decorator]):
         execution.value = value
 
     def _check_callback(self, func: Any, role: str) -> None:
-        if self._persistence and _is_generator(func):
+        if self._persistence and _is_generator_function(_unwrap_callback(func)):
             raise TypeError(f"A durable {role} cannot be a generator")
 
     def _check_transition_hooks(self, conditions: Any, target: Any) -> None:

@@ -289,26 +289,42 @@ and verify the original request with the bank. Never retry with a new amount.
 Async payment providers
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-For an async client, replace the ``charge`` method in ``Payment`` with this
-version. Keep the method name so a worker can recover an existing claim.
+For an async client, import ``asyncio`` and replace the ``charge`` method in
+``Payment`` with this version. Keep the method name so a worker can recover
+an existing claim.
 
 .. code-block:: python
 
     @state.transition(source=Status.PENDING, target=Status.PAID,
                       inputs=["amount"], results=["receipt"])
     async def charge(self, client):
-        key = await self.charge.akey()
-        self.receipt = await client.charge(self.amount, key=key)
+        async with asyncio.timeout(5):
+            key = await self.charge.akey()
+            self.receipt = await client.charge(self.amount, key=key)
+
+Load the payment from the write database, even when a router normally
+sends reads to a replica.
 
 .. code-block:: python
 
-    payment = await Payment.objects.aget(pk=payment_id)
+    from django.db import router
+
+    payments = Payment.objects.using(router.db_for_write(Payment))
+    payment = await payments.aget(pk=payment_id)
     await payment.charge(client)
 
 The first ``await self.charge.akey()`` commits the claim. The provider runs
 outside the database transaction. A second transaction saves the receipt
-and the paid state together. Declare result fields in ``results``. A full
-``await self.asave()`` inside the transition raises ``RuntimeError`` because
+and the paid state together. Declare result fields in ``results``.
+
+Keep ``akey()`` and reads of ``self.state`` in the task running the transition.
+On Python 3.11, ``asyncio.wait_for(self.charge.akey(), 5)`` creates a separate
+task and raises ``RuntimeError``. Use ``asyncio.timeout()`` inside the transition
+as above, or wrap the entire transition in ``asyncio.wait_for()``. If a
+synchronous transition calls ``asyncio.run()``, read any required state or
+key first and pass those values to the coroutine.
+
+A full ``await self.asave()`` inside the transition raises ``RuntimeError`` because
 it reads the active field from another thread. The same applies to reading
 ``self.state`` inside an application call to ``sync_to_async()``. Read the
 value in the owning task and pass it to the synchronous function.
@@ -321,9 +337,14 @@ the first transition and then await the next one in the worker.
 
 Give each task its own model instance. If cancellation interrupts a database
 write, django-fsm waits for the transaction to commit or roll back, including
-when ``asyncio.run()`` cancels pending tasks at shutdown. Reload the row
-before deciding how to recover. For the decisions in `Recovering after a
-crash`_, use ``await payment.charge.areconcile(key)`` for confirmed success,
+when ``asyncio.run()`` cancels pending tasks at shutdown. This wait can exceed
+the asyncio timeout. On PostgreSQL, set ``lock_timeout`` and ``statement_timeout``
+on the worker's database connection to limit lock waits and query duration.
+
+A timeout can leave a committed key even if the provider never received
+the request. Reload the row from the write database before deciding how to
+recover. For the decisions in `Recovering after a crash`_, use
+``await payment.charge.areconcile(key)`` for confirmed success,
 ``await payment.charge.areconcile(key, via=payment.fail)`` for a confirmed
 decline, or ``await payment.charge.aretry(key, client)`` for a safe retry.
 
@@ -336,12 +357,14 @@ can claim that version. This worker uses the synchronous ``charge()`` method.
 
 .. code-block:: python
 
+    from django.db import router
     from django_fsm import ConcurrentTransition
     from .models import Payment
 
     def charge_pending() -> None:
+        payments = Payment.objects.using(router.db_for_write(Payment))
         ready = Payment.state.ready(Payment.Status.PENDING)
-        for payment in Payment.objects.filter(ready).iterator():
+        for payment in payments.filter(ready).iterator():
             try:
                 payment.charge()
             except ConcurrentTransition:
@@ -352,8 +375,9 @@ For the async version of ``charge()``, pass the client and await each call.
 .. code-block:: python
 
     async def charge_pending(client):
+        payments = Payment.objects.using(router.db_for_write(Payment))
         ready = Payment.state.ready(Payment.Status.PENDING)
-        async for payment in Payment.objects.filter(ready).aiterator():
+        async for payment in payments.filter(ready).aiterator():
             try:
                 await payment.charge(client)
             except ConcurrentTransition:
@@ -362,17 +386,19 @@ For the async version of ``charge()``, pass the client and await each call.
 Recovering after a crash
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-Look for unfinished requests with ``Payment.objects.filter(state_key__isnull=False)``.
-Once the original worker has stopped, have one recovery worker reload the
-payment. If the bank confirms the charge, use the receipt it returns.
+Look for unfinished requests on the write database. Once the original
+worker has stopped, have one recovery worker reload the payment. If the
+bank confirms the charge, use the receipt it returns.
 
 .. code-block:: python
 
+    from django.db import router
     from .services import lookup_charge
 
-    payment = Payment.objects.get(
-        pk=payment_id, state_transition="charge", state_key__isnull=False,
+    unfinished = Payment.objects.using(router.db_for_write(Payment)).filter(
+        state_transition="charge", state_key__isnull=False,
     )
+    payment = unfinished.get(pk=payment_id)
     key = payment.state_key
     assert key is not None
     receipt = lookup_charge(key, amount=payment.amount)
@@ -468,7 +494,8 @@ Async transitions with custom storage
 
 For an async provider, declare an ``async def`` transition on a standalone
 ``State``. The call starts when you await it. Await ``akey()`` in the task
-running the transition before sending the request.
+running the transition before sending the request. The same rules for
+tasks and timeouts apply as in `Async payment providers`_.
 
 .. code-block:: python
 
