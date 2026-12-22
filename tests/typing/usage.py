@@ -157,6 +157,10 @@ class DurablePayment(models.Model):
     def cancel(self, *, reason: str = "") -> bool:
         return bool(reason)
 
+    @transition(field=state, source=Stage.DONE, target=Stage.NEW)
+    def refund(self, amount: int) -> Any:
+        return self.refund.key
+
     @charge.commit
     def verify_receipt(self) -> None:
         if not self.receipt:
@@ -225,6 +229,10 @@ def django_signatures(
     assert_type(payment.verify_receipt(), None)
     assert_type(job.advance(1), int)
     assert_type(payment.charge.key, str)
+    assert_type(payment.refund.key, str)
+    assert_type(payment.refund.retry("k", 1), Any)
+    payment.refund("wrong")  # type: ignore[arg-type]
+    payment.refund.retry("k", "wrong")  # type: ignore[arg-type]
     job.start("wrong")  # type: ignore[arg-type]
     job.finish(1)  # type: ignore[call-arg]
     job.advance("wrong")  # type: ignore[arg-type]

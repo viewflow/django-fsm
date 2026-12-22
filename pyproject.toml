@@ -19,6 +19,7 @@ files = [
     "django_fsm/utils.py",
     "django_fsm/signals.py",
     "tests/typing",
+    "tests/durable/async_webhook.py",
     "tests/durable/durable_payment.py",
     "tests/durable/payment_*.py",
     "tests/example_support.py",
@@ -38,8 +39,9 @@ ignore_missing_imports = true
 module = [
     "tests.*.demo", "tests.*.models", "tests.*.services", "tests.*.tasks",
     "tests.celery_worker.worker", "tests.checkout.admin",
-    "tests.durable.durable_payment", "tests.durable.payment_flow",
-    "tests.durable.payment_recovery", "tests.example_support", "tests.worker_support",
+    "tests.durable.async_webhook", "tests.durable.durable_payment",
+    "tests.durable.payment_flow", "tests.durable.payment_recovery",
+    "tests.example_support", "tests.worker_support",
 ]
 disallow_untyped_defs = true
 
@@ -56,6 +58,7 @@ include = [
     "django_fsm/utils.py",
     "django_fsm/signals.py",
     "tests/typing",
+    "tests/durable/async_webhook.py",
     "tests/durable/durable_payment.py",
     "tests/durable/payment_*.py",
     "tests/example_support.py",

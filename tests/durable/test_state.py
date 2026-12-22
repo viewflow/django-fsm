@@ -93,18 +93,31 @@ class DurableStateTests(unittest.TestCase):
         self.assertIsNone(p.record.key)
         self.assertEqual(len(p.saved), 2)
 
-    def test_async_transition_rejected_at_declaration(self):
-        state = fsm.State(JobStatus, default=JobStatus.IDLE, durable=True)
+    def test_async_durable_override_is_lazy(self):
+        class Job:
+            state = fsm.State(JobStatus, default=JobStatus.IDLE, durable=True)
 
-        async def charge(self):
-            pass
+            @state.setter()
+            async def save(self, previous, current, transition):
+                self.record = current
 
-        with self.assertRaises(TypeError):
-            state.transition(source=JobStatus.IDLE, target=JobStatus.DONE)(charge)
-        with self.assertRaises(TypeError):
-            state.super()(charge)
-        with self.assertRaises(TypeError):
-            state.setter()(charge)
+            @state.transition(source=JobStatus.IDLE, target=JobStatus.DONE)
+            async def run(self):
+                return await self.run.akey()
+
+        class Child(Job):
+            @Job.state.super()
+            async def run(self):
+                return await super().run.original()
+
+        job = Child()
+        call = job.run()
+        self.assertTrue(job.run.is_async)
+        self.assertTrue(job.run.is_durable)
+        self.assertFalse(hasattr(job, "record"))
+        self.assertTrue(asyncio.run(call))
+        self.assertEqual(job.record, fsm.StateData(JobStatus.DONE, 2))
+        self.assertEqual(job.state, JobStatus.DONE)
 
     def test_missing_setter_rejected_before_body(self):
         class Missing:
@@ -364,8 +377,8 @@ class SetterSignatureTests(unittest.TestCase):
         self.assertIs(state.setter()(save), save)
 
 
-class SynchronousDeclarationTests(unittest.TestCase):
-    """A durable State rejects any hook that would return before running."""
+class DurableDeclarationTests(unittest.TestCase):
+    """Durable callbacks must finish before the operation can proceed."""
 
     def state(self, durable=True):
         return fsm.State(PaymentStatus, default=PaymentStatus.PENDING, durable=durable)
@@ -379,19 +392,31 @@ class SynchronousDeclarationTests(unittest.TestCase):
 
         for func in (charge, acharge):
             with self.subTest(func=func):
-                with self.assertRaisesRegex(TypeError, "synchronous transition"):
+                with self.assertRaisesRegex(TypeError, "generator"):
                     self.state().transition(source="pending", target="paid")(func)
-                with self.assertRaisesRegex(TypeError, "synchronous transition"):
+                with self.assertRaisesRegex(TypeError, "generator"):
                     self.state().super()(func)
 
-    def test_async_hooks_are_rejected(self):
+    def test_sync_transition_rejects_async_storage_and_hooks_before_body(self):
         async def hook(self, *args, **kwargs):
             pass
 
         for name in ("getter", "setter", "on_success"):
             with self.subTest(hook=name):
-                with self.assertRaisesRegex(TypeError, "StateData requires a synchronous"):
-                    getattr(self.state(), name)()(hook)
+                class Job:
+                    state = self.state()
+
+                    @state.setter()
+                    def save(self, previous, current, transition):
+                        raise AssertionError("unexpected write")
+
+                    @state.transition(source="pending", target="paid")
+                    def run(self):
+                        raise AssertionError("unexpected body")
+
+                getattr(Job.state, name)()(hook)
+                with self.assertRaisesRegex(TypeError, "async transition"):
+                    Job().run()
 
     def test_generator_hooks_are_rejected(self):
         def hook(self, *args, **kwargs):
@@ -399,11 +424,11 @@ class SynchronousDeclarationTests(unittest.TestCase):
 
         for name in ("getter", "setter", "on_success"):
             with self.subTest(hook=name):
-                with self.assertRaisesRegex(TypeError, "StateData requires a synchronous"):
+                with self.assertRaisesRegex(TypeError, "generator"):
                     getattr(self.state(), name)()(hook)
-        with self.assertRaisesRegex(TypeError, "synchronous condition"):
+        with self.assertRaisesRegex(TypeError, "generator"):
             self.state().transition(source="pending", target="paid", conditions=[hook])
-        with self.assertRaisesRegex(TypeError, "synchronous target resolver"):
+        with self.assertRaisesRegex(TypeError, "generator"):
             self.state().transition(
                 source="pending", target=fsm.State.GET_STATE(hook, states=["paid"])
             )
@@ -458,20 +483,33 @@ class SynchronousDeclarationTests(unittest.TestCase):
                 self.assertFalse(flow.go.can_proceed())
                 self.assertFalse(flow.go.can_proceed())
 
-    def test_async_conditions_and_resolvers_are_rejected(self):
+    def test_sync_calls_reject_async_conditions_and_resolvers(self):
         async def check(self):
             return True
 
         async def pick(self):
             return PaymentStatus.PAID
 
-        state = self.state()
+        class Payment:
+            state = self.state()
+
+            @state.setter()
+            def save(self, previous, current, transition):
+                raise AssertionError("unexpected write")
+
+            @state.transition(source="pending", target="paid", conditions=[check])
+            def charge(self):
+                raise AssertionError("unexpected body")
+
+            @state.transition(source="pending", target=fsm.State.GET_STATE(pick))
+            def choose(self):
+                raise AssertionError("unexpected body")
+
+        p = Payment()
         with self.assertRaisesRegex(TypeError, "synchronous condition"):
-            state.transition(source="pending", target="paid", conditions=[check])
-        with self.assertRaisesRegex(TypeError, "synchronous target resolver"):
-            state.transition(
-                source="pending", target=fsm.State.GET_STATE(pick, states=["paid"])
-            )
+            p.charge()
+        with self.assertRaisesRegex(TypeError, "synchronous resolver"):
+            p.choose()
 
     def test_async_permission_is_still_allowed(self):
         async def allowed(instance, user):
@@ -523,9 +561,9 @@ class AuditFindingsTests(unittest.TestCase):
             yield
 
         state = fsm.State(PaymentStatus, default=PaymentStatus.PENDING, durable=True)
-        with self.assertRaisesRegex(TypeError, "synchronous transition"):
+        with self.assertRaisesRegex(TypeError, "generator"):
             state.transition(source="pending", target="paid")(charge)
-        with self.assertRaisesRegex(TypeError, "synchronous setter"):
+        with self.assertRaisesRegex(TypeError, "generator"):
             state.setter()(charge)
 
     def test_generator_result_is_refused_before_completion(self):

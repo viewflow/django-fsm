@@ -4,6 +4,12 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+- Support async transitions on ``State(durable=True)`` and
+  ``FSMField(durable=True)`` (#322).
+  Await ``akey()`` before external I/O and use ``aretry()`` or ``areconcile()``
+  to recover the same record. For a standalone ``State`` with an async getter,
+  use ``await Webhook.state.aget(webhook)``. Django guard factories and commit
+  hooks stay synchronous.
 - Allow durable field guards to return ``~Exists(...)`` to check for the
   absence of matching rows.
 - Drop Python 3.10 support. Python 3.11 is now the minimum version.

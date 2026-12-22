@@ -13,9 +13,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import warnings
+from concurrent.futures import Future
 from contextlib import contextmanager
 from copy import deepcopy
 from functools import partial, partialmethod, wraps
+from threading import get_ident
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -43,7 +45,9 @@ from django.utils.translation import gettext_lazy as _
 
 from .base import (
     DEFAULT,
+    _AsyncDurableMethod,
     _DurableMethod,
+    _is_async,
     _is_async_or_generator,
     _require_sync,
     State,
@@ -63,6 +67,7 @@ from .persistence import (
     ConcurrentTransition as ConcurrentTransition,
     Execution,
     StateData,
+    _settle_write,
 )
 from .this_object import ThisObject, this
 from .typing import Condition, Permission
@@ -318,7 +323,10 @@ class _FSMTransitionBoundMethod(TransitionBoundMethod):
             post_transition.send(**self.success_signal())
 
 
-class _DurableFieldMethod(_DurableMethod):
+class _DurableFieldBase(TransitionBoundMethod):
+    async def _acurrent_transition(self) -> Optional[Transition]:
+        return self._current_transition()
+
     def _execution(self) -> Execution | None:
         persistence = self._state._persistence
         assert persistence is not None
@@ -333,25 +341,55 @@ class _DurableFieldMethod(_DurableMethod):
             return None
         return super()._current_transition()
 
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    def _check_outer(self) -> None:
         # One conditional update can apply only one transition's guards and hook.
         if self._execution() is not None:
             raise TransitionNotAllowed(
                 "Cannot nest transitions on the same durable FSMField"
             )
-        return super().__call__(*args, **kwargs)
 
     class Wrapper(TransitionBoundMethod.Wrapper):
+        @property
+        def execution(self) -> Execution:
+            assert isinstance(self.parent, _DurableFieldBase)
+            execution = self.parent._execution()
+            assert execution is not None
+            return execution
+
         def lookup(self):
             obj = self.parent._instance
             assert isinstance(obj, models.Model)
-            self.using = _write_database(obj)
+            # The original method determines the execution mode, even when
+            # an async reconciliation uses a synchronous local alternative.
+            self.using = (
+                obj._state.db if self.execution.asynchronous else _write_database(obj)
+            )
             self.pk = obj.pk
             super().lookup()
             inputs, self.results = _field_selection(type(obj), self.transition)
             # Freeze only the declared inputs for this attempt, before conditions
             # or the transition body can change a mutable value in place.
             self.inputs = {name: deepcopy(_column_value(obj, name)) for name in inputs}
+
+        async def aprepare(self) -> None:
+            # Validate the transaction on the same connection as the writes,
+            # before admitting an async body or a local recovery via method.
+            await _on_database_thread(
+                self.execution, _write_database, self.parent._instance
+            )
+            await super().aprepare()
+
+
+class _DurableFieldMethod(_DurableFieldBase, _DurableMethod):
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self._check_outer()
+        return super().__call__(*args, **kwargs)
+
+
+class _AsyncDurableFieldMethod(_DurableFieldBase, _AsyncDurableMethod):
+    async def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self._check_outer()
+        return await super().__call__(*args, **kwargs)
 
 
 class _FSMTransitionDescriptor(TransitionDescriptor):
@@ -380,14 +418,19 @@ class _FSMTransitionDescriptor(TransitionDescriptor):
         if instance is None:
             return TransitionMethod(field._state, self._func, self, owner)
         if field.durable:
-            field._state._check_sync(self._func, "transition")
+            field._state._check_callback(self._func, "transition")
             for rule in self.get_transitions():
                 field._state._check_transition_hooks(rule.conditions, rule.target)
                 if rule.on_error is not None:
                     raise TypeError(
                         "Use reconcile(via=...) instead of on_error with durable transitions"
                     )
-            return _DurableFieldMethod(field._state, self._func, self, instance)
+            method = (
+                _AsyncDurableFieldMethod
+                if _is_async(self._func)
+                else _DurableFieldMethod
+            )
+            return method(field._state, self._func, self, instance)
         if self.commit_hook or any(
             isinstance(rule, _FSMTransition)
             and (rule.inputs or rule.results or rule.guards)
@@ -941,10 +984,49 @@ def _write_database(obj):
 
 
 def _store_state(field, obj, previous, current, transition):
+    execution = field._state._persistence.current(obj)
+    if execution.asynchronous:
+        return _on_database_thread(
+            execution, _commit_state, field, obj, previous, current, execution
+        )
+    return _commit_state(field, obj, previous, current, execution)
+
+
+async def _on_database_thread(
+    execution: Execution, operation: Callable[..., Any], *args: Any
+) -> None:
+    # Loop shutdown can cancel both the caller and the setter task. Cancelling
+    # sync_to_async does not stop a transaction already running in its thread.
+    finished: Future[None] = Future()
+
+    def run() -> None:
+        if not finished.set_running_or_notify_cancel():
+            return
+        execution.storage_thread = get_ident()
+        try:
+            operation(*args)
+        except BaseException as error:
+            finished.set_exception(error)
+        else:
+            finished.set_result(None)
+        finally:
+            execution.storage_thread = None
+
+    try:
+        await sync_to_async(run)()
+    except asyncio.CancelledError as cancelled:
+        # Either prevent a queued call from starting, or join the actual
+        # database work before releasing the instance to another transition.
+        if not finished.cancel():
+            await _settle_write(asyncio.wrap_future(finished), cancelled)
+        raise
+    finished.result()
+
+
+def _commit_state(field, obj, previous, current, execution):
     using = _write_database(obj)
     model = type(obj)
     persistence = field._state._persistence
-    execution = persistence.current(obj)
     wrapper = execution.wrapper
     if obj.pk != wrapper.pk or using != wrapper.using:
         raise ValueError("Cannot change rows during a durable transition")
@@ -991,8 +1073,8 @@ def _store_state(field, obj, previous, current, transition):
         obj.__dict__.update(_columns(field.attname, current))
         if isinstance(obj, ConcurrentTransitionMixin):
             obj._update_initial_state((field.attname,))
-        # Application callbacks can start the next transition after completion.
-        # A claim commits too, but its transition is still running.
+        # Publish and release before application on_commit callbacks so they
+        # can start the next transition. A claim still has a running body.
         if current.key is None:
             persistence.release(obj, execution)
 
