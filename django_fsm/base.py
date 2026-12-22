@@ -40,7 +40,7 @@ from .typing import (
 )
 
 if TYPE_CHECKING:
-    from . import _transitions
+    from . import transitions
 
 # A literal durable=True selects a decorator with recovery operations.
 _Decorator = TypeVar("_Decorator")
@@ -808,7 +808,7 @@ class State(Generic[_Decorator]):
 
     @overload
     def __init__(
-        self: State[_transitions.DurableDecorator],
+        self: State[transitions.DurableDecorator],
         states: Any,
         default: StateValue = None,
         *,
@@ -817,7 +817,7 @@ class State(Generic[_Decorator]):
 
     @overload
     def __init__(
-        self: State[_transitions.Decorator],
+        self: State[transitions.Decorator],
         states: Any,
         default: StateValue = None,
         *,
@@ -841,7 +841,7 @@ class State(Generic[_Decorator]):
     @overload
     def __get__(
         self, instance: None, owner: type
-    ) -> _transitions.ClassState[_Decorator]: ...
+    ) -> transitions.ClassState[_Decorator]: ...
 
     @overload
     def __get__(self, instance: object, owner: type | None = None) -> Any: ...

@@ -73,10 +73,10 @@ if TYPE_CHECKING:
     from django.db.models import Model as _ModelBase
     from typing_extensions import TypeVar as _TypeVar
 
-    from . import _transitions
+    from . import transitions
 
     # A string field name does not carry the field's durable flag.
-    _FieldMode = _TypeVar("_FieldMode", default=_transitions.FieldDecorator)
+    _FieldMode = _TypeVar("_FieldMode", default=transitions.FieldDecorator)
 
     class _FieldBase(models.Field, Generic[_Decorator]): ...
 
@@ -703,7 +703,7 @@ class FSMField(FSMFieldMixin[_Decorator], models.CharField):
 
     @overload
     def __init__(
-        self: FSMField[_transitions.DurableFieldDecorator],
+        self: FSMField[transitions.DurableFieldDecorator],
         *args: Any,
         durable: Literal[True],
         **kwargs: Any,
@@ -711,7 +711,7 @@ class FSMField(FSMFieldMixin[_Decorator], models.CharField):
 
     @overload
     def __init__(
-        self: FSMField[_transitions.FieldDecorator],
+        self: FSMField[transitions.FieldDecorator],
         *args: Any,
         durable: bool = False,
         **kwargs: Any,
@@ -722,13 +722,11 @@ class FSMField(FSMFieldMixin[_Decorator], models.CharField):
         super().__init__(*args, durable=durable, **kwargs)
 
 
-class FSMIntegerField(
-    FSMFieldMixin["_transitions.FieldDecorator"], models.IntegerField
-):
+class FSMIntegerField(FSMFieldMixin["transitions.FieldDecorator"], models.IntegerField):
     """An integer state column with the same transition API as FSMField."""
 
 
-class FSMKeyField(FSMFieldMixin["_transitions.FieldDecorator"], models.ForeignKey):
+class FSMKeyField(FSMFieldMixin["transitions.FieldDecorator"], models.ForeignKey):
     """A foreign key whose model attribute exposes the state key, not an object."""
 
     def contribute_to_class(self, cls, name, private_only=False, **kwargs):
