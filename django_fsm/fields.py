@@ -35,7 +35,7 @@ from django.contrib import messages
 from django.core.exceptions import ImproperlyConfigured, PermissionDenied
 from django.core.files import File
 from django.db import models, router, transaction
-from django.db.models.expressions import DatabaseDefault
+from django.db.models.expressions import DatabaseDefault, NegatedExpression
 from django.db.models.query_utils import DeferredAttribute
 from django.db.models.signals import class_prepared
 from django.http import HttpResponse
@@ -166,7 +166,7 @@ class _FSMFieldState(State):
         self._field.set_state(instance, value)
 
 
-_Guard = Callable[[Any], models.Exists] | ThisObject
+_Guard = Callable[[Any], "models.Exists | NegatedExpression[Any]"] | ThisObject
 _FieldNames = list[str] | tuple[str, ...]
 
 
@@ -975,8 +975,11 @@ def _store_state(field, obj, previous, current, transition):
         condition = _require_sync(
             this.resolve(model, guard)(obj), "a synchronous guard"
         )
-        if not isinstance(condition, models.Exists):
-            raise TypeError("A transition guard must return Exists")
+        if not isinstance(condition, models.Exists) and not (
+            isinstance(condition, NegatedExpression)
+            and isinstance(condition.expression, models.Exists)
+        ):
+            raise TypeError("A transition guard must return Exists or ~Exists")
         rows = rows.filter(condition)
 
     # Even an Exists can introduce a join through OuterRef("parent__field").

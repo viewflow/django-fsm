@@ -684,10 +684,30 @@ class DurableFieldTests(TransactionTestCase):
 
     def test_guard_requires_a_correlated_expression(self):
         (rule,) = Payment.dispatch.get_transitions()
-        with patch.object(rule, "guards", (lambda obj: True,)):
-            with self.assertRaisesRegex(TypeError, "Exists"):
-                self.payment.dispatch(Mock())
+        for guard in (lambda obj: True, lambda obj: ~models.Value(True)):
+            with patch.object(rule, "guards", (guard,)):
+                with self.assertRaisesRegex(TypeError, "Exists"):
+                    self.payment.dispatch(Mock())
         self.assertIsNone(self.payment.shipping_key)
+
+    def test_negated_exists_checked_before_claim_and_completion(self):
+        p = self.payment
+        (rule,) = Payment.dispatch.get_transitions()
+        provider = Mock()
+        with patch.object(rule, "guards", (lambda obj: ~obj.has_invoice(),)):
+            Invoice.objects.create(payment=p, receipt="first")
+            with self.assertRaises(ConcurrentTransition):
+                p.dispatch(provider)
+            provider.assert_not_called()
+            self.assertIsNone(p.shipping_key)
+            Invoice.objects.all().delete()
+            with self.assertRaises(ConcurrentTransition):
+                p.dispatch(
+                    lambda key: Invoice.objects.create(payment=p, receipt="late")
+                )
+            p.refresh_from_db()
+            self.assertTrue(p.shipping_key)
+            self.assertEqual(p.shipping, "new")
 
     def test_hook_catching_integrity_error_cannot_report_success(self):
         def broken_hook(payment):
