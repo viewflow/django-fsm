@@ -52,7 +52,6 @@ jobs:
       - run: >-
           python -m django test tests.marketplace.test_postgres
           tests.marketplace.test_postgres_stateful
-          tests.marketplace.test_outbox_postgres
           --settings=tests.marketplace.postgres_settings
         env:
           PGHOST: 127.0.0.1

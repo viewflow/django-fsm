@@ -14,10 +14,8 @@ import tempfile
 
 from django_fsm import RecoveryConflict, RecoveryRequired
 
-from .inbox import Inbox
 
-
-def configure(path: Path, *, aliases: tuple[str, ...] = ("default",)) -> None:
+def configure(path: Path) -> None:
     import django
     from django.conf import settings
 
@@ -25,26 +23,23 @@ def configure(path: Path, *, aliases: tuple[str, ...] = ("default",)) -> None:
         INSTALLED_APPS=["tests.marketplace"],
         DEFAULT_AUTO_FIELD="django.db.models.AutoField",
         DATABASES={
-            alias: {
+            "default": {
                 "ENGINE": "django.db.backends.sqlite3",
-                "NAME": str(path / f"{alias}.sqlite3"),
+                "NAME": str(path / "shop.sqlite3"),
             }
-            for alias in aliases
         },
     )
     django.setup()
 
 
 def initialize(path: Path) -> None:
-    from django.db import connections
-    from .models import Order, OutboxEvent, Payout
+    from django.db import connection
+    from .models import Order, Payout
 
-    for connection in connections.all():
-        with connection.schema_editor() as editor:
-            for model in (Order, Payout, OutboxEvent):
-                editor.create_model(model)
+    with connection.schema_editor() as editor:
+        for model in (Order, Payout):
+            editor.create_model(model)
     Receiver(path).reset()
-    Inbox(path).reset()
 
 
 class Endpoint:
@@ -54,8 +49,6 @@ class Endpoint:
         self.bank, self.kind = bank, kind
 
     def lookup(self, key: str, params: Mapping[str, object]) -> str:
-        from .models import Declined
-
         with closing(sqlite3.connect(self.bank.path)) as db:
             row = db.execute(
                 "SELECT kind,params,reference FROM effects WHERE key=?", (key,)
@@ -64,15 +57,11 @@ class Endpoint:
             raise RecoveryRequired("No verified evidence")
         if row[0] != self.kind or json.loads(row[1]) != params:
             raise RecoveryConflict("Provider request differs")
-        if row[2] is None:
-            raise Declined(key)
         return row[2]
 
     def __call__(self, key: str, **params: object) -> str:
         seller = params.get("seller")
-        reference: str | None = "tr_" + key if seller else f"ch_{params['intent']}"
-        if self.kind == "capture" and self.bank.decline:
-            reference = None
+        reference = "tr_" + key if seller else f"ch_{params['intent']}"
         with closing(sqlite3.connect(self.bank.path)) as db, db:
             db.execute("INSERT INTO calls VALUES (?,?)", (key, seller))
             db.execute(
@@ -90,7 +79,7 @@ class Receiver:
     def __init__(self, path: Path, crash_at: str | None = None) -> None:
         self.path = path / "receiver.sqlite3"
         self.crash_at = crash_at
-        self.lose_response = self.unknown = self.decline = False
+        self.lose_response = self.unknown = False
         self.capture = Endpoint(self, "capture")
         self.transfer = Endpoint(self, "transfer")
 
@@ -112,7 +101,7 @@ class Receiver:
 
     def effects(self) -> int:
         with closing(sqlite3.connect(self.path)) as db:
-            return db.execute("SELECT count(reference) FROM effects").fetchone()[0]
+            return db.execute("SELECT count(*) FROM effects").fetchone()[0]
 
 
 def worker(path: Path) -> None:
@@ -121,15 +110,8 @@ def worker(path: Path) -> None:
     process_order(Order.objects.get(), Receiver(path, crash_at="acct_3"))
 
 
-class CrashingInbox(Inbox):
-    def send(self, key: str, message: dict[str, object]) -> None:
-        super().send(key, message)
-        os._exit(18)  # Accepted, but deliver() has not yet recorded the ACK.
-
-
 def demo(path: Path) -> None:
     from .models import Order, process_order
-    from .relay import relay
 
     shares = {f"acct_{i}": i * 100 for i in range(1, 6)}
     order = Order.objects.create(intent="pi_1", shares=shares)
@@ -148,29 +130,13 @@ def demo(path: Path) -> None:
         order.state == Order.Status.SETTLED and stripe.calls() == stripe.effects() == 6
     )
     print("Settled, 1 capture and 5 transfers")
-    child = subprocess.run(
-        [sys.executable, "-m", "tests.marketplace.demo", str(path), "relay"]
-    )
-    assert child.returncode == 18
-    inbox = Inbox(path)
-    relay(inbox, restart=True)
-    events = inbox.notifications()
-    assert [event["type"] for event in events] == ["OrderPaid", "OrderSettled"]
-    attempts = inbox.attempts()
-    assert len(attempts) == 3 and attempts[0] == attempts[1]
-    print("After relay restart, 3 attempts and 2 notifications", events)
 
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         path = Path(sys.argv[1])
         configure(path)
-        if sys.argv[2:] == ["relay"]:
-            from .relay import relay
-
-            relay(CrashingInbox(path))
-        else:
-            worker(path)
+        worker(path)
     else:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)

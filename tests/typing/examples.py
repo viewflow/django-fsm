@@ -12,8 +12,7 @@ from tests.checkout.models import Checkout
 from tests.durable.durable_payment import Provider
 from tests.durable.payment_flow import Payment
 from tests.marketplace.demo import Receiver
-from tests.marketplace.inbox import Inbox
-from tests.marketplace.models import Order, OutboxEvent
+from tests.marketplace.models import Order
 from tests.transfer.models import Transfer
 
 
@@ -42,11 +41,3 @@ def django_flows(order: Order, bank: Receiver, transfer: Transfer, key: str) -> 
     order.capture.retry(key)  # type: ignore[call-arg]
     order.capture("bank")  # type: ignore[arg-type]
     transfer.credit.reconcile(transfer.state_key)  # type: ignore[arg-type]
-
-
-def deliver_event(event: OutboxEvent, inbox: Inbox, key: str) -> None:
-    assert_type(event.deliver(inbox), None)
-    assert_type(event.deliver.retry(key, inbox), None)
-    assert_type(event.deliver.reconcile(key, via=event.reject), None)
-    event.deliver.retry(key)  # type: ignore[call-arg]
-    event.deliver.reconcile(key, via=event.deliver)  # type: ignore[arg-type]

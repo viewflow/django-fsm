@@ -88,18 +88,13 @@ then lets the first transaction commit or roll back. After each race it
 checks the stored payout and the receiver's log. Retries may send the
 same request again, but the seller must receive exactly one transfer.
 
-The same job also generates relay schedules on separate connections.
-One sender pauses before sending or after the receiver accepts an event.
-A second worker can retry, verify the receipt or attempt a stale write.
-Each schedule checks the order of notifications and all delivery attempts.
-
 For a longer run, point ``PGHOST``, ``PGPORT``, ``PGUSER`` and ``PGPASSWORD``
 at a test server where the user can create databases.
 
 .. code-block:: console
 
     python -m pip install -e '.[test]' 'psycopg[binary]>=3.2'
-    DJANGO_FSM_STATEFUL_EXAMPLES=1000 python -m django test tests.marketplace.test_postgres_stateful tests.marketplace.test_outbox_postgres --settings=tests.marketplace.postgres_settings
+    DJANGO_FSM_STATEFUL_EXAMPLES=1000 python -m django test tests.marketplace.test_postgres_stateful --settings=tests.marketplace.postgres_settings
 
 To test across multiple Python and Django versions using ``tox``:
 

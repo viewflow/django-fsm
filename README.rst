@@ -340,9 +340,8 @@ stays active. A missing receipt alone leaves the outcome unknown.
 
 Run ``python -m tests.checkout.demo`` from the repository root to see a
 worker resume after a crash. The demo uses temporary databases and a
-simulated service. The `marketplace example <tests/marketplace/README.rst>`_
-records related payouts and outbox events in commit hooks. Its relay uses
-a correlated ``~Exists`` guard to keep deliveries in order after a crash.
+simulated service. The `marketplace example <tests/marketplace/models.py>`_
+shows how to validate an order and record related payouts.
 See `Durable Django transitions <https://docs.viewflow.io/fsm/durable.html>`__
 for related writes, concurrent edits, recovery and worker examples.
 
