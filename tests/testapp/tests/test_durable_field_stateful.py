@@ -65,19 +65,31 @@ class CaptureMachine(RuleBasedStateMachine):
         else:
             payment.save(update_fields=["notes"])
 
-    @rule(i=workers)
-    def retry(self, i):
-        # A lost reply keeps the claim open for more recovery attempts.
-        provider = Mock(side_effect=TimeoutError)
+    @rule(i=workers, reply=st.booleans())
+    def retry(self, i, reply):
+        payment = self.copies[i]
+        # Renewing the claim must leave this unsaved result out of the row.
+        payment.receipt = "unverified"
+        provider = (
+            Mock(return_value="verified") if reply else Mock(side_effect=TimeoutError)
+        )
         conflict = self.conflict(i)
-        with raises(conflict or TimeoutError):
-            self.copies[i].capture.retry(self.key, provider)
         if conflict:
+            with raises(conflict):
+                payment.capture.retry(self.key, provider)
             provider.assert_not_called()
+            return
+
+        if reply:
+            payment.capture.retry(self.key, provider)
+            self.version += 2  # Renewal and completion commit separately.
+            self.receipt = "verified"
         else:
-            provider.assert_called_once_with(self.key)
+            with raises(TimeoutError):
+                payment.capture.retry(self.key, provider)
             self.version += 1
-            self.loaded[i] = self.version
+        provider.assert_called_once_with(self.key)
+        self.loaded[i] = self.version
 
     @rule(i=workers, rollback=st.booleans())
     def reconcile(self, i, rollback):
