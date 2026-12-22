@@ -7,6 +7,7 @@ from typing import (
     Any,
     Callable,
     Concatenate,
+    Coroutine,
     Generic,
     ParamSpec,
     Protocol,
@@ -22,7 +23,7 @@ from .base import (
     TransitionMethod,
 )
 
-_Decorator = TypeVar("_Decorator", bound="Decorator")
+_Decorator = TypeVar("_Decorator", bound="StateDecorator")
 _B = TypeVar("_B", covariant=True)
 _S = TypeVar("_S")
 _P = ParamSpec("_P")
@@ -45,6 +46,28 @@ class _Recovery(Protocol):
     @property
     def key(self) -> str: ...
     def __call__(self) -> object: ...
+
+
+class _AsyncRecovery(Protocol):
+    _descriptor: TransitionDescriptor
+
+    async def akey(self) -> str: ...
+    def __call__(self) -> object: ...
+
+
+class _AsyncDurable(_Bound[_P, Coroutine[Any, Any, _R]]):
+    @abstractmethod
+    async def akey(self) -> str: ...
+    @abstractmethod
+    async def aretry(self, key: str, /, *args: _P.args, **kwargs: _P.kwargs) -> _R: ...
+    @abstractmethod
+    async def areconcile(
+        self,
+        key: str,
+        target: Any = ...,
+        *,
+        via: _Recovery | _AsyncRecovery | None = ...,
+    ) -> None: ...
 
 
 class _Durable(_Bound[_P, _R]):
@@ -89,9 +112,31 @@ class Decorator(Protocol):
     ) -> _Descriptor[_Bound[_P, _R]]: ...
 
 
+# Mirror the sync and async overloads so State[DurableDecorator] is also
+# assignable to a bare State. Django field decorators stay independent.
+class StateDecorator(Protocol):
+    @overload
+    def __call__(self, func: _Stack, /) -> _Stack: ...
+    @overload
+    def __call__(
+        self, func: Callable[Concatenate[_S, _P], Coroutine[Any, Any, _R]], /
+    ) -> _Descriptor[_Bound[_P, Coroutine[Any, Any, _R]]]: ...
+    @overload
+    def __call__(
+        self, func: Callable[Concatenate[_S, _P], _R], /
+    ) -> _Descriptor[_Bound[_P, _R]]: ...
+
+
 class DurableDecorator(Protocol):
     @overload
     def __call__(self, func: _Stack, /) -> _Stack: ...
+
+    # Python has no type for "any return type except Coroutine". At runtime
+    # async def selects the async binding before the synchronous fallback.
+    @overload
+    def __call__(  # type: ignore[overload-overlap]
+        self, func: Callable[Concatenate[_S, _P], Coroutine[Any, Any, _R]], /
+    ) -> _Descriptor[_AsyncDurable[_P, _R]]: ...
     @overload
     def __call__(
         self, func: Callable[Concatenate[_S, _P], _R], /

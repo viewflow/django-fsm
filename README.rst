@@ -410,6 +410,58 @@ Explore the examples in the repository.
 - `Recovery decisions <tests/durable/payment_recovery.py>`_
 - `Payment and notification flow <tests/durable/payment_flow.py>`_
 
+Async transitions with custom storage
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For an async provider, declare an ``async def`` transition on a standalone
+``State``. The call starts when you await it. Await ``akey()`` in the task
+running the transition before sending the request.
+
+.. code-block:: python
+
+    class Webhook:
+        state = State(str, default="ready", durable=True)
+
+        # Supply a getter and a conditional setter as above.
+
+        @state.transition(source="ready", target="sent")
+        async def send(self, client):
+            key = await self.send.akey()
+            await client.post("order-42-paid", key=key)
+
+The first ``await self.send.akey()`` commits the claim. Repeated calls in
+the same attempt return that key. Each task needs its own instance.
+Workers using the same storage can recover each other's ``StateData``
+records, even if one worker uses synchronous transitions.
+
+After the original worker stops, reload the record and check the outcome.
+
+- For confirmed delivery, use ``await webhook.send.areconcile(key)``.
+  For a confirmed rejection, pass a local transition as ``via=``.
+- If the receiver still deduplicates the same payload by key, use
+  ``await webhook.send.aretry(key, client)``. This reruns the conditions
+  and renews the claim before sending.
+- If delivery is uncertain and retry is unsafe, leave the claim open.
+
+An async transition can await a getter, setter, condition, target resolver
+or success hook. Synchronous callbacks run on the event loop, so keep them
+nonblocking. Synchronous transitions require synchronous callbacks.
+With an async getter, read the stored state with
+``await Webhook.state.aget(webhook)``. Inside the transition, ``self.state``
+reads the live target without I/O. Use ``await acan_proceed(webhook.send)``
+and ``await ahas_transition_perm(webhook.send, user)`` for async checks.
+
+Cancellation before the claim leaves the record unchanged. Once a setter
+starts, the caller waits for it to finish even on cancellation. Give storage
+operations their own timeouts. A cancelled claim can leave a key with no
+request sent. A cancelled completion can leave a committed result. Reload
+before deciding how to recover. Failure or cancellation in a success hook
+leaves the result committed.
+
+Run ``python -S -m tests.durable.async_webhook`` to see a
+`second worker recover a lost acknowledgement <tests/durable/async_webhook.py>`_.
+Django's ``FSMField(durable=True)`` still requires synchronous transitions.
+
 Type checking transitions
 -------------------------
 

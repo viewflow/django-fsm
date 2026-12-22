@@ -48,8 +48,8 @@ if TYPE_CHECKING:
     # Bare State annotations accept both modes. Subclasses keep typed calls.
     _Decorator = _TypeVar(
         "_Decorator",
-        bound=transitions.Decorator,
-        default=transitions.Decorator,
+        bound=transitions.StateDecorator,
+        default=transitions.StateDecorator,
         covariant=True,
     )
 else:
@@ -65,14 +65,21 @@ async def _await_if_needed(value: Any) -> Any:
     return await value if inspect.isawaitable(value) else value
 
 
+def _is_async(func: Any) -> bool:
+    # Classify transparent decorators without bypassing them at call time.
+    if hasattr(func, "__wrapped__"):
+        func = inspect.unwrap(func, stop=inspect.iscoroutinefunction)
+    return inspect.iscoroutinefunction(func)
+
+
 def _is_async_or_generator(func: Any) -> bool:
     """A call that returns before running the body: awaitable or generator."""
+    return _is_async(func) or _is_generator(func)
+
+
+def _is_generator(func: Any) -> bool:
     func = inspect.unwrap(func)
-    return (
-        inspect.iscoroutinefunction(func)
-        or inspect.isasyncgenfunction(func)
-        or inspect.isgeneratorfunction(func)
-    )
+    return inspect.isasyncgenfunction(func) or inspect.isgeneratorfunction(func)
 
 
 def _reject_generator(value: Any) -> Any:
@@ -89,6 +96,11 @@ def _require_sync(value: Any, advice: str) -> Any:
             value.close()
         raise TypeError(f"Unexpected awaitable. Use {advice}.")
     return _reject_generator(value)
+
+
+async def _await_checked(value: Any) -> Any:
+    """Await one callback and refuse unfinished work as its result."""
+    return _require_sync(await _await_if_needed(value), "a resolved result")
 
 
 class TransitionNotAllowed(Exception):
@@ -240,7 +252,7 @@ class Transition:
         for condition in self._conditions(instance):
             result = _require_sync(
                 condition(instance),
-                "a synchronous condition, or acan_proceed() on an ordinary State",
+                "a synchronous condition or acan_proceed()",
             )
             if not result:
                 return condition, result
@@ -250,7 +262,7 @@ class Transition:
         self, instance: object
     ) -> Optional[Tuple[Condition, Any]]:
         for condition in self._conditions(instance):
-            result = _reject_generator(await _await_if_needed(condition(instance)))
+            result = await _await_checked(condition(instance))
             if not result:
                 return condition, result
         return None
@@ -277,7 +289,7 @@ class Transition:
         if isinstance(target, State.GET_STATE):
             resolved = _require_sync(
                 target.func(instance, *args, **kwargs),
-                "a synchronous resolver or an async transition on an ordinary State",
+                "a synchronous resolver or an async transition",
             )
             return self._check_allowed(resolved, target.states)
         return target
@@ -319,7 +331,7 @@ class Transition:
         return _require_sync(self._permission(instance, user), "ahas_transition_perm()")
 
     async def ahas_perm(self, instance: object, user: UserModel) -> bool:
-        return await _await_if_needed(self._permission(instance, user))
+        return await _await_checked(self._permission(instance, user))
 
     def _permission(self, instance: object, user: UserModel) -> Any:
         if self.permission is DEFAULT:
@@ -434,6 +446,22 @@ class TransitionBoundMethod:
                     )
                 )
 
+        async def aresolve_target(self) -> None:
+            target = self.transition.target
+            if isinstance(target, State.GET_STATE):
+                resolved = await _await_checked(
+                    target.func(
+                        self.parent._instance, *self.caller_args, **self.caller_kwargs
+                    )
+                )
+                self.apply_target(
+                    self.transition._check_allowed(resolved, target.states)
+                )
+            elif isinstance(target, State.RETURN_VALUE):
+                self.target_state = DEFAULT
+            else:
+                self.apply_target(target)
+
         async def arun(self) -> Any:
             instance = self.parent._instance
             self.lookup()
@@ -445,17 +473,7 @@ class TransitionBoundMethod:
                 raise
 
             try:
-                target = self.transition.target
-                if isinstance(target, State.GET_STATE):
-                    resolved = await _await_if_needed(
-                        target.func(instance, *self.caller_args, **self.caller_kwargs)
-                    )
-                    self.apply_target(
-                        self.transition._check_allowed(resolved, target.states)
-                    )
-                elif not isinstance(target, State.RETURN_VALUE):
-                    self.apply_target(target)
-
+                await self.aresolve_target()
                 result = await self.parent.original(
                     *self.caller_args, **self.caller_kwargs
                 )
@@ -537,6 +555,15 @@ class TransitionBoundMethod:
             return self._descriptor.get_transition(value)
         return self._declared_transition()
 
+    async def _acurrent_transition(self) -> Optional[Transition]:
+        persistence = self._state._persistence
+        if persistence:
+            value, unfinished = await persistence.ainspect(self._instance)
+            if unfinished is not None:
+                return None
+            return self._descriptor.get_transition(value)
+        return self._current_transition()
+
     def can_proceed(self, check_conditions: bool = True) -> bool:
         """Check is transition available."""
         transition = self._current_transition()
@@ -568,11 +595,7 @@ class TransitionBoundMethod:
 
     @property
     def is_async(self) -> bool:
-        # Classify transparent decorators without bypassing them at call time.
-        func = self._func
-        if hasattr(func, "__wrapped__"):
-            func = inspect.unwrap(func, stop=inspect.iscoroutinefunction)
-        return inspect.iscoroutinefunction(func)
+        return _is_async(self._func)
 
     @property
     def is_durable(self) -> bool:
@@ -599,6 +622,8 @@ class TransitionBoundMethod:
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         if self._state._persistence:
+            if self.is_async:
+                return self._state._persistence.arun(self, args, kwargs)
             return self._state._persistence.run(self, args, kwargs)
         if self.is_async:
             return self._acall(*args, **kwargs)
@@ -655,6 +680,41 @@ class _DurableMethod(TransitionBoundMethod):
         return persistence.key(self)
 
 
+class _AsyncDurableMethod(TransitionBoundMethod):
+    """Await storage before returning the operation key or a recovery result."""
+
+    async def akey(self) -> str:
+        persistence = self._state._persistence
+        assert persistence is not None
+        return await persistence.akey(self)
+
+    async def aretry(self, key: str, /, *args: Any, **kwargs: Any) -> Any:
+        persistence = self._state._persistence
+        assert persistence is not None
+        return await persistence.arun(self, args, kwargs, Attempt(key))
+
+    async def areconcile(
+        self,
+        key: str,
+        target: StateValue = DEFAULT,
+        *,
+        via: TransitionBoundMethod | None = None,
+    ) -> None:
+        persistence = self._state._persistence
+        assert persistence is not None
+        await persistence.arun(
+            self, (), {}, Attempt(key, reconcile=True, target=target, via=via)
+        )
+
+
+def _bound_method(
+    state: State, func: TransitionFunction
+) -> type[TransitionBoundMethod]:
+    if not state._persistence:
+        return TransitionBoundMethod
+    return _AsyncDurableMethod if _is_async(func) else _DurableMethod
+
+
 class TransitionDescriptor:
     """Base transition definition descriptor."""
 
@@ -669,9 +729,7 @@ class TransitionDescriptor:
         self, instance: object, owner: Optional[Type[object]] = None
     ) -> TransitionMethod | TransitionBoundMethod:
         if instance is not None:
-            bound = (
-                _DurableMethod if self._state._persistence else TransitionBoundMethod
-            )
+            bound = _bound_method(self._state, self._func)
             return bound(self._state, self._func, self, instance)
         else:
             assert owner is not None  # make mypy happy
@@ -706,9 +764,7 @@ class SuperTransitionDescriptor:
         self, instance: object, owner: Optional[Type[object]] = None
     ) -> TransitionBoundMethod | TransitionMethod:
         if instance is not None:
-            bound = (
-                _DurableMethod if self._state._persistence else TransitionBoundMethod
-            )
+            bound = _bound_method(self._state, self._func)
             return bound(
                 self._state,
                 self._func,
@@ -828,7 +884,7 @@ class State(Generic[_Decorator]):
 
     @overload
     def __init__(
-        self: State[transitions.Decorator],
+        self: State[transitions.StateDecorator],
         states: Any,
         default: StateValue = None,
         *,
@@ -878,6 +934,12 @@ class State(Generic[_Decorator]):
                 return value
         return getattr(instance, self.propname, self._default)
 
+    async def aget(self, instance: object) -> Any:
+        """Read a durable snapshot, or the owning transition's live target."""
+        if self._persistence:
+            return (await self._persistence.ainspect(instance))[0]
+        return self.get(instance)
+
     def set(self, instance: object, value: StateValue) -> None:
         """Get the state of the underline class instance."""
         if self._persistence:
@@ -908,20 +970,18 @@ class State(Generic[_Decorator]):
             raise RuntimeError("A durable state changes only inside a transition")
         execution.value = value
 
-    def _check_sync(self, func: Any, role: str) -> None:
-        # A generator or coroutine function returns without running its body,
-        # so the target would be committed without the operation.
-        if self._persistence and _is_async_or_generator(func):
-            raise TypeError(f"StateData requires a synchronous {role}")
+    def _check_callback(self, func: Any, role: str) -> None:
+        if self._persistence and _is_generator(func):
+            raise TypeError(f"A durable {role} cannot be a generator")
 
     def _check_transition_hooks(self, conditions: Any, target: Any) -> None:
         if not self._persistence:
             return
         for condition in conditions or ():
             if not isinstance(condition, ThisObject):
-                self._check_sync(condition, "condition")
+                self._check_callback(condition, "condition")
         if isinstance(target, State.GET_STATE):
-            self._check_sync(target.func, "target resolver")
+            self._check_callback(target.func, "target resolver")
 
     def transition_succeed(
         self,
@@ -970,7 +1030,7 @@ class State(Generic[_Decorator]):
                     raise ValueError("Stacked transitions must use the same State")
                 descriptor = func
             else:
-                self._check_sync(func, "transition")
+                self._check_callback(func, "transition")
                 descriptor = TransitionDescriptor(self, func)
 
             source_list = source
@@ -995,7 +1055,7 @@ class State(Generic[_Decorator]):
 
     def super(self) -> _Decorator:
         def _wrapper(func: Any) -> Any:
-            self._check_sync(func, "transition")
+            self._check_callback(func, "transition")
             return SuperTransitionDescriptor(self, func)
 
         return cast("_Decorator", _wrapper)
@@ -1004,7 +1064,7 @@ class State(Generic[_Decorator]):
         """Register a scalar setter or a durable (previous, current, transition) setter."""
 
         def _wrapper(func: _Hook) -> _Hook:
-            self._check_sync(func, "setter")
+            self._check_callback(func, "setter")
             self._setter = func
             return func
 
@@ -1012,7 +1072,7 @@ class State(Generic[_Decorator]):
 
     def getter(self) -> Callable[[_Hook], _Hook]:
         def _wrapper(func: _Hook) -> _Hook:
-            self._check_sync(func, "getter")
+            self._check_callback(func, "getter")
             self._getter = func
             return func
 
@@ -1021,7 +1081,7 @@ class State(Generic[_Decorator]):
     def on_success(self) -> Callable[[_Hook], _Hook]:
         def _wrapper(func: _Hook) -> _Hook:
             # The hook runs after the commit. Reject it before any operation.
-            self._check_sync(func, "success hook")
+            self._check_callback(func, "success hook")
             self._on_success = func
             return func
 
@@ -1107,7 +1167,7 @@ async def acan_proceed(
     bound_method: TransitionBoundMethod, check_conditions: bool = True
 ) -> bool:
     """Check the source and optionally await conditions in declaration order."""
-    transition = bound_method._current_transition()
+    transition = await bound_method._acurrent_transition()
     if transition is None:
         return False
     if not check_conditions:
@@ -1118,7 +1178,7 @@ async def acan_proceed(
 async def ahas_transition_perm(bound_method: TransitionBoundMethod, user: Any) -> bool:
     """Check the source, conditions and permission, awaiting async predicates."""
     instance = bound_method._instance
-    transition = bound_method._current_transition()
+    transition = await bound_method._acurrent_transition()
     if transition is None:
         return False
     if await transition.aget_unmet_condition(instance) is not None:

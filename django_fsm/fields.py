@@ -139,6 +139,10 @@ class _FSMFieldState(State):
             self.getter()(partial(_read_state, field))
             self.setter()(partial(_store_state, field))
 
+    def _check_callback(self, func: Any, role: str) -> None:
+        if self._persistence and _is_async_or_generator(func):
+            raise TypeError(f"StateData requires a synchronous {role}")
+
     @property
     def propname(self) -> str:
         return self._field.attname
@@ -319,6 +323,9 @@ class _FSMTransitionBoundMethod(TransitionBoundMethod):
 
 
 class _DurableFieldMethod(_DurableMethod):
+    async def _acurrent_transition(self) -> Optional[Transition]:
+        return self._current_transition()
+
     def _execution(self) -> Execution | None:
         persistence = self._state._persistence
         assert persistence is not None
@@ -380,7 +387,7 @@ class _FSMTransitionDescriptor(TransitionDescriptor):
         if instance is None:
             return TransitionMethod(field._state, self._func, self, owner)
         if field.durable:
-            field._state._check_sync(self._func, "transition")
+            field._state._check_callback(self._func, "transition")
             for rule in self.get_transitions():
                 field._state._check_transition_hooks(rule.conditions, rule.target)
                 if rule.on_error is not None:

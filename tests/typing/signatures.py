@@ -100,3 +100,34 @@ def recover(p: Payment, key: str) -> None:
     p.charge.reconcile(key, via=p.explain)  # type: ignore[arg-type]
     p.charge.reconcile(key, "paid", p.fail)  # type: ignore[call-arg]
     p.charge.typo()  # type: ignore[attr-defined]
+
+
+class AsyncPayment:
+    state = State(str, default="new", durable=True)
+
+    @state.transition(source="new", target="paid")
+    async def charge(self, amount: int, *, currency: str = "USD") -> str:
+        return await self.charge.akey()
+
+    @state.transition(source="new", target="failed")
+    async def fail(self) -> None:
+        pass
+
+    @state.transition(source="new", target="held")
+    def hold(self) -> None:
+        pass
+
+
+async def async_recover(p: AsyncPayment, key: str) -> None:
+    assert_type(await p.charge(1), str)
+    assert_type(await p.charge.akey(), str)
+    assert_type(await p.charge.aretry(key, 2, currency="EUR"), str)
+    assert_type(await p.charge.areconcile(key, via=p.fail), None)
+    await p.charge.areconcile(key, via=p.hold)
+    await AsyncPayment.state.aget(p)
+    await p.charge.aretry(key, "oops")  # type: ignore[arg-type]
+    await p.charge.aretry(key, 1, currency=42)  # type: ignore[arg-type]
+    await p.charge.areconcile(key, via=p.charge)  # type: ignore[arg-type]
+    p.charge.key  # type: ignore[attr-defined]
+    p.charge.retry(key, 1)  # type: ignore[attr-defined]
+    await p.hold.akey()  # type: ignore[attr-defined]

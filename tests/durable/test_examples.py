@@ -36,6 +36,10 @@ class ExampleTests(unittest.TestCase):
         for label in ("before", "after"):
             self.assertIn(label, output)
 
+    def test_async_webhook(self):
+        output = self.run_example("async_webhook.py")
+        self.assertEqual(output.strip(), "requests=2 deliveries=1 state=sent")
+
     def test_sdist_ships_examples(self):
         manifest = (ROOT / "MANIFEST.in").read_text()
         self.assertRegex(manifest, r"(?m)^(graft|recursive-include)\s+tests\b")

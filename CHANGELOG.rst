@@ -4,6 +4,10 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+- Support async transitions on standalone ``State(durable=True)`` (#322).
+  Await ``akey()`` before external I/O and use ``aretry()`` or ``areconcile()``
+  to recover the same record. Use ``await Model.state.aget(obj)`` with an
+  async getter. Durable Django fields remain synchronous.
 - Allow durable field guards to return ``~Exists(...)`` to check for the
   absence of matching rows.
 - Drop Python 3.10 support. Python 3.11 is now the minimum version.
