@@ -72,6 +72,15 @@ The threaded test uses two workers and schedules their requests and writes
 separately. See ``tests/spec/README.md`` for replaying executions against
 the TLA+ specification.
 
+The Django suite also runs up to 100 sequences of 15 steps on two copies
+of one payment. It checks retries, reconciliation, commit hook rollbacks,
+ordinary saves and refreshes against the stored payment and invoice.
+To run more examples with Django installed, use the same environment variable.
+
+.. code-block:: console
+
+    DJANGO_FSM_STATEFUL_EXAMPLES=1000 python tests/manage.py test testapp.tests.test_durable_field_stateful
+
 To test across multiple Python and Django versions using ``tox``:
 
 .. code-block:: console
