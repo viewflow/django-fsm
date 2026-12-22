@@ -4,6 +4,8 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+- Allow durable field guards to return ``~Exists(...)`` to check for the
+  absence of matching rows.
 - Drop Python 3.10 support. Python 3.11 is now the minimum version.
 - Preserve transition and state hook signatures in mypy and Pyright (#318).
   Both checkers infer the arguments and result of ``retry()`` on inherited

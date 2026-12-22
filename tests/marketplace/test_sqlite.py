@@ -566,9 +566,10 @@ class Marketplace(unittest.TestCase):
             )
 
         (rule,) = self.Payout.transfer.get_transitions()
-        with patch.object(rule, "guards", (unsafe,)):
-            with self.assertRaisesRegex(ValueError, "join"):
-                payout.transfer(self.bank)
+        for guard in (unsafe, lambda row: ~unsafe(row)):
+            with patch.object(rule, "guards", (guard,)):
+                with self.assertRaisesRegex(ValueError, "join"):
+                    payout.transfer(self.bank)
         self.assertEqual(self.bank.calls(), 1)
         self.assertIsNone(payout.state_key)
 
