@@ -36,4 +36,5 @@ expect_violation() {
 expect_violation unsafe 'Invariant AtMostOneEffect'
 expect_violation live-sender 'Invariant AtMostOneEffect'
 expect_violation unsafe-reconcile 'Action property ValidCompletion'
+expect_violation no-via 'Action property ValidCompletion'
 expect_violation nocas 'Action property FreshWrites'

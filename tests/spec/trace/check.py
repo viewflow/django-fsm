@@ -54,7 +54,7 @@ class RecordedRace(Race):
                 {
                     "method": claims[0].transition,
                     "result": store.results.get(key, ""),
-                    "closed": store.row.key != key,
+                    "closedBy": store.closed_by.get(key, ""),
                     "versions": [r.version for r in claims],
                     "sends": sum(r.key == key for r in store.calls),
                     "effects": store.effects.count(key),

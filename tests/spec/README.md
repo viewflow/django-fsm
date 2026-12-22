@@ -3,6 +3,9 @@
 [durable.tla](durable.tla) models one durable `State` on one row.
 Two workers can load different snapshots, crash at any step and restart.
 Requests can reach the provider after their sender has crashed.
+The model assumes atomic conditional writes. Separate Django tests check
+the [generated SQL](../marketplace/test_sqlite.py) and
+[competing claims on PostgreSQL](../marketplace/test_postgres.py).
 
 ## Run TLC
 
@@ -27,8 +30,8 @@ worker still holds the original snapshot.
 
 | Configuration | When the application permits a retry | Distinct states checked | Result |
 | --- | --- | ---: | --- |
-| `dedup.cfg` | The receiver deduplicates concurrent and late requests by key | 160,000 | Passed |
-| `no-dedup.cfg` | The application rules out a prior effect, a live sender and a request in flight | 22,672 | Passed |
+| `dedup.cfg` | The receiver deduplicates concurrent and late requests by key | 256,400 | Passed |
+| `no-dedup.cfg` | The application rules out a prior effect, a live sender and a request in flight | 35,480 | Passed |
 
 ## Negative controls
 
@@ -41,6 +44,7 @@ The model still has two application workers.
 | `unsafe.cfg` | The sender restarts and retries while the original request is still in flight. Both requests take effect. | `AtMostOneEffect` |
 | `live-sender.cfg` | A worker pauses after claiming the key. A second worker renews it. Both workers then send. | `AtMostOneEffect` |
 | `unsafe-reconcile.cfg` | Recovery records a decline while the charge is in flight. TLC flags the write before the provider receives the request. | `ValidCompletion` |
+| `no-via.cfg` | A declined `charge` writes `failed` itself, bypassing `reconcile(key, via=fail)`. | `ValidCompletion` |
 | `nocas.cfg` | One worker cancels and reopens the order. Without the version check, another worker claims it using the old snapshot. | `FreshWrites` |
 
 ## Model and guarantees
@@ -55,11 +59,14 @@ The model still has two application workers.
 - `Send` and `Deliver` are separate steps. `ClaimBeforeCall` checks request
   versions against committed claims and limits sends to the number of
   claims and renewals. `AtMostOneEffect` counts successful effects per key.
-- `ValidCompletion` checks the allowed local edges and requires provider
-  evidence when closing an active key.
-  A fixed `charge` can recover a decline via `fail`, optionally nesting
-  `close`. `decide` represents a verified dynamic target, including the
-  source state. `remind` always returns to the source.
+- `ValidCompletion` checks local edges, provider evidence and which method
+  closed the claim. A fixed `charge` can only commit `paid`. A confirmed
+  decline requires recovery via `fail`, which may nest `close`.
+  A declared recovery target can be the source state
+  ([#308 AC26](https://github.com/viewflow/django-fsm/issues/308)).
+  For example, `decide` can resolve to `pending`, and `remind` can stay
+  in `pending` either directly or via `snooze`. Each path clears the key
+  and advances the version.
 - `SentProgress` requires every sent operation to close eventually.
   It assumes eventual delivery with a stable, verifiable result, eventual
   reload by worker 1 and reconciliation if enabled infinitely often.
@@ -89,7 +96,8 @@ keeps any request in flight. Each run allows two keys, one retry per key
 and two crashes.
 
 The second command generates up to 100 schedules for TLC. The recorder maps
-UUIDs to claim order and collapses steps that leave the abstract state
+UUIDs to claim order and records the method passed to the setter on successful
+completion as `closedBy`. It collapses steps that leave the abstract state
 unchanged. [TraceSpec](trace/TraceSpec.tla) requires each observed change
 to satisfy `Next` in `durable.tla`. A deadlock at position `pos` means the
 next observation cannot follow it. Two deliberately altered traces check
