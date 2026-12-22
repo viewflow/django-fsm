@@ -81,6 +81,21 @@ To run more examples with Django installed, use the same environment variable.
 
     DJANGO_FSM_STATEFUL_EXAMPLES=1000 python tests/manage.py test testapp.tests.test_durable_field_stateful
 
+The ``marketplace-postgres`` job also runs up to 50 generated payout
+schedules. Two workers use separate PostgreSQL connections. The test waits
+until PostgreSQL reports that the second write is blocked by the first,
+then lets the first transaction commit or roll back. After each race it
+checks the stored payout and the receiver's log. Retries may send the
+same request again, but the seller must receive exactly one transfer.
+
+For a longer run, point ``PGHOST``, ``PGPORT``, ``PGUSER`` and ``PGPASSWORD``
+at a test server where the user can create databases.
+
+.. code-block:: console
+
+    python -m pip install -e '.[test]' 'psycopg[binary]>=3.2'
+    DJANGO_FSM_STATEFUL_EXAMPLES=1000 python -m django test tests.marketplace.test_postgres_stateful --settings=tests.marketplace.postgres_settings
+
 To test across multiple Python and Django versions using ``tox``:
 
 .. code-block:: console

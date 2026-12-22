@@ -50,8 +50,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install -e . 'Django==5.2.*' 'psycopg[binary]>=3.2'
-      - run: python -m django test tests.marketplace.test_postgres --settings=tests.marketplace.postgres_settings
+      - run: python -m pip install -e '.[test]' 'Django==5.2.*' 'psycopg[binary]>=3.2'
+      - run: >-
+          python -m django test tests.marketplace.test_postgres
+          tests.marketplace.test_postgres_stateful
+          --settings=tests.marketplace.postgres_settings
         env:
           PGHOST: 127.0.0.1
           PGPORT: ${{ job.services.postgres.ports[5432] }}
