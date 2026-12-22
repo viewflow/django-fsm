@@ -68,6 +68,8 @@ class Execution:
         self.wrapper: TransitionBoundMethod.Wrapper
         self.owner = get_ident()
         self.task = _task()
+        self.asynchronous = method.is_async
+        self.writer_thread: int | None = None
         self.writer: asyncio.Task[Any] | None = None
         self.loading = True
         self.value: Any
@@ -133,6 +135,10 @@ class Persistence:
         if execution is None:
             return None
         if execution.owner != get_ident():
+            # A synchronous database adapter can run guards and commit hooks
+            # on its writer thread. Never extend this access to its tasks.
+            if execution.writer_thread == get_ident() and _task() is None:
+                return execution
             raise RuntimeError("Another thread is executing this state")
         task = _task()
         if task is not execution.task and (
@@ -499,8 +505,7 @@ class Persistence:
                 execution.load(await self.aread(obj))
             with self._transition(execution, method, args, kwargs, attempt) as wrapper:
                 if wrapper is not None:
-                    wrapper.check(await wrapper.transition.aget_unmet_condition(obj))
-                    await wrapper.aresolve_target()
+                    await wrapper.aprepare()
                     execution.preparing = False
                     result = await _await_checked(
                         wrapper.parent.original(*args, **kwargs)

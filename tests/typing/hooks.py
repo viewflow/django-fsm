@@ -86,3 +86,29 @@ def check_inheritance(payment: Payment) -> None:
     payment.charge.retry("key", "1")  # type: ignore[arg-type]
     payment.fail("declined")  # type: ignore[arg-type]
     payment.fail.reconcile(1)  # type: ignore[arg-type]
+
+
+class AsyncPayment(BasePayment):
+    @BasePayment.state.transition(source="pending", target="paid")
+    async def capture(self, amount: int, *, currency: str = "USD") -> str:
+        return await self.capture.akey()
+
+    @capture.commit
+    def invoice(self) -> None:
+        pass
+
+    @transition(field=BasePayment.state, source="pending", target="failed")
+    async def decline(self) -> None:
+        pass
+
+
+async def async_recovery(payment: AsyncPayment) -> None:
+    assert_type(await payment.capture(10), str)
+    assert_type(await payment.capture.akey(), str)
+    assert_type(await payment.capture.aretry("k", 12, currency="EUR"), str)
+    assert_type(await payment.capture.areconcile("k", via=payment.decline), None)
+    assert_type(payment.invoice(), None)
+    await payment.capture.aretry("k", "oops")  # type: ignore[arg-type]
+    await payment.capture.aretry("k", 10, currency=1)  # type: ignore[arg-type]
+    await payment.capture.areconcile("k", via=payment.capture)  # type: ignore[arg-type]
+    payment.capture.key  # type: ignore[attr-defined]

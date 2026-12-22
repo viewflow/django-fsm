@@ -88,12 +88,18 @@ then lets the first transaction commit or roll back. After each race it
 checks the stored payout and the receiver's log. Retries may send the
 same request again, but the seller must receive exactly one transfer.
 
+The same job tests async durable fields. It waits for two asyncio tasks
+on independent connections to reach the same row lock and checks that
+only one task calls the provider. It also cancels a task between the
+conditional update and commit on each write.
+
 For a longer run, point ``PGHOST``, ``PGPORT``, ``PGUSER`` and ``PGPASSWORD``
 at a test server where the user can create databases.
 
 .. code-block:: console
 
     python -m pip install -e '.[test]' 'psycopg[binary]>=3.2'
+    python -m django test tests.testapp.tests.test_async_durable_field --settings=tests.marketplace.postgres_settings
     DJANGO_FSM_STATEFUL_EXAMPLES=1000 python -m django test tests.marketplace.test_postgres_stateful --settings=tests.marketplace.postgres_settings
 
 To test across multiple Python and Django versions using ``tox``:

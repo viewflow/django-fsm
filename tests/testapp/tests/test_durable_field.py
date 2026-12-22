@@ -1411,9 +1411,13 @@ class DurableFieldTests(TransactionTestCase):
                 self.payment.charge(provider)
         provider.assert_not_called()
 
+    async def test_async_local_transition(self):
+        await self.payment.async_ship()
+        await self.payment.arefresh_from_db()
+        self.assertEqual(self.payment.shipping, "sent")
+        self.assertEqual(self.payment.shipping_version, 1)
+
     def test_unsupported_transition_modes(self):
-        with self.assertRaisesRegex(TypeError, "synchronous"):
-            self.payment.async_ship()
         with self.assertRaisesRegex(TypeError, "on_error"):
             self.payment.unsafe_ship()
 

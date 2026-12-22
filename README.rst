@@ -24,11 +24,11 @@ checks the current state and your business rules before the method runs.
   `plain Python class <Plain Python_>`_ with no third-party dependencies.
 - **Integrates with Django.** Store state on a `Django model <Django models_>`_,
   check user permissions and save changes through the ORM.
-- **Ordinary transitions can be sync or async.** Use the same decorator
+- **Transitions can be sync or async.** Use the same decorator
   for ``def`` and ``async def``. Run an
   `async transition <Async transitions_>`_ with ``await``.
-- **Supports recovery after a crash.** Durable transitions run synchronously
-  and can record a key before a worker calls an external service. Use a
+- **Supports recovery after a crash.** Durable transitions can record a key
+  before a worker calls an external service. Use a
   `Django field <Durable Django transitions_>`_ or
   `custom storage`_ in plain Python.
 
@@ -286,6 +286,38 @@ with its value at the start of the attempt. A mismatch raises
 accepted the charge. If the amount has changed, stop automatic recovery
 and verify the original request with the bank. Never retry with a new amount.
 
+Async payment providers
+~~~~~~~~~~~~~~~~~~~~~~~
+
+For an async client, replace the ``charge`` method in ``Payment`` with this
+version. Keep the method name so a worker can recover an existing claim.
+
+.. code-block:: python
+
+    @state.transition(source=Status.PENDING, target=Status.PAID,
+                      inputs=["amount"], results=["receipt"])
+    async def charge(self, client):
+        key = await self.charge.akey()
+        self.receipt = await client.charge(self.amount, key=key)
+
+.. code-block:: python
+
+    payment = await Payment.objects.aget(pk=payment_id)
+    await payment.charge(client)
+
+The first ``await self.charge.akey()`` commits the claim. The provider runs
+outside the database transaction. A second transaction saves the receipt
+and the paid state together. No extra ``asave()`` is needed. Keep SQL guard
+factories and ``@charge.commit`` hooks synchronous. The hook runs in the
+completion transaction and can use the synchronous Django ORM.
+
+Give each task its own model instance. If a task is cancelled during a
+write, django-fsm waits for the transaction to finish. Reload the row
+before deciding how to recover. For the decisions in `Recovering after a
+crash`_, use ``await payment.charge.areconcile(key)`` for confirmed success,
+``await payment.charge.areconcile(key, via=payment.fail)`` for a confirmed
+decline, or ``await payment.charge.aretry(key, client)`` for a safe retry.
+
 Finding work
 ~~~~~~~~~~~~
 
@@ -460,15 +492,14 @@ leaves the result committed.
 
 Run ``python -S -m tests.durable.async_webhook`` to see a
 `second worker recover a lost acknowledgement <tests/durable/async_webhook.py>`_.
-Django's ``FSMField(durable=True)`` still requires synchronous transitions.
 
 Type checking transitions
 -------------------------
 
 mypy and Pyright preserve the parameters and return type of an annotated
-transition. With ``durable=True``, ``retry()`` takes the original arguments
-after a positional string key. A transition passed to ``reconcile(via=...)``
-must be callable without arguments. Pyright 1.1.414 can miss a required
+transition. With ``durable=True``, ``retry()`` and ``aretry()`` take the original
+arguments after a positional string key. A transition passed as ``via``
+to ``reconcile()`` or ``areconcile()`` must be callable without arguments. Pyright 1.1.414 can miss a required
 argument if it has already checked a recovery method with the same
 signature except for a default value.
 

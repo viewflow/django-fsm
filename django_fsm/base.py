@@ -48,8 +48,8 @@ if TYPE_CHECKING:
     # Bare State annotations accept both modes. Subclasses keep typed calls.
     _Decorator = _TypeVar(
         "_Decorator",
-        bound=transitions.StateDecorator,
-        default=transitions.StateDecorator,
+        bound=transitions.Decorator,
+        default=transitions.Decorator,
         covariant=True,
     )
 else:
@@ -445,6 +445,10 @@ class TransitionBoundMethod:
                         self.parent._instance, self.caller_args, self.caller_kwargs
                     )
                 )
+
+        async def aprepare(self) -> None:
+            self.check(await self.transition.aget_unmet_condition(self.parent._instance))
+            await self.aresolve_target()
 
         async def aresolve_target(self) -> None:
             target = self.transition.target
@@ -884,7 +888,7 @@ class State(Generic[_Decorator]):
 
     @overload
     def __init__(
-        self: State[transitions.StateDecorator],
+        self: State[transitions.Decorator],
         states: Any,
         default: StateValue = None,
         *,
