@@ -1,0 +1,18 @@
+{
+  "cla_version": "1.0",
+  "pull_request": 328,
+  "url": "https://github.com/viewflow/django-fsm/pull/328",
+  "title": "Strengthen ValidCompletion for durable recovery in TLA+",
+  "base": "master",
+  "head_sha": "048260a715510632f5d5201f47c26219c94d64b0",
+  "merge_commit_sha": "545c5cbd20292c9c3f16af9be29644acee01aff5",
+  "merged_at": "2026-12-22T07:51:06Z",
+  "merged_by": "kmmbvnr",
+  "signatures": [],
+  "unsigned": [],
+  "exempt": [
+    "kmmbvnr"
+  ],
+  "unlinked": [],
+  "coAuthors": []
+}
