@@ -35,6 +35,8 @@ checks the current state and your business rules before the method runs.
 Installation
 ------------
 
+This version of ``django-fsm`` requires Python 3.11 or newer.
+
 .. code-block:: console
 
     python -m pip install django-fsm
@@ -369,9 +371,6 @@ must be callable without arguments.
 
 If you use the Django mypy plugin, install ``django-stubs>=6.1.3``.
 Older plugins can report ``"str" not callable`` on valid transitions.
-The ``django-fsm[typing]`` extra requires Python 3.11 or newer. You can
-still run django-fsm on Python 3.10 and check the code in a separate
-environment with ``mypy --python-version 3.10``.
 
 For Django recovery methods, use ``@state.transition(...)`` or
 ``@transition(field=state, ...)`` in the model body. With ``field="state"``,

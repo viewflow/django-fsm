@@ -2,8 +2,9 @@
 # pyright: reportUnnecessaryTypeIgnoreComment=true
 """Check bare field annotations, ordinary subclasses and durable subclasses."""
 
+from typing import assert_type
+
 from django.db import models
-from typing_extensions import assert_type
 
 from django_fsm import FSMField, State, transition
 from django_fsm.transitions import DurableFieldDecorator

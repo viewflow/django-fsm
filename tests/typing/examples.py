@@ -2,9 +2,10 @@
 # pyright: reportUnnecessaryTypeIgnoreComment=true
 """Check the signatures exposed to callers of the runnable examples."""
 
+from typing import assert_type
+
 from django.contrib import admin
 from django.http import HttpRequest
-from typing_extensions import assert_type
 
 from django_fsm.admin import FlowAdminMixin
 from tests.checkout.models import Checkout

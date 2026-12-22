@@ -2,7 +2,7 @@
 # pyright: reportUnnecessaryTypeIgnoreComment=true
 """Static consumer checks. An unused ignore means an invalid call was accepted."""
 
-from typing_extensions import assert_type
+from typing import assert_type
 
 from django_fsm import State, can_proceed
 

@@ -2,10 +2,9 @@
 # pyright: reportUnnecessaryTypeIgnoreComment=true
 """Consumer examples checked by both mypy and pyright."""
 
-from typing import Any, Callable
+from typing import Any, Callable, assert_type
 
 from django.db import models
-from typing_extensions import assert_type
 
 from django_fsm import (
     ConcurrentTransition,
