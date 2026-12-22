@@ -336,7 +336,10 @@ class Transition:
 
     def has_perm(self, instance: object, user: UserModel) -> bool:
         """Checks if the given user has permission to perform this transition."""
-        return _require_sync(self._permission(instance, user), "ahas_transition_perm()")
+        return _require_sync(
+            self._permission(instance, user),
+            "ahas_perm() for permission alone or ahas_transition_perm() for availability",
+        )
 
     async def ahas_perm(self, instance: object, user: UserModel) -> bool:
         return await _await_checked(self._permission(instance, user))
@@ -560,6 +563,10 @@ class TransitionBoundMethod:
         """The transition declared for the current state, available or not."""
         return self._descriptor.get_transition(self._state.get(self._instance))
 
+    async def _adeclared_transition(self) -> Optional[Transition]:
+        value = await self._state.aget(self._instance)
+        return self._descriptor.get_transition(value)
+
     def _current_transition(self) -> Optional[Transition]:
         persistence = self._state._persistence
         if persistence:
@@ -595,17 +602,29 @@ class TransitionBoundMethod:
             return transition.has_perm(self._instance, user)
         return False
 
+    async def ahas_perm(self, user: UserModel) -> bool:
+        """Check permission for the current source, even during recovery."""
+        transition = await self._adeclared_transition()
+        if transition:
+            return await transition.ahas_perm(self._instance, user)
+        return False
+
+    def _label(self, transition: Optional[Transition]) -> str:
+        if transition:
+            return transition.label
+        try:
+            return self._func.label  # type: ignore
+        except AttributeError:
+            return self._func.__name__.title()
+
     @property
     def label(self) -> str:
         """Transition human-readable label."""
-        transition = self._declared_transition()
-        if transition:
-            return transition.label
-        else:
-            try:
-                return self._func.label  # type: ignore
-            except AttributeError:
-                return self._func.__name__.title()
+        return self._label(self._declared_transition())
+
+    async def alabel(self) -> str:
+        """Return the transition label, awaiting the state getter if needed."""
+        return self._label(await self._adeclared_transition())
 
     @property
     def is_async(self) -> bool:

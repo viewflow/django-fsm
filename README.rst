@@ -297,7 +297,7 @@ an existing claim.
 
     @state.transition(source=Status.PENDING, target=Status.PAID,
                       inputs=["amount"], results=["receipt"])
-    async def charge(self, client):
+    async def charge(self, client) -> None:
         async with asyncio.timeout(5):
             key = await self.charge.akey()
             self.receipt = await client.charge(self.amount, key=key)
@@ -347,6 +347,13 @@ recover. For the decisions in `Recovering after a crash`_, use
 ``await payment.charge.areconcile(key)`` for confirmed success,
 ``await payment.charge.areconcile(key, via=payment.fail)`` for a confirmed
 decline, or ``await payment.charge.aretry(key, client)`` for a safe retry.
+
+For a new charge, ``await ahas_transition_perm(payment.charge, user)``
+checks availability, conditions and permission. It returns ``False`` while
+a key is active. To check just the permission declared for the current
+state, use ``await payment.charge.ahas_perm(user)`` or, in synchronous code,
+``payment.charge.has_perm(user)``. Your application decides who may retry
+or reconcile a payment. Recovery calls do not check user permissions.
 
 Finding work
 ~~~~~~~~~~~~
@@ -505,7 +512,7 @@ tasks and timeouts apply as in `Async payment providers`_.
         # Supply a getter and a conditional setter as above.
 
         @state.transition(source="ready", target="sent")
-        async def send(self, client):
+        async def send(self, client) -> None:
             key = await self.send.akey()
             await client.post("order-42-paid", key=key)
 
@@ -530,12 +537,20 @@ With an async getter, read the stored state with
 ``await Webhook.state.aget(webhook)``. Inside the transition, ``self.state``
 reads the live target without I/O. Use ``await acan_proceed(webhook.send)``
 and ``await ahas_transition_perm(webhook.send, user)`` for async checks.
+During recovery, ``await webhook.send.alabel()`` and
+``await webhook.send.ahas_perm(user)`` read the label and check the
+declared permission even while a key is active.
 
 Cancellation before the claim leaves the record unchanged. If the caller
 is cancelled, it waits for a running setter to finish. At event loop shutdown
 the setter itself can also be cancelled. A custom adapter that delegates
 work to a thread must handle that cancellation and wait for its write to
 settle. Give storage operations their own timeouts.
+
+For external storage, always supply a ``@state.getter()`` that reads the
+committed record. A setter can commit and then raise ``CancelledError``.
+Without a getter, the instance only records writes whose setter returned
+successfully and can still show the previous state or key after shutdown.
 
 A cancelled claim can leave a key with no request sent. If cancellation
 arrives during completion, the result can commit while ``on_success`` is

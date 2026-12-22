@@ -133,6 +133,8 @@ class AsyncPayment:
 async def async_recover(p: AsyncPayment, key: str) -> None:
     assert_type(await p.charge(1), str)
     assert_type(await p.charge.akey(), str)
+    assert_type(await p.charge.ahas_perm(object()), bool)
+    assert_type(await p.charge.alabel(), str)
     assert_type(await p.authorize.akey(), str)
     assert_type(await p.authorize.aretry(key, 1), Any)
     await p.authorize.aretry(key, "oops")  # type: ignore[arg-type]

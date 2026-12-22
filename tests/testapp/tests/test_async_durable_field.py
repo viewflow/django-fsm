@@ -1,6 +1,7 @@
 """Django durable transitions keep external awaits outside both writes."""
 
 import asyncio
+from concurrent.futures import Future
 from threading import Event, get_ident
 from unittest import skipUnless
 from unittest.mock import AsyncMock, patch
@@ -20,6 +21,8 @@ from django_fsm import (
     ahas_transition_perm,
     transition,
 )
+from django_fsm.fields import _on_database_thread
+from django_fsm.persistence import Execution
 
 from . import passthrough
 
@@ -89,6 +92,15 @@ class AsyncPayment(models.Model):
     async def send(self):
         pass
 
+    @delivery.transition(
+        source="new",
+        target="sent",
+        label="Send receipt",
+        permission="testapp.change_asyncpayment",
+    )
+    async def notify(self, provider):
+        await provider(key=await self.notify.akey())
+
 
 class AsyncInvoice(models.Model):
     payment = models.OneToOneField(AsyncPayment, on_delete=models.CASCADE)
@@ -137,6 +149,32 @@ class DurableAsyncTests(TransactionTestCase):
         self.assertEqual(
             (await AsyncInvoice.objects.aget(payment=p)).receipt, p.receipt
         )
+
+    async def test_string_permission_while_delivery_is_interrupted(self):
+        class Operator:
+            def has_perm(self, permission, obj=None):
+                if permission != "testapp.change_asyncpayment" or obj is None:
+                    return False
+                return AsyncPayment.objects.filter(pk=obj.pk).exists()
+
+        with self.assertRaises(TimeoutError):
+            await self.p.notify(AsyncMock(side_effect=TimeoutError))
+        payment = await AsyncPayment.objects.aget(pk=self.p.pk)
+        user = Operator()
+        self.assertFalse(await ahas_transition_perm(payment.notify, user))
+        self.assertTrue(await payment.notify.ahas_perm(user))
+        self.assertEqual(await payment.notify.alabel(), "Send receipt")
+
+        partial = await AsyncPayment.objects.only("delivery").aget(pk=self.p.pk)
+        self.assertEqual(await partial.notify.alabel(), partial.notify.label)
+        self.assertTrue(await partial.notify.ahas_perm(user))
+        deferred = await AsyncPayment.objects.defer("delivery").aget(pk=self.p.pk)
+        with self.assertRaisesRegex(ValueError, "Load delivery"):
+            await deferred.notify.ahas_perm(user)
+
+        await payment.notify.areconcile(payment.delivery_key)
+        self.assertFalse(await payment.notify.ahas_perm(user))
+        self.assertEqual(await payment.notify.alabel(), "Notify")
 
     async def test_retry_renews_and_failed_hook_only_rolls_back_completion(self):
         p = self.p
@@ -371,6 +409,29 @@ class DurableAsyncTests(TransactionTestCase):
 
         with self.assertRaisesRegex(TypeError, "synchronous commit hook"):
             AsyncPayment.capture._descriptor.commit(invalid)
+
+    async def test_database_thread_releases_access_before_signalling(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                execution = Execution(self.p.capture)
+                finished = Future()
+                seen = []
+                finished.add_done_callback(
+                    lambda _: seen.append(execution.storage_thread)
+                )
+
+                def operation():
+                    self.assertEqual(execution.storage_thread, get_ident())
+                    if fail:
+                        raise ValueError("rollback")
+
+                with patch("django_fsm.fields.Future", return_value=finished):
+                    if fail:
+                        with self.assertRaisesRegex(ValueError, "rollback"):
+                            await _on_database_thread(execution, operation)
+                    else:
+                        await _on_database_thread(execution, operation)
+                self.assertEqual(seen, [None])
 
     def test_cancellation_waits_for_commit_or_rollback(self):
         for pause, receipt, shutdown in (

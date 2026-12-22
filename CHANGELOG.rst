@@ -10,6 +10,10 @@ Unreleased
   to recover the same record. For a standalone ``State`` with an async getter,
   use ``await Webhook.state.aget(webhook)``. Django guard factories and commit
   hooks stay synchronous.
+- Add ``await method.ahas_perm(user)`` and ``await method.alabel()`` to
+  check a transition's declared permission and read its label during
+  recovery. ``ahas_transition_perm()`` still checks availability and
+  conditions before checking permission.
 - Allow durable field guards to return ``~Exists(...)`` to check for the
   absence of matching rows.
 - Drop Python 3.10 support. Python 3.11 is now the minimum version.
