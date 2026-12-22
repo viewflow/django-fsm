@@ -10,7 +10,22 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from typing import Any, Dict, Mapping, Iterable, List, Optional, Tuple, Type, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Generic,
+    Iterable,
+    List,
+    Literal,
+    Mapping,
+    Optional,
+    Tuple,
+    Type,
+    TypeVar,
+    cast,
+    overload,
+)
 
 from .persistence import Attempt, Persistence
 from .this_object import ThisObject
@@ -23,6 +38,12 @@ from .typing import (
     StateValue,
     TransitionFunction,
 )
+
+if TYPE_CHECKING:
+    from . import _transitions
+
+# A literal durable=True selects a decorator with recovery operations.
+_Decorator = TypeVar("_Decorator")
 
 #: Bound from the predicates passed to ``State.transition`` so typed
 #: conditions/permissions keep their parameter type at the registration site.
@@ -752,7 +773,7 @@ class StateDescriptor:
 
         return transitions
 
-    def get_outgoing_transitions(self, state: State) -> List[Transition]:
+    def get_outgoing_transitions(self, state: StateValue) -> List[Transition]:
         # Use the same source precedence as a direct call, including the
         # model field's "+" fallback when there is no exact match.
         return [
@@ -763,7 +784,7 @@ class StateDescriptor:
             or state not in transition.declared_targets()
         ]
 
-    def get_available_transitions(self, flow, state: State, user):
+    def get_available_transitions(self, flow, state: StateValue, user):
         unfinished = None
         if self._state._persistence:
             _, unfinished = self._state._persistence.inspect(flow)
@@ -776,7 +797,7 @@ class StateDescriptor:
         ]
 
 
-class State:
+class State(Generic[_Decorator]):
     """State slot field.
 
     With ``durable=True``, the setter receives the previous and current
@@ -784,6 +805,24 @@ class State:
     """
 
     ANY = MARKER("ANY")
+
+    @overload
+    def __init__(
+        self: State[_transitions.DurableDecorator],
+        states: Any,
+        default: StateValue = None,
+        *,
+        durable: Literal[True],
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: State[_transitions.Decorator],
+        states: Any,
+        default: StateValue = None,
+        *,
+        durable: bool = False,
+    ) -> None: ...
 
     def __init__(
         self, states: Any, default: StateValue = None, *, durable: bool = False
@@ -798,6 +837,14 @@ class State:
 
     def __set_name__(self, owner: Type[object], name: str) -> None:
         self._name = name
+
+    @overload
+    def __get__(
+        self, instance: None, owner: type
+    ) -> _transitions.ClassState[_Decorator]: ...
+
+    @overload
+    def __get__(self, instance: object, owner: type | None = None) -> Any: ...
 
     def __get__(self, instance: object, owner: Optional[Type[object]] = None) -> Any:
         if instance is not None:
@@ -893,7 +940,7 @@ class State:
         conditions: Optional[List[Condition[T]]] = None,
         permission: Optional[Permission[T]] = DEFAULT,
         custom: Optional[Dict] = None,
-    ) -> Any:
+    ) -> _Decorator:
         """Decorator to mark a method as a state transition."""
         if target is None:
             raise ValueError(
@@ -933,14 +980,14 @@ class State:
 
             return descriptor
 
-        return _wrapper
+        return cast("_Decorator", _wrapper)
 
-    def super(self) -> Any:
+    def super(self) -> _Decorator:
         def _wrapper(func: Any) -> Any:
             self._check_sync(func, "transition")
             return SuperTransitionDescriptor(self, func)
 
-        return _wrapper
+        return cast("_Decorator", _wrapper)
 
     def setter(self) -> Any:
         """Register a scalar setter or a durable (previous, current, transition) setter."""

@@ -114,8 +114,14 @@ Building and Checking Packages
 Type Checking
 -------------
 
-The package includes ``py.typed``. The core and consumer examples are checked
-with mypy and pyright:
+The package includes ``py.typed``. Both mypy and Pyright check the core and
+the examples in ``tests/typing``. Each example uses ``assert_type`` to catch
+lost types and treats unused ignores as errors so an invalid call cannot
+silently start passing.
+
+Run the full typing suite on Python 3.11 or newer. The optional Django
+mypy plugin needs ``django-stubs>=6.1.3`` to preserve the decorator type
+on a custom field. On Python 3.10, run the checks without the plugin.
 
 .. code-block:: console
 

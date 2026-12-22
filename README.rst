@@ -347,6 +347,19 @@ Explore the examples in the repository.
 - `Recovery decisions <tests/durable/payment_recovery.py>`_
 - `Payment and notification flow <tests/durable/payment_flow.py>`_
 
+Type checking transitions
+-------------------------
+
+mypy and Pyright preserve the parameters and return type of an annotated
+transition. With ``durable=True``, ``retry()`` takes the original arguments
+after a positional string key. A transition passed to ``reconcile(via=...)``
+must be callable without arguments.
+
+For Django recovery methods, use ``@state.transition(...)`` or
+``@transition(field=state, ...)`` in the model body. A string field name
+such as ``field="state"`` preserves the call signature but gives the type
+checker no information about whether the field is durable.
+
 Django admin, Viewflow and REST
 -------------------------------
 

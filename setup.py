@@ -49,9 +49,10 @@ setuptools.setup(
         ],
         "typing": [
             "Django>=5.2",
-            "mypy>=1.11",
-            "pyright>=1.1.390",
-            "django-stubs>=5.2",
+            "mypy>=2.5",
+            "pyright>=1.1.414",
+            "django-stubs>=6.1.3; python_version >= '3.11'",
+            "django-stubs>=6.0.9; python_version < '3.11'",
         ],
         "all": [
             "Django>=5.2",
