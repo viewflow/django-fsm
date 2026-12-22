@@ -1,0 +1,18 @@
+{
+  "cla_version": "1.0",
+  "pull_request": 330,
+  "url": "https://github.com/viewflow/django-fsm/pull/330",
+  "title": "Generate concurrent PostgreSQL payout recovery tests with Hypothesis (#317)",
+  "base": "master",
+  "head_sha": "017e170fe5a275d267b0dffdfd304a36dc90b3f0",
+  "merge_commit_sha": "add8533fa2fc4048d497df3deac915d04eea8481",
+  "merged_at": "2026-12-22T09:10:49Z",
+  "merged_by": "kmmbvnr",
+  "signatures": [],
+  "unsigned": [],
+  "exempt": [
+    "kmmbvnr"
+  ],
+  "unlinked": [],
+  "coAuthors": []
+}
