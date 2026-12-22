@@ -1,13 +1,20 @@
 """python -m tests.order_validation.demo"""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from django.db import transaction
-from tests.example_support import Declined, run
+from tests.example_support import Declined, Receiver, run
 
 from .services import verify_check
 
+if TYPE_CHECKING:
+    from .models import Check, OrderReview
+
 
 @transaction.atomic
-def start_review():
+def start_review() -> OrderReview:
     from .models import OrderReview
 
     review = OrderReview.objects.create()
@@ -16,7 +23,7 @@ def start_review():
     return review
 
 
-def run_checks(review):
+def run_checks(review: OrderReview) -> None:
     from .models import Check
 
     for check in review.checks.filter(Check.state.ready("pending")).order_by("service"):
@@ -28,12 +35,12 @@ def run_checks(review):
             check.validate.reconcile(refusal.key, via=check.reject)
 
 
-def confirm(check, key):
+def confirm(check: Check, key: str) -> None:
     verify_check(check.service, key, order=check.review_id)
     check.validate.reconcile(key)
 
 
-def demo(remote):
+def demo(remote: Receiver) -> None:
     review = start_review()
     remote.timeout = "fraud"
     run_checks(review)
@@ -42,6 +49,7 @@ def demo(remote):
         list(review.checks.order_by("service").values_list("service", "state")),
     )
     fraud = review.checks.get(service="fraud")
+    assert fraud.state_key is not None
     confirm(fraud, fraud.state_key)
     if review.approve.can_proceed():
         review.approve()

@@ -4,6 +4,16 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+- Drop Python 3.10 support. Python 3.11 is now the minimum version.
+- Preserve transition and state hook signatures in mypy and Pyright (#318).
+  Both checkers infer the arguments and result of ``retry()`` on inherited
+  fields and reject extra required arguments on commit hooks. For typed
+  recovery calls, pass the field object instead of its name.
+  Replacing a transition with a plain method drops the transition and can
+  now trigger a mypy override error. For plain Python ``State``, use
+  ``@Base.state.super()`` to keep the original transition rules.
+- Require ``django-stubs>=6.1.3`` for the Django mypy plugin. Earlier versions
+  can report ``"str" not callable`` on valid transitions.
 - Require object change permission as well as transition permission for
   Django admin actions. Roll back durable form edits that invalidate
   transition conditions in admin and Viewflow.

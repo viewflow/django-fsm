@@ -1,5 +1,6 @@
 """Run actual workers in fresh processes, including the intentional crashes."""
 
+from collections.abc import Callable
 import os
 import subprocess
 import sys
@@ -9,8 +10,11 @@ from django.conf import settings
 from django.core.management import call_command
 from django.db import connection
 
+from tests.example_support import Receiver
 
-def run(package, demo):
+
+def run(package: str | None, demo: Callable[[Receiver], None]) -> None:
+    assert package
     os.environ["DJANGO_SETTINGS_MODULE"] = package + ".settings"
     django.setup()
     call_command("migrate", run_syncdb=True, verbosity=0)
@@ -20,7 +24,7 @@ def run(package, demo):
         connection.close()
 
 
-def run_worker(*args, crash_after="", crash_before=""):
+def run_worker(*args: str, crash_after: str = "", crash_before: str = "") -> None:
     child = subprocess.run(
         [sys.executable, "-m", *args],
         env={

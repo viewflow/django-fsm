@@ -6,7 +6,7 @@ from .models import Payment
 
 
 @task
-def charge_payment(pk):
+def charge_payment(pk: int) -> None:
     payment = Payment.objects.filter(Payment.state.ready("pending"), pk=pk).first()
     if payment:
         try:
@@ -15,7 +15,7 @@ def charge_payment(pk):
             return  # Another worker changed this row.
 
 
-def scan_pending():
+def scan_pending() -> None:
     ready = Payment.objects.filter(Payment.state.ready("pending"))
     for pk in ready.values_list("pk", flat=True):
         charge_payment.enqueue(pk)

@@ -10,7 +10,23 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from typing import Any, Dict, Mapping, Iterable, List, Optional, Tuple, Type, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Generic,
+    Iterable,
+    List,
+    Literal,
+    Mapping,
+    Optional,
+    Tuple,
+    Type,
+    TypeVar,
+    cast,
+    overload,
+)
 
 from .persistence import Attempt, Persistence
 from .this_object import ThisObject
@@ -24,9 +40,25 @@ from .typing import (
     TransitionFunction,
 )
 
+if TYPE_CHECKING:
+    from typing_extensions import TypeVar as _TypeVar
+
+    from . import transitions
+
+    # Bare State annotations accept both modes. Subclasses keep typed calls.
+    _Decorator = _TypeVar(
+        "_Decorator",
+        bound=transitions.Decorator,
+        default=transitions.Decorator,
+        covariant=True,
+    )
+else:
+    _Decorator = TypeVar("_Decorator")
+
 #: Bound from the predicates passed to ``State.transition`` so typed
 #: conditions/permissions keep their parameter type at the registration site.
 T = TypeVar("T")
+_Hook = TypeVar("_Hook", bound=Callable[..., Any])
 
 
 async def _await_if_needed(value: Any) -> Any:
@@ -150,9 +182,9 @@ class Transition:
         source: StateValue = DEFAULT,
         target: Optional[StateValue] = DEFAULT,
         label: Optional[str] = None,
-        conditions: Optional[List[Condition]] = None,
-        permission: Optional[Permission] = DEFAULT,
-        custom: Optional[Dict] = None,
+        conditions: Optional[List[Condition[Any]]] = None,
+        permission: Optional[Permission[Any]] = DEFAULT,
+        custom: Optional[Dict[Any, Any]] = None,
         *,
         method: Optional[TransitionFunction] = None,
         on_error: Optional[StateValue] = None,
@@ -752,7 +784,7 @@ class StateDescriptor:
 
         return transitions
 
-    def get_outgoing_transitions(self, state: State) -> List[Transition]:
+    def get_outgoing_transitions(self, state: StateValue) -> List[Transition]:
         # Use the same source precedence as a direct call, including the
         # model field's "+" fallback when there is no exact match.
         return [
@@ -763,7 +795,7 @@ class StateDescriptor:
             or state not in transition.declared_targets()
         ]
 
-    def get_available_transitions(self, flow, state: State, user):
+    def get_available_transitions(self, flow, state: StateValue, user):
         unfinished = None
         if self._state._persistence:
             _, unfinished = self._state._persistence.inspect(flow)
@@ -776,7 +808,7 @@ class StateDescriptor:
         ]
 
 
-class State:
+class State(Generic[_Decorator]):
     """State slot field.
 
     With ``durable=True``, the setter receives the previous and current
@@ -785,19 +817,45 @@ class State:
 
     ANY = MARKER("ANY")
 
+    @overload
+    def __init__(
+        self: State[transitions.DurableDecorator],
+        states: Any,
+        default: StateValue = None,
+        *,
+        durable: Literal[True],
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: State[transitions.Decorator],
+        states: Any,
+        default: StateValue = None,
+        *,
+        durable: bool = False,
+    ) -> None: ...
+
     def __init__(
         self, states: Any, default: StateValue = None, *, durable: bool = False
     ):
         self._owners: Dict[int, Optional[asyncio.Task]] = {}
         self._persistence = Persistence(self) if durable else None
         self._default = default
-        self._setter = None
-        self._getter = None
-        self._on_success = None
+        self._setter: Callable[..., Any] | None = None
+        self._getter: Callable[..., Any] | None = None
+        self._on_success: Callable[..., Any] | None = None
         self._name: Optional[str] = None
 
     def __set_name__(self, owner: Type[object], name: str) -> None:
         self._name = name
+
+    @overload
+    def __get__(
+        self, instance: None, owner: type
+    ) -> transitions.ClassState[_Decorator]: ...
+
+    @overload
+    def __get__(self, instance: object, owner: type | None = None) -> Any: ...
 
     def __get__(self, instance: object, owner: Optional[Type[object]] = None) -> Any:
         if instance is not None:
@@ -892,8 +950,8 @@ class State:
         label: Optional[str] = None,
         conditions: Optional[List[Condition[T]]] = None,
         permission: Optional[Permission[T]] = DEFAULT,
-        custom: Optional[Dict] = None,
-    ) -> Any:
+        custom: Optional[Dict[Any, Any]] = None,
+    ) -> _Decorator:
         """Decorator to mark a method as a state transition."""
         if target is None:
             raise ValueError(
@@ -933,35 +991,35 @@ class State:
 
             return descriptor
 
-        return _wrapper
+        return cast("_Decorator", _wrapper)
 
-    def super(self) -> Any:
+    def super(self) -> _Decorator:
         def _wrapper(func: Any) -> Any:
             self._check_sync(func, "transition")
             return SuperTransitionDescriptor(self, func)
 
-        return _wrapper
+        return cast("_Decorator", _wrapper)
 
-    def setter(self) -> Any:
+    def setter(self) -> Callable[[_Hook], _Hook]:
         """Register a scalar setter or a durable (previous, current, transition) setter."""
 
-        def _wrapper(func: Any) -> Any:
+        def _wrapper(func: _Hook) -> _Hook:
             self._check_sync(func, "setter")
             self._setter = func
             return func
 
         return _wrapper
 
-    def getter(self) -> Any:
-        def _wrapper(func: Any) -> Any:
+    def getter(self) -> Callable[[_Hook], _Hook]:
+        def _wrapper(func: _Hook) -> _Hook:
             self._check_sync(func, "getter")
             self._getter = func
             return func
 
         return _wrapper
 
-    def on_success(self) -> Any:
-        def _wrapper(func: Any) -> Any:
+    def on_success(self) -> Callable[[_Hook], _Hook]:
+        def _wrapper(func: _Hook) -> _Hook:
             # The hook runs after the commit. Reject it before any operation.
             self._check_sync(func, "success hook")
             self._on_success = func

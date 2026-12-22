@@ -10,6 +10,7 @@ The conditional UPDATE freezes the amount on request and receipt on charge.
 Reload after failures. Only the FSM record is restored automatically.
 """
 
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import asdict
 from enum import Enum
@@ -21,10 +22,13 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from typing import TypeGuard
 
 from django_fsm import State, StateData
 
 logger = logging.getLogger(__name__)
+
+Provider = Callable[[str, int], str | None]
 
 
 class ProviderError(Exception):
@@ -44,14 +48,21 @@ class PaymentStatus(str, Enum):
     ARCHIVED = "archived"
 
 
-def usable_receipt(value):
+def usable_receipt(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value.strip())
 
 
 class Payment:
     state = State(PaymentStatus, default=PaymentStatus.NEW, durable=True)
 
-    def __init__(self, db, pk, record, amount, receipt):
+    def __init__(
+        self,
+        db: sqlite3.Connection,
+        pk: int,
+        record: str,
+        amount: int | None,
+        receipt: str | None,
+    ) -> None:
         self.db, self.pk = db, pk
         data = json.loads(record)
         data["value"] = PaymentStatus(data["value"])
@@ -59,18 +70,20 @@ class Payment:
         self.amount, self.receipt = amount, receipt
 
     @state.getter()
-    def read(self):
+    def read(self) -> StateData:
         return self.record
 
     @state.setter()
-    def save(self, previous, current, transition):
+    def save(self, previous: StateData, current: StateData, transition: str) -> None:
         # Only completion publishes business fields. The live self.state
         # may already be the target while current.value is still pending.
         complete = current.key is None
         # The body, retry and reconcile all complete here. Validate what this
         # write publishes, so no path commits an invalid amount or receipt.
-        if complete and transition == "request" and not (
-            type(self.amount) is int and self.amount > 0
+        if (
+            complete
+            and transition == "request"
+            and not (type(self.amount) is int and self.amount > 0)
         ):
             raise ValueError("Expected a positive amount in cents")
         if (
@@ -114,11 +127,13 @@ class Payment:
         self.record = current
 
     @state.transition(source=PaymentStatus.NEW, target=PaymentStatus.PENDING)
-    def request(self, amount):
+    def request(self, amount: int) -> None:
         self.amount = amount
 
     @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.PAID)
-    def charge(self, provider):
+    def charge(self, provider: Provider) -> str:
+        if self.amount is None:
+            raise ValueError("A pending payment requires an amount")
         receipt = provider(self.charge.key, self.amount)
         if not usable_receipt(receipt):
             # Report an adapter error to the worker. The setter would refuse
@@ -128,14 +143,14 @@ class Payment:
         return receipt
 
     @state.transition(source=PaymentStatus.PENDING, target=PaymentStatus.FAILED)
-    def fail(self):
+    def fail(self) -> None:
         """Record a definitive decline without contacting the provider."""
 
 
-def worker(database, provider):
+def worker(database: str | Path, provider: Provider) -> None:
     """Process only unclaimed rows. A separate recovery decision owns existing keys."""
 
-    def send(key, amount):
+    def send(key: str, amount: int) -> str | None:
         try:
             return provider(key, amount)
         except Exception as exc:
@@ -158,8 +173,8 @@ def worker(database, provider):
         db.close()
 
 
-def fake_provider(database, crash):
-    def charge(idempotency_key, amount):
+def fake_provider(database: str | Path, crash: bool) -> Provider:
+    def charge(idempotency_key: str, amount: int) -> str:
         db = sqlite3.connect(database)
         try:
             with db:
@@ -182,7 +197,7 @@ def fake_provider(database, crash):
     return charge
 
 
-def demo(directory):
+def demo(directory: Path) -> None:
     database, remote = directory / "app.db", directory / "remote.db"
     db = sqlite3.connect(database)
     provider = sqlite3.connect(remote)
@@ -242,6 +257,7 @@ if __name__ == "__main__":
                     "SELECT id,record,amount,receipt FROM payments WHERE id=1"
                 ).fetchone()
                 payment = Payment(db, *row)
+                assert payment.record.key is not None
                 payment.charge.retry(payment.record.key, send)
         else:
             worker(database, send)

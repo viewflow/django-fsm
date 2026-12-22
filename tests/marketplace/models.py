@@ -4,21 +4,32 @@ Treat the authorized order (including its allocation in USD cents) as immutable.
 All writers use conditional updates. Discard stale instances after a conflict.
 """
 
+from __future__ import annotations
+
 import logging
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from django.db import models
 
 from django_fsm import ConcurrentTransition, FSMField, RecoveryConflict
 
+if TYPE_CHECKING:
+    from .demo import Receiver
+
 logger = logging.getLogger(__name__)
 
 
-def allocation(shares):
+class CaptureInputs(TypedDict):
+    intent: str
+    shares: dict[str, int]
+
+
+def allocation(shares: dict[str, int]) -> dict[str, int]:
     """SQLite compares JSON as text, so store and match one key order."""
     return dict(sorted(shares.items()))
 
 
-def reference(value):
+def reference(value: object) -> str:
     """Commit only a usable provider reference. Otherwise the claim stays open."""
     if not isinstance(value, str) or not value.strip():
         raise ValueError("The provider returned no reference")
@@ -32,31 +43,34 @@ class Order(models.Model):
         SETTLING = "settling"
         SETTLED = "settled"
 
+    state_key: str | None
+    state_transition: str | None
     state = FSMField(
         durable=True,
         max_length=20,
         choices=Status.choices,
         default=Status.AUTHORIZED,
     )
-    intent = models.CharField(max_length=100, unique=True)
-    shares = models.JSONField()
-    charge_id = models.CharField(max_length=100, default="")
+    intent: models.CharField[str, str] = models.CharField(max_length=100, unique=True)
+    shares: models.JSONField[dict[str, int], dict[str, int]] = models.JSONField()
+    payouts: models.Manager[Payout]
+    charge_id: models.CharField[str, str] = models.CharField(max_length=100, default="")
 
-    def save(self, *args, **kwargs):
+    def save(self, *args: Any, **kwargs: Any) -> None:
         self.shares = allocation(self.shares)
         super().save(*args, **kwargs)
 
-    def inputs(self):
-        return dict(intent=self.intent, shares=allocation(self.shares))
+    def inputs(self) -> CaptureInputs:
+        return {"intent": self.intent, "shares": allocation(self.shares)}
 
-    def can_capture(self):
+    def can_capture(self) -> bool:
         return (
             not self.charge_id
             and bool(self.shares)
             and all(type(n) is int and n > 0 for n in self.shares.values())
         )
 
-    def uncaptured(self):
+    def uncaptured(self) -> models.Exists:
         return models.Exists(
             Order.objects.filter(
                 pk=models.OuterRef("pk"), charge_id="", shares=allocation(self.shares)
@@ -71,14 +85,14 @@ class Order(models.Model):
         guards=[uncaptured],
         results=["charge_id"],
     )
-    def capture(self, stripe):
+    def capture(self, stripe: Receiver) -> None:
         self.charge_id = stripe.capture(self.capture.key, **self.inputs())
 
     @capture.commit
-    def check_charge(self):
+    def check_charge(self) -> None:
         reference(self.charge_id)
 
-    def verify(self, stripe):
+    def verify(self, stripe: Receiver) -> None:
         """Apply an already confirmed capture without sending it again."""
         if (
             self.state != self.Status.AUTHORIZED
@@ -91,11 +105,11 @@ class Order(models.Model):
         self.capture.reconcile(self.state_key)
 
     @state.transition(source=Status.PAID, target=Status.SETTLING, inputs=["charge_id"])
-    def prepare_payouts(self):
+    def prepare_payouts(self) -> None:
         pass
 
     @prepare_payouts.commit
-    def create_payouts(self):
+    def create_payouts(self) -> None:
         Payout.objects.using(self._state.db).bulk_create(
             [
                 Payout(order=self, seller=seller, amount=amount)
@@ -103,7 +117,7 @@ class Order(models.Model):
             ]
         )
 
-    def all_paid(self):
+    def all_paid(self) -> bool:
         paid = self.payouts.filter(state=Payout.Status.TRANSFERRED).values_list(
             "seller", "amount"
         )
@@ -115,7 +129,7 @@ class Order(models.Model):
         conditions=[all_paid],
         inputs=["charge_id"],
     )
-    def complete(self):
+    def complete(self) -> None:
         pass
 
 
@@ -124,29 +138,35 @@ class Payout(models.Model):
         PENDING = "pending"
         TRANSFERRED = "transferred"
 
+    state_key: str | None
+    state_transition: str | None
     state = FSMField(
         durable=True, max_length=20, choices=Status.choices, default=Status.PENDING
     )
-    order = models.ForeignKey(Order, on_delete=models.PROTECT, related_name="payouts")
-    seller = models.CharField(max_length=100)
-    amount = models.PositiveIntegerField()
-    transfer_id = models.CharField(max_length=100, default="")
+    order: models.ForeignKey[Order, Order] = models.ForeignKey(
+        Order, on_delete=models.PROTECT, related_name="payouts"
+    )
+    seller: models.CharField[str, str] = models.CharField(max_length=100)
+    amount: models.PositiveIntegerField[int, int] = models.PositiveIntegerField()
+    transfer_id: models.CharField[str, str] = models.CharField(
+        max_length=100, default=""
+    )
 
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["order", "seller"], name="one_per_seller")
         ]
 
-    def authorized(self):
+    def authorized(self) -> bool:
         return (
             bool(self.order.charge_id)
             and self.order.shares.get(self.seller) == self.amount
         )
 
-    def can_transfer(self):
+    def can_transfer(self) -> bool:
         return not self.transfer_id and self.authorized()
 
-    def captured_charge(self):
+    def captured_charge(self) -> models.Exists:
         return models.Exists(
             Order.objects.filter(
                 pk=models.OuterRef("order_id"),
@@ -163,7 +183,7 @@ class Payout(models.Model):
         inputs=["order_id", "seller", "amount"],
         results=["transfer_id"],
     )
-    def transfer(self, stripe):
+    def transfer(self, stripe: Receiver) -> None:
         self.transfer_id = stripe.transfer(
             self.transfer.key,
             seller=self.seller,
@@ -172,13 +192,13 @@ class Payout(models.Model):
         )
 
     @transfer.commit
-    def check_transfer(self):
+    def check_transfer(self) -> None:
         # Reconciliation skips admission conditions.
         if not self.authorized():
             raise RecoveryConflict("No matching authorized payout")
         reference(self.transfer_id)
 
-    def verify(self, stripe):
+    def verify(self, stripe: Receiver) -> None:
         """The receiver must verify the reference and exact request, or raise."""
         if (
             self.state != self.Status.PENDING
@@ -198,7 +218,7 @@ class Payout(models.Model):
         self.transfer.reconcile(self.state_key)
 
 
-def process_order(order, stripe):
+def process_order(order: Order, stripe: Receiver) -> None:
     try:
         if order.capture.can_proceed():
             order.capture(stripe)

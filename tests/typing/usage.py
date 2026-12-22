@@ -1,8 +1,11 @@
+# mypy: warn-unused-ignores
+# pyright: reportUnnecessaryTypeIgnoreComment=true
 """Consumer examples checked by both mypy and pyright."""
 
-from typing import Any, Callable
+from typing import Any, Callable, assert_type
 
 from django.db import models
+
 from django_fsm import (
     ConcurrentTransition,
     ConcurrentTransitionMixin,
@@ -58,7 +61,8 @@ class StoredStage(models.Model):
 class Job(FSMModelMixin, ConcurrentTransitionMixin, models.Model):
     status = FSMField(default="new", protected=True)
     phase = FSMIntegerField(default=0)
-    key = FSMKeyField(StoredStage, null=True, on_delete=models.PROTECT)
+    # The Django plugin cannot resolve foreign keys on an unregistered model.
+    key: FSMKeyField = FSMKeyField(StoredStage, null=True, on_delete=models.PROTECT)
 
     @transition(
         field=status, source="new", target="running", permission="app.start_job"
@@ -88,6 +92,8 @@ def use(review: Review, job: Job, user: Any) -> None:
         review.publish()
     chart(Review.state)
     chart(Job.status)
+    assert_type(Job.phase, FSMIntegerField)
+    assert_type(Job.key, FSMKeyField)
     if can_proceed(job.start) and has_transition_perm(job.start, user):
         job.start(1)
     for item in job.get_available_status_transitions():
@@ -134,7 +140,7 @@ async def use_async(job: AsyncJob, user: Any) -> int:
     if await acan_proceed(job.complete) and await ahas_transition_perm(
         job.complete, user
     ):
-        return await job.complete()
+        return assert_type(await job.complete(), int)
     return 0
 
 
@@ -146,6 +152,10 @@ class DurablePayment(models.Model):
     def charge(self, provider: Callable[[str], str]) -> None:
         key: str = self.charge.key
         self.receipt = provider(key)
+
+    @transition(field=state, source=Stage.NEW, target=Stage.NEW)
+    def cancel(self, *, reason: str = "") -> bool:
+        return bool(reason)
 
     @charge.commit
     def verify_receipt(self) -> None:
@@ -202,4 +212,26 @@ def recover_durable(job: Durable, provider: Any, confirmed: bool) -> None:
     else:
         job.charge.reconcile(key, via=job.fail)
     job.charge.retry(key, provider)
-    job.charge.reconcile(key, Stage.DONE)
+
+
+def django_signatures(
+    job: Job, payment: DurablePayment, provider: Callable[[str], str]
+) -> None:
+    assert_type(job.start(value=1), int)
+    assert_type(job.finish(), None)
+    assert_type(payment.charge.retry("k", provider), None)
+    assert_type(payment.cancel.retry("k", reason="duplicate"), bool)
+    assert_type(payment.charge.reconcile("k", via=payment.cancel), None)
+    assert_type(payment.verify_receipt(), None)
+    assert_type(job.advance(1), int)
+    assert_type(payment.charge.key, str)
+    job.start("wrong")  # type: ignore[arg-type]
+    job.finish(1)  # type: ignore[call-arg]
+    job.advance("wrong")  # type: ignore[arg-type]
+    job.finish.key  # type: ignore[attr-defined]
+    job.start.retry("k")  # type: ignore[attr-defined]
+    payment.cancel.retry("k", reason=1)  # type: ignore[arg-type]
+    payment.charge(42)  # type: ignore[arg-type]
+    payment.charge.retry("k", 42)  # type: ignore[arg-type]
+    payment.charge.retry(1, provider)  # type: ignore[arg-type]
+    payment.charge.reconcile("k", via=job.finish)  # type: ignore[arg-type]

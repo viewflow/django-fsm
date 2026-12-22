@@ -16,7 +16,19 @@ import warnings
 from contextlib import contextmanager
 from copy import deepcopy
 from functools import partial, partialmethod, wraps
-from typing import Any, Callable, List, Optional, TYPE_CHECKING
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Generic,
+    List,
+    Literal,
+    Optional,
+    Self,
+    TypeVar,
+    cast,
+    overload,
+)
 
 from asgiref.sync import sync_to_async
 from django.contrib import messages
@@ -57,10 +69,37 @@ from .typing import Condition, Permission
 from .signals import post_transition, pre_transition
 
 if TYPE_CHECKING:
-    # These mixins use Django's APIs but must stay plain mixins at runtime.
-    from django.db.models import Field as _FieldBase, Model as _ModelBase
+    from django.db.models import Model as _ModelBase
+    from typing_extensions import TypeVar as _TypeVar
+
+    from . import transitions
+
+    # Only a durable field or a field resolved later by name can have a commit hook.
+    _Decorator = _TypeVar(
+        "_Decorator",
+        bound=transitions.Decorator,
+        default=transitions.Decorator,
+        covariant=True,
+    )
+
+    _FieldMode = _TypeVar(
+        "_FieldMode",
+        bound=transitions.Decorator,
+        default=transitions.NamedFieldDecorator,
+    )
+
+    class _FieldBase(models.Field, Generic[_Decorator]): ...
+
 else:
-    _FieldBase = _ModelBase = object
+    _Decorator = TypeVar("_Decorator")
+    _FieldMode = TypeVar("_FieldMode")
+    _ModelBase = object
+
+    # Django copies a field by assigning __class__ on an empty object.
+    # Keep typing.Generic out of the field's runtime layout.
+    class _FieldBase:
+        def __class_getitem__(cls, params):
+            return cls
 
 
 class NonInitialStateOnCreate(TransitionNotAllowed):
@@ -371,7 +410,7 @@ def _has_django_permission(permission, instance, user):
 
 
 def _field_transition(
-    field,
+    field: FSMFieldMixin[_FieldMode] | str,
     source,
     target,
     label,
@@ -382,7 +421,7 @@ def _field_transition(
     inputs,
     results,
     guards,
-):
+) -> _FieldMode:
     if target is None:
         raise ValueError(
             "target=None is ambiguous with 'no target'. Omit the target"
@@ -422,7 +461,7 @@ def _field_transition(
             )
         return descriptor
 
-    return decorate
+    return cast("_FieldMode", decorate)
 
 
 def get_all_FIELD_transitions(instance, field):
@@ -444,7 +483,7 @@ def get_available_user_FIELD_transitions(instance, user, field):
             yield item
 
 
-class FSMFieldMixin(_FieldBase):
+class FSMFieldMixin(_FieldBase[_Decorator]):
     """State stored in a Django column, with optional assignment protection.
 
     ``protected=True`` blocks reassignment after initialization. Transitions
@@ -539,7 +578,7 @@ class FSMFieldMixin(_FieldBase):
                 cls, f"{prefix}_{name}_transitions", partialmethod(helper, field=self)
             )
 
-    def ready(self, value):
+    def ready(self, value: StateValue) -> models.Q:
         """Match the given state with no active operation key.
 
         A worker can claim a row after a read. For a state-dependent edit,
@@ -594,6 +633,11 @@ class FSMFieldMixin(_FieldBase):
             for item in method.get_transitions():
                 yield _FSMTransitionInfo(item)
 
+    # Class access returns this field directly, unlike Django's field descriptor.
+    @overload  # type: ignore[override]
+    def __get__(self, instance: None, owner: type | None = None) -> Self: ...
+    @overload
+    def __get__(self, instance: object, owner: type | None = None) -> Any: ...
     def __get__(self, instance: Optional[object], owner: Optional[type] = None) -> Any:
         if instance is None:
             return self
@@ -646,15 +690,15 @@ class FSMFieldMixin(_FieldBase):
         source: StateValue,
         target: Optional[StateValue] = DEFAULT,
         label: Optional[str] = None,
-        conditions: Optional[List[Condition]] = None,
-        permission: Optional[Permission | str] = DEFAULT,
+        conditions: Optional[List[Condition[Any]]] = None,
+        permission: Optional[Permission[Any] | str] = DEFAULT,
         custom: Optional[Any] = None,
         on_error: Optional[StateValue] = None,
         *,
         inputs: _FieldNames = (),
         results: _FieldNames = (),
         guards: Optional[List[_Guard]] = None,
-    ) -> Any:
+    ) -> _Decorator:
         return _field_transition(
             self,
             source,
@@ -670,19 +714,36 @@ class FSMFieldMixin(_FieldBase):
         )
 
 
-class FSMField(FSMFieldMixin, models.CharField):
+class FSMField(FSMFieldMixin[_Decorator], models.CharField):
     """A character state column. Use ``durable=True`` for recoverable transitions."""
+
+    @overload
+    def __init__(
+        self: FSMField[transitions.DurableFieldDecorator],
+        *args: Any,
+        durable: Literal[True],
+        **kwargs: Any,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: FSMField[transitions.Decorator],
+        *args: Any,
+        durable: bool = False,
+        **kwargs: Any,
+    ) -> None: ...
 
     def __init__(self, *args: Any, durable: bool = False, **kwargs: Any) -> None:
         kwargs.setdefault("max_length", 50)
         super().__init__(*args, durable=durable, **kwargs)
 
 
-class FSMIntegerField(FSMFieldMixin, models.IntegerField):
+class FSMIntegerField(FSMFieldMixin["transitions.Decorator"], models.IntegerField):
     """An integer state column with the same transition API as FSMField."""
 
 
-class FSMKeyField(FSMFieldMixin, models.ForeignKey):
+# contribute_to_class replaces Django's relation descriptor with the FSM field.
+class FSMKeyField(FSMFieldMixin["transitions.Decorator"], models.ForeignKey):  # type: ignore[misc]
     """A foreign key whose model attribute exposes the state key, not an object."""
 
     def contribute_to_class(self, cls, name, private_only=False, **kwargs):
@@ -893,9 +954,10 @@ def _store_state(field, obj, previous, current, transition):
             condition = models.Q(**{name + "__isnull": True})
             if isinstance(model._meta.get_field(name), models.JSONField):
                 # Django loads both SQL NULL and JSON null as Python None.
+                json_null_type = getattr(models, "JSONNull", None)
                 json_null = (
-                    models.JSONNull()
-                    if hasattr(models, "JSONNull")
+                    json_null_type()
+                    if json_null_type is not None
                     else models.Value(None, output_field=models.JSONField())
                 )
                 condition |= models.Q(**{name: json_null})
@@ -1262,19 +1324,19 @@ GET_STATE = State.GET_STATE
 
 
 def transition(
-    field: FSMFieldMixin | str,
+    field: FSMFieldMixin[_FieldMode] | str,
     source: StateValue = "*",
     target: Optional[StateValue] = DEFAULT,
     on_error: Optional[StateValue] = None,
-    conditions: Optional[List[Condition]] = None,
-    permission: Optional[Permission | str] = None,
+    conditions: Optional[List[Condition[Any]]] = None,
+    permission: Optional[Permission[Any] | str] = None,
     custom: Optional[Any] = None,
     *,
     label: Optional[str] = None,
     inputs: _FieldNames = (),
     results: _FieldNames = (),
     guards: Optional[List[_Guard]] = None,
-) -> Any:
+) -> _FieldMode:
     """django-fsm-compatible decorator: ``@transition(field=state, source=..., target=...)``.
 
     Supports field objects or names, wildcard sources and Django permission

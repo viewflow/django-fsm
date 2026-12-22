@@ -2,10 +2,10 @@
 
 import os
 
-from tests.example_support import crash_worker, run
+from tests.example_support import Receiver, crash_worker, run
 
 
-def worker(_remote):
+def worker(_remote: Receiver) -> None:
     from .models import Checkout
 
     order = Checkout.objects.get()
@@ -14,14 +14,14 @@ def worker(_remote):
     os._exit(17)  # Payment committed, but the dispatch job never reached the queue.
 
 
-def dispatch_paid():
+def dispatch_paid() -> None:
     from .models import Checkout
 
     for order in Checkout.objects.filter(Checkout.state.ready("paid")):
         order.dispatch()
 
 
-def demo(remote):
+def demo(remote: Receiver) -> None:
     from .models import Checkout
 
     order = Checkout.objects.create()

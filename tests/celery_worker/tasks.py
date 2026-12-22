@@ -5,7 +5,7 @@ from .models import Order
 
 
 @app.task
-def charge(pk):
+def charge(pk: int) -> None:
     order = Order.objects.filter(Order.state.ready("confirmed"), pk=pk).first()
     if order:
         try:
@@ -16,7 +16,7 @@ def charge(pk):
 
 
 @app.task
-def ship(pk):
+def ship(pk: int) -> None:
     order = Order.objects.filter(Order.state.ready("paid"), pk=pk).first()
     if order:
         try:
@@ -25,7 +25,7 @@ def ship(pk):
             return
 
 
-def rescan():
+def rescan() -> None:
     for state, task in (("confirmed", charge), ("paid", ship)):
         ready = Order.objects.filter(Order.state.ready(state))
         for pk in ready.values_list("pk", flat=True):

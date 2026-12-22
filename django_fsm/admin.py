@@ -6,6 +6,7 @@
 
 from contextlib import contextmanager
 from functools import partial
+from typing import TYPE_CHECKING
 
 from django.contrib.admin import helpers
 from django.contrib.admin.utils import flatten_fieldsets, quote
@@ -22,6 +23,9 @@ from .chart import chart
 from .base import TransitionBoundMethod
 from .fields import ConcurrentTransition, _ModelFlowMixin
 
+if TYPE_CHECKING:
+    from django.contrib.admin import ModelAdmin
+
 
 class FlowAdminMixin(_ModelFlowMixin):
     """
@@ -30,8 +34,13 @@ class FlowAdminMixin(_ModelFlowMixin):
 
     """
 
-    change_list_template = "admin/fsm_change_list.html"
-    change_form_template = "admin/fsm_change_form.html"
+    # Keep the full ModelAdmin template types when combining the two bases.
+    if TYPE_CHECKING:
+        change_list_template = ModelAdmin.change_list_template
+        change_form_template = ModelAdmin.change_form_template
+    else:
+        change_list_template = "admin/fsm_change_list.html"
+        change_form_template = "admin/fsm_change_form.html"
 
     transition_form_template = None
 

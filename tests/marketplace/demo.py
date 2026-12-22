@@ -1,5 +1,8 @@
 """Run with python -m tests.marketplace.demo. No network or Stripe credentials."""
 
+from __future__ import annotations
+
+from collections.abc import Mapping
 from contextlib import closing
 import json
 import os
@@ -12,7 +15,7 @@ import tempfile
 from django_fsm import RecoveryConflict, RecoveryRequired
 
 
-def configure(path):
+def configure(path: Path) -> None:
     import django
     from django.conf import settings
 
@@ -29,7 +32,7 @@ def configure(path):
     django.setup()
 
 
-def initialize(path):
+def initialize(path: Path) -> None:
     from django.db import connection
     from .models import Order, Payout
 
@@ -42,10 +45,10 @@ def initialize(path):
 class Endpoint:
     """An adapter with receiver-side idempotency and an optional verified lookup."""
 
-    def __init__(self, bank, kind):
+    def __init__(self, bank: Receiver, kind: str) -> None:
         self.bank, self.kind = bank, kind
 
-    def lookup(self, key, params):
+    def lookup(self, key: str, params: Mapping[str, object]) -> str:
         with closing(sqlite3.connect(self.bank.path)) as db:
             row = db.execute(
                 "SELECT kind,params,reference FROM effects WHERE key=?", (key,)
@@ -56,9 +59,9 @@ class Endpoint:
             raise RecoveryConflict("Provider request differs")
         return row[2]
 
-    def __call__(self, key, **params):
+    def __call__(self, key: str, **params: object) -> str:
         seller = params.get("seller")
-        reference = "tr_" + key if seller else "ch_" + params["intent"]
+        reference = "tr_" + key if seller else f"ch_{params['intent']}"
         with closing(sqlite3.connect(self.bank.path)) as db, db:
             db.execute("INSERT INTO calls VALUES (?,?)", (key, seller))
             db.execute(
@@ -73,14 +76,14 @@ class Endpoint:
 
 
 class Receiver:
-    def __init__(self, path, crash_at=None):
+    def __init__(self, path: Path, crash_at: str | None = None) -> None:
         self.path = path / "receiver.sqlite3"
         self.crash_at = crash_at
         self.lose_response = self.unknown = False
         self.capture = Endpoint(self, "capture")
         self.transfer = Endpoint(self, "transfer")
 
-    def reset(self):
+    def reset(self) -> None:
         with closing(sqlite3.connect(self.path)) as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS calls(key,seller);
@@ -89,25 +92,25 @@ class Receiver:
                 DELETE FROM effects;
             """)
 
-    def calls(self, seller=None):
+    def calls(self, seller: str | None = None) -> int:
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute(
                 "SELECT count(*) FROM calls WHERE ? IS NULL OR seller=?",
                 (seller, seller),
             ).fetchone()[0]
 
-    def effects(self):
+    def effects(self) -> int:
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("SELECT count(*) FROM effects").fetchone()[0]
 
 
-def worker(path):
+def worker(path: Path) -> None:
     from .models import Order, process_order
 
     process_order(Order.objects.get(), Receiver(path, crash_at="acct_3"))
 
 
-def demo(path):
+def demo(path: Path) -> None:
     from .models import Order, process_order
 
     shares = {f"acct_{i}": i * 100 for i in range(1, 6)}

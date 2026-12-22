@@ -35,6 +35,8 @@ checks the current state and your business rules before the method runs.
 Installation
 ------------
 
+This version of ``django-fsm`` requires Python 3.11 or newer.
+
 .. code-block:: console
 
     python -m pip install django-fsm
@@ -68,7 +70,7 @@ move to the next state. Define the possible states with Python's ``Enum``.
         state = State(PostStatus, default=PostStatus.DRAFT)
 
         @state.transition(source=PostStatus.DRAFT, target=PostStatus.PUBLISHED)
-        def publish(self):
+        def publish(self) -> None:
             pass
 
     post = Post()
@@ -89,6 +91,9 @@ methods defined later in the class.
 
 .. code-block:: python
 
+    from __future__ import annotations
+
+    from django.contrib.auth.models import AnonymousUser, User
     from django.db import models
     from django_fsm import FSMField, transition, this
 
@@ -99,22 +104,22 @@ methods defined later in the class.
             HIDDEN = 'hidden'
 
         state = FSMField(choices=Status.choices, default=Status.DRAFT, protected=True)
-        text = models.TextField()
+        text: models.TextField[str, str] = models.TextField()
 
         @transition(field=state, source=Status.DRAFT, target=Status.PUBLISHED,
                     conditions=[this.can_publish])
-        def publish(self):
+        def publish(self) -> None:
             pass
 
         @transition(field=state, source=Status.PUBLISHED, target=Status.HIDDEN,
                     permission=this.can_hide)
-        def hide(self):
+        def hide(self) -> None:
             pass
 
-        def can_publish(self):
+        def can_publish(self) -> bool:
             return len(self.text) >= 300
 
-        def can_hide(self, user):
+        def can_hide(self, user: User | AnonymousUser) -> bool:
             return user.is_staff
 
 With ``protected=True``, assigning to ``post.state`` directly raises
@@ -168,7 +173,7 @@ and its decorator with this async version.
     @transition(field=state, source=Status.DRAFT, target=Status.PUBLISHED,
                 conditions=[this.can_publish],
                 permission='articles.change_blogpost')
-    async def publish(self):
+    async def publish(self) -> None:
         await self.asave(update_fields=['state'])
 
 On both Django models and plain Python classes, the transition starts
@@ -180,11 +185,12 @@ The ``publish_post()`` helper checks the user's permission and the
 
 .. code-block:: python
 
+    from django.contrib.auth.models import AbstractBaseUser, AnonymousUser
     from django.core.exceptions import PermissionDenied
     from articles.models import BlogPost
     from django_fsm import ahas_transition_perm
 
-    async def publish_post(pk, user):
+    async def publish_post(pk: int, user: AbstractBaseUser | AnonymousUser) -> BlogPost:
         post = await BlogPost.objects.aget(pk=pk)
         if not await ahas_transition_perm(post.publish, user):
             raise PermissionDenied
@@ -223,6 +229,8 @@ See both functions in the `simulated bank example <tests/django_tasks/services.p
 
 .. code-block:: python
 
+    from __future__ import annotations
+
     from django.db import models
     from django_fsm import FSMField
     from .services import charge_card
@@ -233,21 +241,26 @@ See both functions in the `simulated bank example <tests/django_tasks/services.p
             PAID = "paid"
             FAILED = "failed"
 
+        state_key: str | None
         state = FSMField(choices=Status.choices, default=Status.PENDING,
                          durable=True)
-        amount = models.PositiveIntegerField()
-        receipt = models.CharField(max_length=100, default="", editable=False)
+        amount: models.PositiveIntegerField[int, int] = models.PositiveIntegerField()
+        receipt: models.CharField[str, str] = models.CharField(
+            max_length=100, default="", editable=False
+        )
 
         @state.transition(source=Status.PENDING, target=Status.PAID, results=["receipt"])
-        def charge(self):
+        def charge(self) -> None:
             self.receipt = charge_card(self.charge.key, amount=self.amount)
 
         @state.transition(source=Status.PENDING, target=Status.FAILED)
-        def fail(self):
+        def fail(self) -> None:
             pass
 
 Run ``makemigrations`` and ``migrate``. Django adds ``state_version``,
-``state_key`` and ``state_transition`` alongside ``state``.
+``state_key`` and ``state_transition`` alongside ``state``. The annotation
+``state_key: str | None`` tells type checkers about the generated key.
+It is ``None`` when no operation is in progress.
 
 Call the synchronous transition on a saved instance in autocommit mode,
 outside ``transaction.atomic()``.
@@ -285,7 +298,7 @@ can claim that version.
     from django_fsm import ConcurrentTransition
     from .models import Payment
 
-    def charge_pending():
+    def charge_pending() -> None:
         ready = Payment.state.ready(Payment.Status.PENDING)
         for payment in Payment.objects.filter(ready).iterator():
             try:
@@ -308,6 +321,7 @@ payment. If the bank confirms the charge, use the receipt it returns.
         pk=payment_id, state_transition="charge", state_key__isnull=False,
     )
     key = payment.state_key
+    assert key is not None
     receipt = lookup_charge(key, amount=payment.amount)
     if receipt:
         payment.receipt = receipt
@@ -347,6 +361,48 @@ Explore the examples in the repository.
 - `Recovery decisions <tests/durable/payment_recovery.py>`_
 - `Payment and notification flow <tests/durable/payment_flow.py>`_
 
+Type checking transitions
+-------------------------
+
+mypy and Pyright preserve the parameters and return type of an annotated
+transition. With ``durable=True``, ``retry()`` takes the original arguments
+after a positional string key. A transition passed to ``reconcile(via=...)``
+must be callable without arguments. Pyright 1.1.414 can miss a required
+argument if it has already checked a recovery method with the same
+signature except for a default value.
+
+If you use the Django mypy plugin, install ``django-stubs>=6.1.3``.
+Older plugins can report ``"str" not callable`` on valid transitions.
+
+For Django recovery methods, use ``@state.transition(...)`` or
+``@transition(field=state, ...)`` in the model body. With ``field="state"``,
+both checkers preserve the call signature but reject ``key``, ``retry()``
+and ``reconcile()``, even if the named field is durable. Pass the field
+object so the checker can see ``durable=True``. In a subclass you can
+also use ``@BasePayment.state.transition(...)``.
+
+An ``@charge.commit`` hook receives just the model instance.
+Both checkers reject extra required arguments and hooks on ordinary
+fields. With a field name, they allow the hook because Django resolves
+the field when it binds the transition.
+
+Subclasses of ``State`` and ``FSMField`` inherit the ordinary transition
+API for type checking. If your subclass always uses durable transitions,
+declare that in its base class and still pass ``durable=True`` at runtime.
+
+.. code-block:: python
+
+    from django_fsm import FSMField
+    from django_fsm.transitions import DurableFieldDecorator
+
+    class PaymentField(FSMField[DurableFieldDecorator]):
+        pass
+
+    state = PaymentField(default="pending", durable=True)
+
+For plain Python, use ``State[DurableDecorator]`` with ``DurableDecorator``
+from ``django_fsm.transitions``.
+
 Django admin, Viewflow and REST
 -------------------------------
 
@@ -365,6 +421,7 @@ Django commits the note before starting the transition.
 .. code-block:: python
 
     from django.contrib import admin
+    from django.http import HttpRequest
     from django_fsm.admin import FlowAdminMixin
     from .models import Checkout
 
@@ -372,7 +429,9 @@ Django commits the note before starting the transition.
     class CheckoutAdmin(FlowAdminMixin, admin.ModelAdmin):
         flow_state = Checkout.state
 
-        def get_transition_fields(self, request, obj, slug):
+        def get_transition_fields(
+            self, request: HttpRequest, obj: Checkout, slug: str
+        ) -> list[str]:
             return ["note"] if slug == "reserve" else []
 
 Staff need the permission declared on the transition and permission to
