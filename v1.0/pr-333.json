@@ -1,0 +1,18 @@
+{
+  "cla_version": "1.0",
+  "pull_request": 333,
+  "url": "https://github.com/viewflow/django-fsm/pull/333",
+  "title": "Chaining durable transitions",
+  "base": "master",
+  "head_sha": "f2f8d7d9ef1383dc885c02e61269eddefe49a22a",
+  "merge_commit_sha": "2d40c8bbcddffe42fb8a5d963d4d0b830d77974d",
+  "merged_at": "2026-12-22T14:48:30Z",
+  "merged_by": "kmmbvnr",
+  "signatures": [],
+  "unsigned": [],
+  "exempt": [
+    "kmmbvnr"
+  ],
+  "unlinked": [],
+  "coAuthors": []
+}
