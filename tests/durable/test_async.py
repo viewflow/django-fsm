@@ -212,6 +212,46 @@ class AsyncDurableTests(unittest.IsolatedAsyncioTestCase):
                 await call(key)
         self.assertEqual(self.store.calls, [key])
 
+    async def test_permission_and_label_during_recovery(self):
+        class Transfer(Payment):
+            async def allowed_to_send(self, user):
+                self.events.append(user)
+                return user == "operator"
+
+            @Payment.state.transition(
+                source="pending",
+                target="paid",
+                conditions=[Payment.eligible],
+                permission=fsm.this.allowed_to_send,
+                label="Send money",
+            )
+            async def send(self):
+                await self.send.akey()
+                raise TimeoutError
+
+        p = Transfer(self.store)
+        p.allowed = False
+        self.assertFalse(await fsm.ahas_transition_perm(p.send, "operator"))
+        self.assertTrue(await p.send.ahas_perm("operator"))
+        p.allowed = True
+        with self.assertRaises(TimeoutError):
+            await p.send()
+        claim = self.store.record
+        p.allowed = False
+        p.events.clear()
+        self.assertFalse(await fsm.ahas_transition_perm(p.send, "operator"))
+        self.assertTrue(await p.send.ahas_perm("operator"))
+        self.assertFalse(await p.send.ahas_perm("guest"))
+        self.assertEqual(await p.send.alabel(), "Send money")
+        self.assertEqual(
+            p.events, ["read", "read", "operator", "read", "guest", "read"]
+        )
+        self.assertEqual(self.store.writes, [(claim, "send")])
+
+        await p.send.areconcile(claim.key)
+        self.assertFalse(await p.send.ahas_perm("operator"))
+        self.assertEqual(await p.send.alabel(), "Send")
+
     async def test_via_local_chain_and_self_loop(self):
         for via, target, hooks in (("decline", "closed", 2), ("defer", "pending", 1)):
             with self.subTest(via=via):
@@ -327,6 +367,8 @@ class AsyncDurableTests(unittest.IsolatedAsyncioTestCase):
                         p.charge.akey,
                         lambda: Payment.state.aget(p),
                         lambda: fsm.acan_proceed(p.charge),
+                        lambda: p.charge.ahas_perm(None),
+                        p.charge.alabel,
                     ):
                         with self.assertRaisesRegex(RuntimeError, "Another task"):
                             await call()
@@ -457,6 +499,64 @@ class AsyncDurableTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.record, fsm.StateData("pending", 1, key, "charge"))
         await p.charge.areconcile(key)
         self.assertEqual(self.store.calls, [key])
+
+
+class ShutdownTests(unittest.TestCase):
+    def test_no_getter_keeps_last_successful_write_on_cancelled_completion(self):
+        entered = asyncio.Event()
+
+        class Flow:
+            state = fsm.State(str, default="pending", durable=True)
+
+            @state.setter()
+            async def save(self, previous, current, transition):
+                if not current.key:
+                    entered.set()
+                    await asyncio.Event().wait()
+
+            @state.transition(source="pending", target="paid")
+            async def charge(self):
+                self.key = await self.charge.akey()
+
+        flow = Flow()
+
+        async def interrupt():
+            task = asyncio.create_task(flow.charge())
+            await asyncio.wait_for(entered.wait(), 2)
+            return task
+
+        self.assertTrue(asyncio.run(interrupt()).cancelled())
+        self.assertEqual(flow.state, "pending")
+        self.assertFalse(flow.charge.can_proceed())
+        self.assertTrue(flow.key)
+
+    def test_getter_reloads_write_committed_before_setter_cancellation(self):
+        async def interrupt(payment):
+            task = asyncio.create_task(payment.charge())
+            await asyncio.wait_for(payment.paused.wait(), 2)
+            # asyncio.run() cancels the caller and setter when this returns.
+            return task
+
+        for phase in ("claim committed", "completion committed"):
+            with self.subTest(phase=phase):
+                store = Store()
+                payment = Payment(store, phase)
+                task = asyncio.run(interrupt(payment))
+                self.assertTrue(task.cancelled())
+                payment.pause = None
+                self.assertNotIn("notify", payment.events)
+                self.assertFalse(asyncio.run(fsm.acan_proceed(payment.charge)))
+                key = store.writes[0][0].key
+                if phase == "claim committed":
+                    self.assertEqual(
+                        store.record, fsm.StateData("pending", 1, key, "charge")
+                    )
+                    self.assertEqual(store.calls, [])
+                    asyncio.run(payment.charge.aretry(key))
+                else:
+                    self.assertEqual(store.record, fsm.StateData("paid", 2))
+                self.assertEqual(store.calls, [key])
+                self.assertEqual(asyncio.run(Payment.state.aget(payment)), "paid")
 
 
 class CallbackTests(unittest.IsolatedAsyncioTestCase):

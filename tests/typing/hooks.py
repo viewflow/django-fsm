@@ -105,6 +105,8 @@ class AsyncPayment(BasePayment):
 async def async_recovery(payment: AsyncPayment) -> None:
     assert_type(await payment.capture(10), str)
     assert_type(await payment.capture.akey(), str)
+    assert_type(await payment.capture.ahas_perm(object()), bool)
+    assert_type(await payment.capture.alabel(), str)
     assert_type(await payment.capture.aretry("k", 12, currency="EUR"), str)
     assert_type(await payment.capture.areconcile("k", via=payment.decline), None)
     assert_type(payment.invoice(), None)

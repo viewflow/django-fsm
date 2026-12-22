@@ -324,6 +324,13 @@ class _FSMTransitionBoundMethod(TransitionBoundMethod):
 
 
 class _DurableFieldBase(TransitionBoundMethod):
+    async def _adeclared_transition(self) -> Optional[Transition]:
+        # Only the source column is needed for metadata. Avoid lazy ORM reads.
+        name = self._state.propname
+        if name not in self._instance.__dict__:
+            raise ValueError(f"Load {name} before inspecting a transition")
+        return self._declared_transition()
+
     async def _acurrent_transition(self) -> Optional[Transition]:
         return self._current_transition()
 
@@ -1002,15 +1009,17 @@ async def _on_database_thread(
     def run() -> None:
         if not finished.set_running_or_notify_cancel():
             return
-        execution.storage_thread = get_ident()
         try:
-            operation(*args)
+            execution.storage_thread = get_ident()
+            try:
+                operation(*args)
+            finally:
+                # Resolving finished can immediately wake a cancelled caller.
+                execution.storage_thread = None
         except BaseException as error:
             finished.set_exception(error)
         else:
             finished.set_result(None)
-        finally:
-            execution.storage_thread = None
 
     try:
         await sync_to_async(run)()
