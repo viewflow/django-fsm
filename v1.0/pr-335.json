@@ -1,0 +1,18 @@
+{
+  "cla_version": "1.0",
+  "pull_request": 335,
+  "url": "https://github.com/viewflow/django-fsm/pull/335",
+  "title": "Expose async transition permissions and labels during recovery (#322)",
+  "base": "master",
+  "head_sha": "c1e5bf190e9e126ec758d12f0e103382248e31f9",
+  "merge_commit_sha": "afce00d5d5b71135dc294ab5d86be95b3d545844",
+  "merged_at": "2026-12-22T17:43:02Z",
+  "merged_by": "kmmbvnr",
+  "signatures": [],
+  "unsigned": [],
+  "exempt": [
+    "kmmbvnr"
+  ],
+  "unlinked": [],
+  "coAuthors": []
+}
