@@ -3,16 +3,19 @@ from pathlib import Path
 import setuptools
 
 ROOT = Path(__file__).resolve().parent
+REPOSITORY = "https://github.com/viewflow/django-fsm"
+README = (ROOT / "README.rst").read_text(encoding="utf-8")
 
 setuptools.setup(
     name="django-fsm",
     version="5.1.2",
     description="State machines for Python objects and Django models.",
-    long_description=(ROOT / "README.rst").read_text(encoding="utf-8"),
+    # PyPI needs absolute URLs for the examples linked from the repository.
+    long_description=README.replace("<tests/", f"<{REPOSITORY}/blob/master/tests/"),
     long_description_content_type="text/x-rst",
     author="Mikhail Podgurskiy",
     author_email="kmmbvnr@gmail.com",
-    url="https://github.com/viewflow/django-fsm",
+    url=REPOSITORY,
     license="AGPL-3.0-or-later WITH viewflow-library-exception",
     license_files=["LICENSE", "LICENSE_EXCEPTION", "LICENSE_LEGACY"],
     platforms=["Any"],
@@ -44,7 +47,12 @@ setuptools.setup(
             "graphviz>=0.20",
             "hypothesis>=6.100",
         ],
-        "typing": ["Django>=5.2", "mypy>=1.11", "pyright>=1.1.390", "django-stubs>=5.2"],
+        "typing": [
+            "Django>=5.2",
+            "mypy>=1.11",
+            "pyright>=1.1.390",
+            "django-stubs>=5.2",
+        ],
         "all": [
             "Django>=5.2",
             "django-guardian>=2.4",

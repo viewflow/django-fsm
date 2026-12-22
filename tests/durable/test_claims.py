@@ -15,7 +15,7 @@ class Conflict(Exception):
 
 def make_flow():
     class Job:
-        state = fsm.State(JobStatus, default=JobStatus.IDLE, persistent=True)
+        state = fsm.State(JobStatus, default=JobStatus.IDLE, durable=True)
         reject = None
 
         def __init__(self, record=None):
@@ -152,7 +152,7 @@ class ClaimTests(unittest.TestCase):
 
 
 class Job:
-    state = fsm.State(Stage, default=Stage.IDLE, persistent=True)
+    state = fsm.State(Stage, default=Stage.IDLE, durable=True)
 
     def __init__(self, record=None):
         self.record = record
@@ -190,7 +190,7 @@ class Job:
 
 
 class ObservedJob(Job):
-    state = fsm.State(Stage, default=Stage.IDLE, persistent=True)
+    state = fsm.State(Stage, default=Stage.IDLE, durable=True)
 
     @state.getter()
     def load(self):
@@ -281,7 +281,7 @@ class ClaimValidationTests(unittest.TestCase):
                     raise ValueError("claim rejected")
 
         class Payment:
-            state = fsm.State(None, default="pending", persistent=True)
+            state = fsm.State(None, default="pending", durable=True)
 
             def __init__(self):
                 self.record = Record("pending")
@@ -317,7 +317,7 @@ class InterruptionTests(unittest.TestCase):
 
     def flow(self):
         class Flow:
-            state = fsm.State(None, default="pending", persistent=True)
+            state = fsm.State(None, default="pending", durable=True)
 
             def __init__(self):
                 self.record = fsm.StateData("pending")
@@ -393,7 +393,7 @@ class InterruptionTests(unittest.TestCase):
 
 def preparing_job(inner_target=None, inner_conditions=(), outer_conditions=()):
     class Job:
-        state = fsm.State(JobStatus, default=JobStatus.IDLE, persistent=True)
+        state = fsm.State(JobStatus, default=JobStatus.IDLE, durable=True)
 
         def __init__(self):
             self.record = fsm.StateData(JobStatus.IDLE)

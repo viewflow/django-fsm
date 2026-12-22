@@ -13,9 +13,16 @@ if TYPE_CHECKING:
     from .base import State, TransitionBoundMethod
 
 
+class ConcurrentTransition(Exception):
+    """The persisted state changed after it was observed."""
+
+
 @dataclass(frozen=True)
 class StateData:
-    """Durable state with at most one active invocation."""
+    """Durable state with at most one active invocation.
+
+    ``transition`` names the method that claimed ``key``. Both clear on completion.
+    """
 
     value: Any
     version: int = 0
@@ -48,7 +55,7 @@ class Execution:
 
     def __init__(self, record: StateData, method: TransitionBoundMethod):
         self.transition = method._func.__name__
-        self.descriptor = method._descriptor
+        self.wrapper: TransitionBoundMethod.Wrapper
         self.owner = get_ident()
         self.value = record.value
         self.record = record
@@ -84,6 +91,12 @@ class Persistence:
         if execution.owner != get_ident():
             raise RuntimeError("Another thread is executing this state")
         return execution
+
+    def release(self, obj: Any, execution: Execution) -> None:
+        # A commit callback may already have started another execution.
+        with self.lock:
+            if self.active.get(id(obj)) is execution:
+                del self.active[id(obj)]
 
     def inspect(self, obj: Any) -> tuple[Any, StateData | None]:
         """Return the state and the record of an unfinished operation.
@@ -153,12 +166,12 @@ class Persistence:
         if run and run.resolving:
             raise TransitionNotAllowed("A recovery transition cannot claim an effect")
         if not run or not run.depth or run.writing or run.failed:
-            raise RuntimeError("No active persistent transition")
+            raise RuntimeError("No active durable transition")
         if run.depth != 1:
             raise TransitionNotAllowed(
                 "An external effect requires an outer transition"
             )
-        if method._descriptor is not run.descriptor:
+        if method._descriptor is not run.wrapper.parent._descriptor:
             raise RuntimeError("Key belongs to a different transition")
         if run.nested:
             raise TransitionNotAllowed(
@@ -218,19 +231,24 @@ class Persistence:
         args: Any,
         kwargs: Any,
         attempt: Attempt | None = None,
+        *,
+        expected: StateData | None = None,
     ) -> Any:
         from .base import (
             RecoveryConflict,
             RecoveryRequired,
+            TransitionConditionsUnmet,
             TransitionNotAllowed,
             _require_sync,
         )
 
         if self.state._setter is None:
-            raise TypeError("A persistent State requires a setter")
+            raise TypeError("A durable State requires a setter")
         obj = method._instance
         execution = self.current(obj)
         outer = execution is None
+        if not outer and expected is not None:
+            raise ConcurrentTransition("A submitted transition cannot be nested")
         if not outer and attempt:
             raise TransitionNotAllowed("Only outer transitions can recover")
         if execution is None:
@@ -239,7 +257,12 @@ class Persistence:
                     raise RuntimeError("Concurrent transition on the same instance")
                 self.active[id(obj)] = get_ident()
             try:
-                execution = Execution(self.read(obj), method)
+                record = self.read(obj)
+                # A submitted action belongs to the version that was authorized.
+                # Use this same read for execution, including the first claim.
+                if expected is not None and record != expected:
+                    raise ConcurrentTransition("Durable state changed before execution")
+                execution = Execution(record, method)
                 with self.lock:
                     self.active[id(obj)] = execution
             except BaseException:
@@ -259,10 +282,7 @@ class Persistence:
         else:
             execution.nested = True
 
-        if (
-            execution.resolving
-            and method._func.__name__ == execution.record.transition
-        ):
+        if execution.resolving and method._func.__name__ == execution.record.transition:
             raise RecoveryConflict("Cannot reenter the interrupted transition")
 
         source = execution.value
@@ -276,10 +296,15 @@ class Persistence:
                 ):
                     raise RecoveryConflict("Unknown operation or transition")
                 self._validate_via(method, attempt)
+                if attempt.via is not None:
+                    # The recovery method has its own source, guards and results.
+                    execution.resolving = True
+                    method = attempt.via
+                    execution.transition = method._func.__name__
             wrapper = method.Wrapper(method, args, kwargs)
-            if not (attempt and attempt.via):
-                # via replaces the interrupted method, whose sources may differ.
-                wrapper.lookup()
+            if outer:
+                execution.wrapper = wrapper
+            wrapper.lookup()
             if outer and record.transition and not attempt:
                 if record.transition != execution.transition:
                     raise TransitionNotAllowed(
@@ -289,15 +314,13 @@ class Persistence:
             if attempt and attempt.reconcile and attempt.via is None:
                 self._reconcile(wrapper, attempt)
             else:
-                if attempt and attempt.via is not None:
-                    execution.resolving = True
-                    method = attempt.via
-                    execution.transition = method._func.__name__
-                    wrapper = method.Wrapper(method, (), {})
-                    wrapper.lookup()
                 execution.preparing = True
                 try:
                     wrapper.prepare()
+                except TransitionConditionsUnmet as exc:
+                    if expected is None:
+                        raise
+                    raise ConcurrentTransition("Transition conditions changed") from exc
                 finally:
                     execution.preparing = False
                 execution.depth += 1
@@ -329,8 +352,7 @@ class Persistence:
             raise
         finally:
             if outer:
-                with self.lock:
-                    del self.active[id(obj)]
+                self.release(obj, execution)
         if outer:
             # Everything is committed. Run every hook, then report the first error.
             errors = []

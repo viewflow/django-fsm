@@ -13,6 +13,7 @@ from viewflow.views.detail import DetailModelView
 from viewflow.views.list import ListModelView
 
 from .chart import chart
+from .fields import _configured_flow_state
 
 
 @method_decorator(login_required, name="dispatch")
@@ -26,7 +27,7 @@ class FSMChartView(generic.TemplateView):
     def get_flow_state(self):
         if self.viewset is not None:
             return self.viewset.get_flow_state(self.request)
-        return self.flow_state
+        return _configured_flow_state(self)
 
     def has_view_permission(self, user):
         if self.viewset is not None and hasattr(self.viewset, "has_view_permission"):

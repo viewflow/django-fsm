@@ -20,7 +20,7 @@ class Declined(Exception):
 
 def payment_type(target=Status.PAID):
     class Payment:
-        state = State(Status, default=Status.PENDING, persistent=True)
+        state = State(Status, default=Status.PENDING, durable=True)
         amount = 1250
 
         def __init__(self, value=Status.PENDING):
@@ -198,7 +198,7 @@ class RetryTests(unittest.TestCase):
 
 def redeclared_payment(fail_body=None):
     class Base:
-        state = State(Status, default=Status.PENDING, persistent=True)
+        state = State(Status, default=Status.PENDING, durable=True)
 
         def __init__(self):
             self.record = StateData(Status.PENDING)

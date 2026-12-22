@@ -1,4 +1,4 @@
-"""Reading and executing the same persistent state from multiple threads."""
+"""Reading and executing the same durable state from multiple threads."""
 
 from concurrent.futures import ThreadPoolExecutor
 import threading
@@ -16,7 +16,7 @@ class ThreadOwnershipTests(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
 
         class Worker:
-            state = fsm.State(Stage, default=Stage.IDLE, persistent=True)
+            state = fsm.State(Stage, default=Stage.IDLE, durable=True)
 
             @state.setter()
             def save(self, previous, current, transition):

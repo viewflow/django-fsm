@@ -1,6 +1,6 @@
 """Consumer examples checked by both mypy and pyright."""
 
-from typing import Any
+from typing import Any, Callable
 
 from django.db import models
 from django_fsm import (
@@ -87,6 +87,7 @@ def use(review: Review, job: Job, user: Any) -> None:
     if review.publish.can_proceed() and review.publish.has_perm(user):
         review.publish()
     chart(Review.state)
+    chart(Job.status)
     if can_proceed(job.start) and has_transition_perm(job.start, user):
         job.start(1)
     for item in job.get_available_status_transitions():
@@ -137,8 +138,40 @@ async def use_async(job: AsyncJob, user: Any) -> int:
     return 0
 
 
+class DurablePayment(models.Model):
+    state = FSMField(default=Stage.NEW, durable=True)
+    receipt: Any = models.CharField(max_length=100, default="")
+
+    @state.transition(source=Stage.NEW, target=Stage.DONE, results=["receipt"])
+    def charge(self, provider: Callable[[str], str]) -> None:
+        key: str = self.charge.key
+        self.receipt = provider(key)
+
+    @charge.commit
+    def verify_receipt(self) -> None:
+        if not self.receipt:
+            raise ValueError("Missing receipt")
+
+
+def ready_payments() -> models.Q:
+    return DurablePayment.state.ready(Stage.NEW)
+
+
+def recover_payment(
+    payment: DurablePayment,
+    key: str,
+    provider: Callable[[str], str],
+    receipt: str | None,
+) -> None:
+    if receipt is None:
+        payment.charge.retry(key, provider)
+    else:
+        payment.receipt = receipt
+        payment.charge.reconcile(key)
+
+
 class Durable:
-    state = State(Stage, default=Stage.NEW, persistent=True)
+    state = State(Stage, default=Stage.NEW, durable=True)
     record = StateData(Stage.NEW)
 
     @state.getter()

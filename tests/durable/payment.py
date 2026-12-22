@@ -19,7 +19,7 @@ class Declined(Exception):
 
 def payment_type(target=Status.PAID, nested_fail=False):
     class Payment:
-        state = State(Status, default=Status.PENDING, persistent=True)
+        state = State(Status, default=Status.PENDING, durable=True)
 
         def __init__(self):
             self.record = StateData(Status.PENDING)

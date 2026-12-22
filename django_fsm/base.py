@@ -543,8 +543,8 @@ class TransitionBoundMethod:
         return inspect.iscoroutinefunction(func)
 
     @property
-    def is_persistent(self) -> bool:
-        """Whether this transition belongs to a State with persistent=True."""
+    def is_durable(self) -> bool:
+        """Whether this transition belongs to a State with durable=True."""
         return self._state._persistence is not None
 
     async def _acall(self, *args: Any, **kwargs: Any) -> Any:
@@ -589,8 +589,8 @@ class TransitionBoundMethod:
         return self._descriptor.get_transitions()
 
 
-class _PersistentMethod(TransitionBoundMethod):
-    """Only bound methods on a persistent state expose effect operations."""
+class _DurableMethod(TransitionBoundMethod):
+    """Only bound methods on a durable state expose effect operations."""
 
     def _run(self, attempt: Attempt, args: Any = (), kwargs: Any = None) -> Any:
         persistence = self._state._persistence
@@ -598,7 +598,7 @@ class _PersistentMethod(TransitionBoundMethod):
         return persistence.run(self, args, kwargs or {}, attempt)
 
     def retry(self, key: str, /, *args: Any, **kwargs: Any) -> Any:
-        """Repeat an authorized request using its active key."""
+        """Reuse the active key after the caller establishes that retry is safe."""
         return self._run(Attempt(key), args, kwargs)
 
     def reconcile(
@@ -608,7 +608,11 @@ class _PersistentMethod(TransitionBoundMethod):
         *,
         via: TransitionBoundMethod | None = None,
     ) -> None:
-        """Commit a verified outcome or run a local alternative transition."""
+        """Commit the outcome verified by the caller or run a local alternative.
+
+        The caller supplies any result values. The library checks that the
+        key belongs to this transition without contacting the provider.
+        """
         self._run(Attempt(key, reconcile=True, target=target, via=via))
 
     @property
@@ -634,7 +638,7 @@ class TransitionDescriptor:
     ) -> TransitionMethod | TransitionBoundMethod:
         if instance is not None:
             bound = (
-                _PersistentMethod if self._state._persistence else TransitionBoundMethod
+                _DurableMethod if self._state._persistence else TransitionBoundMethod
             )
             return bound(self._state, self._func, self, instance)
         else:
@@ -671,7 +675,7 @@ class SuperTransitionDescriptor:
     ) -> TransitionBoundMethod | TransitionMethod:
         if instance is not None:
             bound = (
-                _PersistentMethod if self._state._persistence else TransitionBoundMethod
+                _DurableMethod if self._state._persistence else TransitionBoundMethod
             )
             return bound(
                 self._state,
@@ -713,6 +717,23 @@ class StateDescriptor:
     def __getattr__(self, attr: str) -> Any:
         return getattr(self._state, attr)
 
+    def _matches_state(self, other: "State") -> bool:
+        """A redeclared plain State can share its parent's instance attribute."""
+        state = self._state
+        if state is other:
+            return True
+        # Inherited methods still use the parent's descriptor. A name alone
+        # cannot identify custom storage, model fields or durable operations.
+        return (
+            type(state) is type(other) is State
+            and state._name is not None
+            and state.propname == other.propname
+            and state._default == other._default
+            and state._persistence is other._persistence is None
+            and state._getter is other._getter
+            and state._setter is other._setter
+        )
+
     def get_transitions(self) -> StateTransitions:
         propname = "__fsm_{}_transitions".format(self._state.propname)
         transitions: StateTransitions = self._owner.__dict__.get(propname, None)
@@ -722,21 +743,24 @@ class StateDescriptor:
             methods = inspect.getmembers(
                 self._owner, lambda attr: isinstance(attr, TransitionMethod)
             )
-            transitions = {method: method.get_transitions() for _, method in methods}
+            transitions = {
+                method: method.get_transitions()
+                for _, method in methods
+                if self._matches_state(method._state)
+            }
             setattr(self._owner, propname, transitions)
 
         return transitions
 
     def get_outgoing_transitions(self, state: State) -> List[Transition]:
+        # Use the same source precedence as a direct call, including the
+        # model field's "+" fallback when there is no exact match.
         return [
             transition
-            for transitions in self.get_transitions().values()
-            for transition in transitions
-            if transition.source == state
-            or (
-                transition.source == State.ANY
-                and state not in transition.declared_targets()
-            )
+            for method in self.get_transitions()
+            if (transition := method._descriptor.get_transition(state)) is not None
+            if transition.source is not State.ANY
+            or state not in transition.declared_targets()
         ]
 
     def get_available_transitions(self, flow, state: State, user):
@@ -753,15 +777,19 @@ class StateDescriptor:
 
 
 class State:
-    """State slot field."""
+    """State slot field.
+
+    With ``durable=True``, the setter receives the previous and current
+    StateData snapshots and the transition name for each conditional write.
+    """
 
     ANY = MARKER("ANY")
 
     def __init__(
-        self, states: Any, default: StateValue = None, *, persistent: bool = False
+        self, states: Any, default: StateValue = None, *, durable: bool = False
     ):
         self._owners: Dict[int, Optional[asyncio.Task]] = {}
-        self._persistence = Persistence(self) if persistent else None
+        self._persistence = Persistence(self) if durable else None
         self._default = default
         self._setter = None
         self._getter = None
@@ -804,7 +832,7 @@ class State:
                 )
             if value != current:
                 raise TransitionNotAllowed(
-                    "Change a persistent state through a transition"
+                    "Change a durable state through a transition"
                 )
             return
         if self._setter:
@@ -819,7 +847,7 @@ class State:
             return
         execution = self._persistence.current(instance)
         if execution is None:
-            raise RuntimeError("A persistent state changes only inside a transition")
+            raise RuntimeError("A durable state changes only inside a transition")
         execution.value = value
 
     def _check_sync(self, func: Any, role: str) -> None:
@@ -915,7 +943,7 @@ class State:
         return _wrapper
 
     def setter(self) -> Any:
-        """Register a scalar setter or a persistent (previous, current, transition) setter."""
+        """Register a scalar setter or a durable (previous, current, transition) setter."""
 
         def _wrapper(func: Any) -> Any:
             self._check_sync(func, "setter")

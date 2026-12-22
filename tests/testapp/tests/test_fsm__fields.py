@@ -1,8 +1,11 @@
 """Tests for the django-fsm-compatible django_fsm.fields.FSMField."""
 
+from copy import deepcopy
+
 from django.db import models, transaction
 from django.db.migrations.state import ModelState
 from django.test import TestCase
+from django.test.utils import isolate_apps
 
 from django_fsm import (
     FSMField,
@@ -191,6 +194,35 @@ class EnforcedJob(models.Model):
 
 
 class TestEnforceInitial(TestCase):
+    @isolate_apps("testapp")
+    def test_pre_save_override_runs_alongside_initial_state_validation(self):
+        calls = []
+
+        class CustomField(FSMField):
+            def pre_save(self, instance, add):
+                calls.append(add)
+                return super().pre_save(instance, add)
+
+        class CustomJob(models.Model):
+            status = CustomField(default="new", enforce_initial=True)
+
+        field = CustomJob.status
+        job = CustomJob()
+        field.pre_save(job, True)
+        field.pre_save(job, False)
+        self.assertEqual(calls, [True, False])
+        with self.assertRaises(NonInitialStateOnCreate):
+            field.pre_save(CustomJob(status="running"), True)
+
+    def test_deepcopy_validates_against_its_own_default(self):
+        self.assertEqual(EnforcedJob.status.get_default(), "new")
+        field = deepcopy(EnforcedJob.status)
+        field.default = "queued"
+        self.assertEqual(field.pre_save(EnforcedJob(status="queued"), True), "queued")
+        with self.assertRaises(NonInitialStateOnCreate) as error:
+            field.pre_save(EnforcedJob(status="new"), True)
+        self.assertIs(error.exception.field, field)
+
     def test_create_at_default_succeeds(self):
         job = EnforcedJob.objects.create()
         self.assertEqual(job.status, "new")
@@ -343,9 +375,15 @@ class TestDeconstruct(TestCase):
         self.assertTrue(restored.protected)
         self.assertTrue(restored.enforce_initial)
 
+    def test_deconstruct_preserves_durable(self):
+        _, _, args, kwargs = FSMField(default="new", durable=True).deconstruct()
+        self.assertIs(kwargs["durable"], True)
+        self.assertTrue(FSMField(*args, **kwargs).durable)
+
     def test_default_options_do_not_add_migration_arguments(self):
         _, _, _, kwargs = FSMField(max_length=20).deconstruct()
         self.assertNotIn("protected", kwargs)
+        self.assertNotIn("durable", kwargs)
         self.assertNotIn("enforce_initial", kwargs)
 
     def test_migration_state_preserves_protection(self):

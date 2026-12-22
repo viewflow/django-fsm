@@ -22,7 +22,7 @@ class Conflict(Exception):
 
 def payment_type():
     class Payment:
-        state = fsm.State(PaymentStatus, default=PaymentStatus.PENDING, persistent=True)
+        state = fsm.State(PaymentStatus, default=PaymentStatus.PENDING, durable=True)
 
         def __init__(self, record=None):
             self.record = record or fsm.StateData(PaymentStatus.PENDING)
@@ -198,7 +198,7 @@ class Status(Enum):
 
 
 class Payment:
-    state = fsm.State(Status, default=Status.PENDING, persistent=True)
+    state = fsm.State(Status, default=Status.PENDING, durable=True)
     amount = 1250
     allowed = True
     reject = False
@@ -232,7 +232,7 @@ def timeout(key, value):
     raise TimeoutError
 
 
-class PersistentAPITests(unittest.TestCase):
+class DurableAPITests(unittest.TestCase):
     def test_api(self):
         self.assertFalse(hasattr(Payment().charge, "step"))
         self.assertFalse(hasattr(fsm.StateData(0), "journal"))

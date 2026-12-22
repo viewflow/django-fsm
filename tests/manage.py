@@ -8,8 +8,9 @@ sys.path.insert(0, PROJECT_ROOT)
 sys.path.insert(0, os.path.dirname(PROJECT_ROOT))
 
 if __name__ == "__main__":
-    if len(sys.argv) == 1:
-        sys.argv += ["test", "testapp", "django_fsm.tests"]
+    # The example apps run separately with their own settings.
+    if sys.argv[1:] in ([], ["test"]):
+        sys.argv[1:] = ["test", "testapp", "django_fsm.tests"]
 
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "tests.settings")
     execute_from_command_line(sys.argv)

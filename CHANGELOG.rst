@@ -4,7 +4,27 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
-- Enable durable synchronous transitions with ``State(..., persistent=True)``.
+- Require object change permission as well as transition permission for
+  Django admin actions. Roll back durable form edits that invalidate
+  transition conditions in admin and Viewflow.
+- Reject inserts that copy an active operation to a second row.
+- Show ``source="+"`` actions outside their target state and preserve
+  inherited transitions when a subclass redeclares the same plain state.
+- Deprecate ``ConcurrentTransitionMixin``. Existing models keep their
+  optimistic locking checks. If you rely on those checks for ``save()``,
+  move them into your application before removing the mixin. Durable
+  transitions check for conflicts independently.
+- Add durable Django transitions with ``FSMField(durable=True)``, conditional
+  writes, worker scans, recovery and atomic related writes (#315).
+  Use ``inputs`` to check business fields and ``results`` to save them on
+  completion. Both default to empty. Ordinary model updates leave workflow
+  columns to transitions. Run ``makemigrations`` and ``migrate`` when enabling
+  durability.
+- Run synchronous durable transitions from Django admin and Viewflow
+  buttons after the form commits. File, image and binary fields participate
+  in durable comparisons and results only when listed explicitly.
+
+- Enable durable synchronous transitions with ``State(..., durable=True)``.
   Use a getter for ``StateData`` and a setter for conditional writes.
   Retry or reconcile interrupted operations after checking the outcome.
 - Include runnable SQLite and Django marketplace examples in the source

@@ -1,4 +1,4 @@
-"""Persistent state declaration, setters and ordinary State compatibility."""
+"""Durable state declaration, setters and ordinary State compatibility."""
 
 import asyncio
 from dataclasses import dataclass
@@ -14,11 +14,11 @@ class Conflict(Exception):
     pass
 
 
-class PersistentStateTests(unittest.TestCase):
+class DurableStateTests(unittest.TestCase):
     def test_bound_transition_execution_flags(self):
         class Flow:
             local = fsm.State(JobStatus, default=JobStatus.IDLE)
-            durable = fsm.State(JobStatus, default=JobStatus.IDLE, persistent=True)
+            durable = fsm.State(JobStatus, default=JobStatus.IDLE, durable=True)
 
             @durable.getter()
             def load(self):
@@ -38,18 +38,18 @@ class PersistentStateTests(unittest.TestCase):
 
         flow = Flow()
         self.assertFalse(flow.run.is_async)
-        self.assertFalse(flow.run.is_persistent)
+        self.assertFalse(flow.run.is_durable)
         self.assertTrue(flow.fetch.is_async)
-        self.assertFalse(flow.fetch.is_persistent)
+        self.assertFalse(flow.fetch.is_durable)
         self.assertFalse(flow.charge.is_async)
-        self.assertTrue(flow.charge.is_persistent)
+        self.assertTrue(flow.charge.is_durable)
 
     def test_direct_set_cannot_bypass_persistence(self):
         """Direct assignment cannot bypass the conditional write."""
 
         class Payment:
             state = fsm.State(
-                PaymentStatus, default=PaymentStatus.PENDING, persistent=True
+                PaymentStatus, default=PaymentStatus.PENDING, durable=True
             )
 
             def __init__(self):
@@ -94,7 +94,7 @@ class PersistentStateTests(unittest.TestCase):
         self.assertEqual(len(p.saved), 2)
 
     def test_async_transition_rejected_at_declaration(self):
-        state = fsm.State(JobStatus, default=JobStatus.IDLE, persistent=True)
+        state = fsm.State(JobStatus, default=JobStatus.IDLE, durable=True)
 
         async def charge(self):
             pass
@@ -108,7 +108,7 @@ class PersistentStateTests(unittest.TestCase):
 
     def test_missing_setter_rejected_before_body(self):
         class Missing:
-            state = fsm.State(JobStatus, default=JobStatus.IDLE, persistent=True)
+            state = fsm.State(JobStatus, default=JobStatus.IDLE, durable=True)
 
             @state.transition(source=JobStatus.IDLE, target=JobStatus.DONE)
             def run(self):
@@ -130,10 +130,10 @@ class PersistentStateTests(unittest.TestCase):
         asyncio.run(job.finish())
         self.assertEqual(job.state, "done")
 
-    def test_persistent_setter_publishes_only_after_success(self):
+    def test_durable_setter_publishes_only_after_success(self):
         class Payment:
             state = fsm.State(
-                PaymentStatus, default=PaymentStatus.PENDING, persistent=True
+                PaymentStatus, default=PaymentStatus.PENDING, durable=True
             )
             record = fsm.StateData(PaymentStatus.PENDING)
             reject = 1
@@ -182,7 +182,7 @@ class PersistentStateTests(unittest.TestCase):
             pass
 
         class Job:
-            state = fsm.State(Stage, default=Stage.IDLE, persistent=True)
+            state = fsm.State(Stage, default=Stage.IDLE, durable=True)
 
             @state.setter()
             def save(self, previous, current, transition):
@@ -228,7 +228,7 @@ class ScalarStateTests(unittest.TestCase):
         job.finish()
         self.assertEqual(job.slot, Value("done"))
 
-    def test_no_persistent_members_on_scalar(self):
+    def test_no_durable_members_on_scalar(self):
         class Plain:
             state = fsm.State(Stage, default=Stage.IDLE)
 
@@ -246,7 +246,7 @@ class InterruptedMetadataTests(unittest.TestCase):
     def payment(self):
         class Payment:
             state = fsm.State(
-                PaymentStatus, default=PaymentStatus.PENDING, persistent=True
+                PaymentStatus, default=PaymentStatus.PENDING, durable=True
             )
 
             def __init__(self):
@@ -295,7 +295,7 @@ class DirectSetInsideTransitionTests(unittest.TestCase):
     def payment(self, body=None, on_save=None):
         class Payment:
             state = fsm.State(
-                PaymentStatus, default=PaymentStatus.PENDING, persistent=True
+                PaymentStatus, default=PaymentStatus.PENDING, durable=True
             )
 
             def __init__(self):
@@ -365,10 +365,10 @@ class SetterSignatureTests(unittest.TestCase):
 
 
 class SynchronousDeclarationTests(unittest.TestCase):
-    """A persistent State rejects any hook that would return before running."""
+    """A durable State rejects any hook that would return before running."""
 
-    def state(self, persistent=True):
-        return fsm.State(PaymentStatus, default=PaymentStatus.PENDING, persistent=persistent)
+    def state(self, durable=True):
+        return fsm.State(PaymentStatus, default=PaymentStatus.PENDING, durable=durable)
 
     def test_generator_transitions_are_rejected(self):
         def charge(self):
@@ -409,12 +409,12 @@ class SynchronousDeclarationTests(unittest.TestCase):
             )
 
     def test_generator_condition_resolved_later_is_refused(self):
-        for persistent in (False, True):
-            with self.subTest(persistent=persistent):
+        for durable in (False, True):
+            with self.subTest(durable=durable):
                 record = {"value": fsm.StateData(PaymentStatus.PENDING)}
 
                 class Flow:
-                    state = self.state(persistent=persistent)
+                    state = self.state(durable=durable)
 
                     def allowed(self):
                         yield False
@@ -425,7 +425,7 @@ class SynchronousDeclarationTests(unittest.TestCase):
                     def charge(self):
                         pass
 
-                if persistent:
+                if durable:
                     Flow.state.getter()(lambda flow: record["value"])
                     Flow.state.setter()(
                         lambda flow, previous, current, transition: record.update(
@@ -443,11 +443,11 @@ class SynchronousDeclarationTests(unittest.TestCase):
         def charge(self):
             pass
 
-        for persistent in (False, True):
-            with self.subTest(persistent=persistent):
+        for durable in (False, True):
+            with self.subTest(durable=durable):
 
                 class Flow:
-                    state = self.state(persistent=persistent)
+                    state = self.state(durable=durable)
                     go = state.transition(
                         source="pending",
                         target="paid",
@@ -494,7 +494,7 @@ class SynchronousDeclarationTests(unittest.TestCase):
         def charge(self):
             yield
 
-        state = self.state(persistent=False)
+        state = self.state(durable=False)
         state.on_success()(hook)
         state.getter()(hook)
         state.transition(source="pending", target="paid", conditions=[check])(charge)
@@ -503,7 +503,7 @@ class SynchronousDeclarationTests(unittest.TestCase):
 class AuditFindingsTests(unittest.TestCase):
     def durable(self, states=None, default="pending"):
         record = {"value": fsm.StateData(default)}
-        state = fsm.State(states, default=default, persistent=True)
+        state = fsm.State(states, default=default, durable=True)
         state.getter()(lambda obj: record["value"])
         state.setter()(lambda obj, previous, current, transition: record.update(value=current))
         return state, record
@@ -522,7 +522,7 @@ class AuditFindingsTests(unittest.TestCase):
         def charge(self):
             yield
 
-        state = fsm.State(PaymentStatus, default=PaymentStatus.PENDING, persistent=True)
+        state = fsm.State(PaymentStatus, default=PaymentStatus.PENDING, durable=True)
         with self.assertRaisesRegex(TypeError, "synchronous transition"):
             state.transition(source="pending", target="paid")(charge)
         with self.assertRaisesRegex(TypeError, "synchronous setter"):
@@ -547,7 +547,7 @@ class AuditFindingsTests(unittest.TestCase):
             def __call__(self, obj, previous, current, transition):
                 yield
 
-        state = fsm.State(None, default="pending", persistent=True)
+        state = fsm.State(None, default="pending", durable=True)
         state.setter()(Save())
         sent = []
 

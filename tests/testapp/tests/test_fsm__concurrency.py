@@ -1,7 +1,11 @@
 """Optimistic state checks on ordinary and partial model saves."""
 
+import warnings
+
 from django.db import DatabaseError, models, transaction
+from django.db.migrations.state import ModelState, ProjectState
 from django.test import TestCase
+from django.test.utils import isolate_apps
 
 from django_fsm import (
     ConcurrentTransition,
@@ -12,23 +16,27 @@ from django_fsm import (
     FSMModelMixin,
 )
 
+from . import ignore_concurrent_transition_deprecation
 
-class ConcurrentJob(ConcurrentTransitionMixin, models.Model):
-    status = FSMField(default="new")
-    phase = FSMIntegerField(default=0)
-    text = models.CharField(max_length=50, default="")
 
-    @status.transition(source="new", target="running")
-    def start(self):
-        pass
+with ignore_concurrent_transition_deprecation():
 
-    @status.transition(source="running", target="done")
-    def finish(self):
-        pass
+    class ConcurrentJob(ConcurrentTransitionMixin, models.Model):
+        status = FSMField(default="new")
+        phase = FSMIntegerField(default=0)
+        text = models.CharField(max_length=50, default="")
 
-    @phase.transition(source=0, target=1)
-    def advance(self):
-        pass
+        @status.transition(source="new", target="running")
+        def start(self):
+            pass
+
+        @status.transition(source="running", target="done")
+        def finish(self):
+            pass
+
+        @phase.transition(source=0, target=1)
+        def advance(self):
+            pass
 
 
 class ConcurrentChildJob(ConcurrentJob):
@@ -52,50 +60,51 @@ class ProtectedConcurrentBase(models.Model):
         abstract = True
 
 
-class ProtectedConcurrentJob(
-    FSMModelMixin, ConcurrentTransitionMixin, ProtectedConcurrentBase
-):
-    pass
+with ignore_concurrent_transition_deprecation():
 
-
-class ReversedProtectedConcurrentJob(
-    ConcurrentTransitionMixin, FSMModelMixin, ProtectedConcurrentBase
-):
-    pass
-
-
-class NullableConcurrentJob(ConcurrentTransitionMixin, models.Model):
-    status = FSMIntegerField(null=True, default=None)
-
-    @status.transition(source=None, target=0)
-    def start(self):
+    class ProtectedConcurrentJob(
+        FSMModelMixin, ConcurrentTransitionMixin, ProtectedConcurrentBase
+    ):
         pass
+
+    class ReversedProtectedConcurrentJob(
+        ConcurrentTransitionMixin, FSMModelMixin, ProtectedConcurrentBase
+    ):
+        pass
+
+    class NullableConcurrentJob(ConcurrentTransitionMixin, models.Model):
+        status = FSMIntegerField(null=True, default=None)
+
+        @status.transition(source=None, target=0)
+        def start(self):
+            pass
 
 
 class ConcurrencyState(models.Model):
     code = models.CharField(max_length=20, primary_key=True)
 
 
-class KeyConcurrentJob(ConcurrentTransitionMixin, models.Model):
-    status = FSMKeyField(ConcurrencyState, on_delete=models.PROTECT, default="new")
+with ignore_concurrent_transition_deprecation():
 
-    @status.transition(source="new", target="done")
-    def finish(self):
-        pass
+    class KeyConcurrentJob(ConcurrentTransitionMixin, models.Model):
+        status = FSMKeyField(ConcurrencyState, on_delete=models.PROTECT, default="new")
 
+        @status.transition(source="new", target="done")
+        def finish(self):
+            pass
 
-class ProxyConcurrentJob(ConcurrentTransitionMixin, models.Model):
-    status = FSMField(
-        default="new",
-        state_choices=[
-            ("new", "New", "NewConcurrentJob"),
-            ("running", "Running", "RunningConcurrentJob"),
-        ],
-    )
+    class ProxyConcurrentJob(ConcurrentTransitionMixin, models.Model):
+        status = FSMField(
+            default="new",
+            state_choices=[
+                ("new", "New", "NewConcurrentJob"),
+                ("running", "Running", "RunningConcurrentJob"),
+            ],
+        )
 
-    @status.transition(source="new", target="running")
-    def start(self):
-        pass
+        @status.transition(source="new", target="running")
+        def start(self):
+            pass
 
 
 class NewConcurrentJob(ProxyConcurrentJob):
@@ -109,6 +118,32 @@ class RunningConcurrentJob(ProxyConcurrentJob):
 
 
 class ConcurrentTransitionTests(TestCase):
+    @isolate_apps("testapp")
+    def test_deprecation_warns_only_at_direct_mixin_use(self):
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always", DeprecationWarning)
+
+            class LegacyJob(ConcurrentTransitionMixin, models.Model):
+                status = FSMField(default="new")
+
+            class ChildJob(LegacyJob):
+                pass
+
+            class DurableJob(models.Model):
+                status = FSMField(default="new", durable=True)
+
+            LegacyJob()
+            ChildJob()
+            DurableJob()
+            project = ProjectState()
+            project.add_model(ModelState.from_model(LegacyJob))
+            project.apps.get_model("testapp", "LegacyJob")
+
+        self.assertEqual(len(seen), 1)
+        self.assertIs(seen[0].category, DeprecationWarning)
+        self.assertIn("ConcurrentTransitionMixin is deprecated", str(seen[0].message))
+        self.assertEqual(seen[0].filename, __file__)
+
     def test_successful_saves_advance_baseline(self):
         job = ConcurrentJob.objects.create()
         job.start()

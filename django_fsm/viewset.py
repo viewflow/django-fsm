@@ -4,7 +4,7 @@
 # This work is licensed under AGPL defined in file 'LICENSE' with the
 # additional permissions of 'LICENSE_EXCEPTION', both part of this package.
 
-from django.core.exceptions import PermissionDenied, SuspiciousOperation
+from django.core.exceptions import SuspiciousOperation
 from django.db import transaction
 from django.forms import modelform_factory
 from django.http import HttpResponseRedirect
@@ -17,12 +17,16 @@ from viewflow.utils import viewprop, get_object_data
 from viewflow.forms import ModelForm
 
 
-from .base import State, TransitionBoundMethod
+from .base import TransitionBoundMethod
+from .fields import ConcurrentTransition, _ModelFlowMixin
 from .views import FSMChartView, FSMDetailModelView, FSMListModelView
 
 
 class ModelTransitionView(UpdateModelView):
     template_name_suffix = "_transition"
+
+    def get_queryset(self):
+        return self.viewset._transition_queryset(self.request, super().get_queryset())
 
     def get_transition_fields(self, request, obj, slug):
         return self.viewset.get_transition_fields(request, obj, slug)
@@ -64,11 +68,31 @@ class ModelTransitionView(UpdateModelView):
         else:
             return super().get_form_class()
 
-    @transaction.atomic
+    def post(self, request, *args, **kwargs):
+        if not self.viewset._state_descriptor(request)._state._persistence:
+            return super().post(request, *args, **kwargs)
+
+        self.object = self.get_object()
+        form = self.get_form()
+        # UpdateView normally validates before form_valid() opens a transaction.
+        try:
+            with self.viewset._submit_durable(
+                request, form, self.transition, form.save, self.expected
+            ) as self._submit:
+                if form.is_valid():
+                    return self.form_valid(form)
+                return self.form_invalid(form)
+        except ConcurrentTransition:
+            return self.viewset._transition_conflict()
+
     def form_valid(self, form):
-        self.object = form.save()
-        self.transition()
-        return HttpResponseRedirect(self.get_success_url())
+        if self.transition.is_durable:
+            self._submit()
+            return HttpResponseRedirect(self.get_success_url())
+        with transaction.atomic():
+            self.object = form.save()
+            self.transition()
+            return HttpResponseRedirect(self.get_success_url())
 
     def get_object(self, *args, **kwargs):
         obj = super().get_object(*args, **kwargs)
@@ -83,40 +107,14 @@ class ModelTransitionView(UpdateModelView):
         ):
             raise SuspiciousOperation
 
-        if (
-            self.transition.is_async
-            or self.transition.is_persistent
-            or not self.transition.has_perm(self.request.user)
-        ):
-            raise PermissionDenied
-
-        if not self.transition.can_proceed():
-            raise PermissionDenied(_("Transition is not allowed"))
-
+        self.expected = self.viewset._check_transition(self.request, self.transition)
         return obj
 
 
-class FlowViewsMixin(metaclass=ViewsetMeta):
-    flow_state = None
+class FlowViewsMixin(_ModelFlowMixin, metaclass=ViewsetMeta):
     transition_view_class = ModelTransitionView
     detail_view_class = FSMDetailModelView
     list_view_class = FSMListModelView
-
-    def get_flow_state(self, request) -> State:
-        if self.flow_state is None:
-            raise ValueError("flow_state attribute is not defined.")
-        return self.flow_state
-
-    def get_object_flow(self, request, obj):
-        owner = self.get_flow_state(request)._owner
-        try:
-            return owner(obj)
-        except TypeError:
-            raise ValueError(
-                "%s has no constructor with single argument. Please "
-                "redefine .get_object_flow(self, request, obj) on the "
-                "viewset" % owner
-            )
 
     def get_transition_fields(self, request, obj, slug):
         return []
@@ -129,18 +127,9 @@ class FlowViewsMixin(metaclass=ViewsetMeta):
         return super().get_list_page_actions(request, chart_action, *actions)
 
     def get_detail_page_object_actions(self, request, obj, *actions):
-        state = self.get_flow_state(request)
+        state = self._state_descriptor(request)
         flow = self.get_object_flow(request, obj)
-        transitions = [
-            (
-                transition,
-                transition.conditions_met(flow),
-                transition.has_perm(flow, request.user),
-            )
-            for transition in state.get_outgoing_transitions(state.get(flow))
-            if not (method := getattr(flow, transition.slug)).is_async
-            and not method.is_persistent
-        ]
+        transitions = self._transition_actions(state, flow, request.user)
 
         additional_actions = [
             Action(

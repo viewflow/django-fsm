@@ -19,43 +19,21 @@ from django.urls import path, reverse
 from django.utils.translation import gettext_lazy as _
 
 from .chart import chart
-from django_fsm.base import State, TransitionBoundMethod
+from .base import TransitionBoundMethod
+from .fields import ConcurrentTransition, _ModelFlowMixin
 
 
-class FlowAdminMixin(object):
+class FlowAdminMixin(_ModelFlowMixin):
     """
     A Mixin for providing Finite State Machine (FSM) management support in
     Django admin.
 
     """
 
-    flow_state: State
-
     change_list_template = "admin/fsm_change_list.html"
     change_form_template = "admin/fsm_change_form.html"
 
     transition_form_template = None
-
-    def get_flow_state(self, request) -> State:
-        return self.flow_state
-
-    def get_object_flow(self, request, obj):
-        """
-        Returns the flow object associated with the specified model object.
-
-        This function retrieves the flow object associated with the given model
-        object. Override this function if your flow class does not have a
-        constructor that accepts the model object as the only argument.
-        """
-        owner = self.get_flow_state(request)._owner
-        try:
-            return owner(obj)
-        except TypeError:
-            raise ValueError(
-                f"{owner} does not have a constructor that accepts"
-                " a single argument. Please redefine 'get_object_flow' on the model"
-                " admin."
-            )
 
     def get_transition_fields(self, request, obj, slug):
         """
@@ -69,7 +47,7 @@ class FlowAdminMixin(object):
 
     def save_model(self, request, obj, form, change):
         if not change:
-            state = self.get_flow_state(request)
+            state = self._state_descriptor(request)
             flow = self.get_object_flow(request, obj)
             state.set(flow, state.get(flow))
         super().save_model(request, obj, form, change)
@@ -114,7 +92,7 @@ class FlowAdminMixin(object):
         )
 
     def changelist_view(self, request, extra_context=None):
-        state = self.get_flow_state(request)
+        state = self._state_descriptor(request)
         flow_chart = chart(state)
 
         return super().changelist_view(
@@ -125,25 +103,18 @@ class FlowAdminMixin(object):
         self, request, context, add=False, change=False, form_url="", obj=None
     ):
         if change:
-            state = self.get_flow_state(request)
+            state = self._state_descriptor(request)
             flow = self.get_object_flow(request, obj)
 
             context.update(
                 {
                     "state": state,
                     "flow": flow,
-                    "transitions": [
-                        (
-                            transition,
-                            transition.conditions_met(flow),
-                            transition.has_perm(flow, request.user),
-                        )
-                        for transition in state.get_outgoing_transitions(
-                            state.get(flow)
-                        )
-                        if not (method := getattr(flow, transition.slug)).is_async
-                        and not method.is_persistent
-                    ],
+                    "transitions": (
+                        self._transition_actions(state, flow, request.user)
+                        if self.has_change_permission(request, obj)
+                        else []
+                    ),
                 }
             )
 
@@ -151,35 +122,35 @@ class FlowAdminMixin(object):
             request, context, add=add, change=change, form_url=form_url, obj=obj
         )
 
+    def get_queryset(self, request):
+        queryset = super().get_queryset(request)
+        if getattr(request, "_fsm_transition_admin", None) is self:
+            return self._transition_queryset(request, queryset)
+        return queryset
+
     def transition_view(self, request, object_id, slug):
         opts = self.model._meta
-        obj = self.get_object(request, object_id)
+        # ModelAdmin.get_object() takes no queryset. Keep its lookup and any
+        # application filters, and scope routing to this request's lookup.
+        request._fsm_transition_admin = self
+        try:
+            obj = self.get_object(request, object_id)
+        finally:
+            del request._fsm_transition_admin
         if obj is None:
             return self._get_obj_does_not_exist_redirect(request, opts, object_id)
+        if not self.has_change_permission(request, obj):
+            raise PermissionDenied
 
         flow = self.get_object_flow(request, obj)
         transition = getattr(flow, slug, None) if not slug.startswith("_") else None
         if not transition or not isinstance(transition, TransitionBoundMethod):
             raise DisallowedModelAdminLookup
 
-        if (
-            transition.is_async
-            or transition.is_persistent
-            or not transition.has_perm(request.user)
-        ):
-            raise PermissionDenied
-
-        if not transition.can_proceed():
-            raise PermissionDenied(_("Transition is not allowed"))
+        expected = self._check_transition(request, transition)
 
         # build form
         fields = self.get_transition_fields(request, obj, slug) or []
-        readonly_fields = [
-            field
-            for field in flatten_fieldsets(self.get_fieldsets(request, obj))
-            if field not in fields
-        ]
-
         ModelForm = modelform_factory(
             self.model,
             **{
@@ -190,21 +161,51 @@ class FlowAdminMixin(object):
                 ),
             },
         )
-        form = ModelForm(request.POST or None, instance=obj)
+        form = ModelForm(
+            request.POST if request.method == "POST" else None,
+            request.FILES or None,
+            instance=obj,
+        )
+        fieldsets = list(self.get_fieldsets(request, obj))
+        # A custom form can carry a hidden version across GET and POST.
+        hidden = {field.name for field in form.hidden_fields()}
+        readonly_fields = [
+            field
+            for field in flatten_fieldsets(fieldsets)
+            if field not in fields and field not in hidden
+        ]
         adminForm = helpers.AdminForm(
             form,
-            list(self.get_fieldsets(request, obj)),
+            fieldsets,
             {},
             readonly_fields,
             model_admin=self,
         )
         media = self.media + adminForm.media
 
-        if form.is_valid():
-            # perform transition
-            self.save_model(request, obj, form, change=True)
-            transition()
+        if transition.is_durable and form.is_bound:
 
+            def save():
+                form.save(commit=False)
+                self.save_model(request, obj, form, change=True)
+                form.save_m2m()
+
+            try:
+                with self._submit_durable(
+                    request, form, transition, save, expected
+                ) as submit:
+                    valid = form.is_valid()
+                    if valid:
+                        submit()
+            except ConcurrentTransition:
+                return self._transition_conflict()
+        else:
+            valid = form.is_valid()
+            if valid:
+                self.save_model(request, obj, form, change=True)
+                transition()
+
+        if valid:
             obj_url = reverse(
                 "admin:%s_%s_change" % (opts.app_label, opts.model_name),
                 args=(quote(obj.pk),),
@@ -218,6 +219,8 @@ class FlowAdminMixin(object):
             "title": _("%(label)s %(name)s")
             % ({"label": transition.label, "name": opts.verbose_name}),
             "adminform": adminForm,
+            "errors": helpers.AdminErrorList(form, ()),
+            "has_file_field": form.is_multipart(),
             "object_id": object_id,
             "original": obj,
             "media": media,

@@ -208,6 +208,16 @@ class ReversedAnyFlow:
 
 
 class TestAnySource(TestCase):
+    def test_plus_is_a_literal_in_a_standalone_state(self):
+        class Flow:
+            state = State(str, default="+")
+
+            @state.transition(source="+", target="done")
+            def finish(self):
+                pass
+
+        self.assertIn('"+" -> "done"', fsm.chart(Flow.state))
+
     def test_any_transitions_reach_each_other(self):
         # Edges of a State.ANY transition were built from the vertices known
         # at that moment, so a target of the next ANY transition was missed:

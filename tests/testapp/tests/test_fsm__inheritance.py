@@ -60,6 +60,37 @@ class Test(TestCase):
         self.publication = GuestPublication(text="test publication")
         self.assertEqual(self.publication.state, ReviewState.NEW)
 
+    def test_redeclared_plain_state_inherits_methods_and_chart(self):
+        class Child(Publication):
+            state = fsm.State(ReviewState, default=ReviewState.NEW)
+
+        self.assertIn(
+            "publish",
+            [t.slug for t in Child.state.get_outgoing_transitions(ReviewState.NEW)],
+        )
+        self.assertIn('"NEW" -> "PUBLISHED"', fsm.chart(Child.state))
+        child = Child("review")
+        child.publish()
+        self.assertEqual(child.state, ReviewState.PUBLISHED)
+
+    def test_same_name_does_not_merge_independent_storage(self):
+        class Child(Publication):
+            state = fsm.State(ReviewState, default=ReviewState.NEW)
+
+            @state.getter()
+            def read(self):
+                return self.separate_state
+
+            @state.setter()
+            def write(self, value):
+                self.separate_state = value
+
+        class DurableChild(Publication):
+            state = fsm.State(ReviewState, default=ReviewState.NEW, durable=True)
+
+        self.assertEqual(Child.state.get_transitions(), {})
+        self.assertEqual(DurableChild.state.get_transitions(), {})
+
     def test_method_transitions_list(self):
         transitions = {
             (transition.source, transition.target)
