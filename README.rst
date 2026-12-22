@@ -345,6 +345,55 @@ shows how to validate an order and record related payouts.
 See `Durable Django transitions <https://docs.viewflow.io/fsm/durable.html>`__
 for related writes, concurrent edits, recovery and worker examples.
 
+Chaining durable transitions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Suppose an order counts as paid only after a second service accepts the
+receipt. Give each request its own transition and idempotency key. The
+worker calls the transitions in sequence because a durable ``FSMField``
+rejects nested transitions on the same field. Have ``publish_receipt()``
+raise an exception unless the service acknowledges the receipt.
+
+.. code-block:: python
+
+    from __future__ import annotations
+
+    from django.db import models
+    from django_fsm import FSMField
+    from .services import charge_card, publish_receipt
+
+    class Order(models.Model):
+        state = FSMField(default="pending", durable=True)
+        amount: models.PositiveIntegerField[int, int] = models.PositiveIntegerField()
+        receipt: models.CharField[str, str] = models.CharField(max_length=100, default="")
+
+        @state.transition(source="pending", target="charged",
+                          inputs=["amount"], results=["receipt"])
+        def capture(self) -> None:
+            self.receipt = charge_card(self.capture.key, amount=self.amount)
+
+        @state.transition(source="charged", target="paid", inputs=["receipt"])
+        def publish(self) -> None:
+            publish_receipt(self.publish.key, receipt=self.receipt)
+
+    def process(order: Order) -> None:
+        if order.capture.can_proceed():
+            order.capture()
+        if order.publish.can_proceed():
+            order.publish()
+
+Inside ``capture()``, ``self.state`` already reads ``"charged"``. The database
+still holds ``"pending"`` until the transition commits ``"charged"`` and the
+receipt together. If the worker stops between calls, a scan with
+``Order.state.ready("charged")`` finds the order. Calling ``process(order)``
+on the reloaded row skips the charge and publishes the receipt.
+
+If the worker stops during publication with an active ``order.state_key``,
+both ``can_proceed()`` checks return ``False``. Use that key with
+``order.publish.reconcile(key)`` if the service confirms acceptance, or
+``order.publish.retry(key)`` if it still deduplicates the same request.
+See `Recovering after a crash`_.
+
 Custom storage
 ~~~~~~~~~~~~~~
 
