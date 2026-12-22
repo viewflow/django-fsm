@@ -177,8 +177,11 @@ class Persistence:
     def read(self, obj: Any) -> StateData:
         from .base import _require_sync
 
+        name = self.state._name or "state"
         return self._record(
-            _require_sync(self._get(obj), "await Model.state.aget(obj)")
+            _require_sync(
+                self._get(obj), f"await {type(obj).__name__}.{name}.aget(obj)"
+            )
         )
 
     async def aread(self, obj: Any) -> StateData:
@@ -412,6 +415,10 @@ class Persistence:
                 raise RecoveryConflict("Unknown operation or transition")
             self._validate_via(method, attempt)
             if attempt.via is not None:
+                if not execution.asynchronous and attempt.via.is_async:
+                    raise TypeError(
+                        "reconcile() requires a synchronous transition for via"
+                    )
                 execution.resolving = True
                 method = attempt.via
                 execution.transition = method._func.__name__

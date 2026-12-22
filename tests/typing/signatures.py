@@ -2,7 +2,7 @@
 # pyright: reportUnnecessaryTypeIgnoreComment=true
 """Static consumer checks. An unused ignore means an invalid call was accepted."""
 
-from typing import assert_type
+from typing import Any, assert_type
 
 from django_fsm import State, can_proceed
 
@@ -113,6 +113,18 @@ class AsyncPayment:
     async def fail(self) -> None:
         pass
 
+    @state.transition(source="new", target="authorized")
+    async def authorize(self, amount: int) -> Any:
+        return await self.authorize.akey()
+
+    @state.transition(source="paid", target="refunded")
+    def refund(self, amount: int) -> Any:
+        return self.refund.key
+
+    @state.transition(source="new", target="pending")
+    def schedule(self, delay: int):
+        return delay
+
     @state.transition(source="new", target="held")
     def hold(self) -> None:
         pass
@@ -121,6 +133,9 @@ class AsyncPayment:
 async def async_recover(p: AsyncPayment, key: str) -> None:
     assert_type(await p.charge(1), str)
     assert_type(await p.charge.akey(), str)
+    assert_type(await p.authorize.akey(), str)
+    assert_type(await p.authorize.aretry(key, 1), Any)
+    await p.authorize.aretry(key, "oops")  # type: ignore[arg-type]
     assert_type(await p.charge.aretry(key, 2, currency="EUR"), str)
     assert_type(await p.charge.areconcile(key, via=p.fail), None)
     await p.charge.areconcile(key, via=p.hold)
@@ -131,3 +146,14 @@ async def async_recover(p: AsyncPayment, key: str) -> None:
     p.charge.key  # type: ignore[attr-defined]
     p.charge.retry(key, 1)  # type: ignore[attr-defined]
     await p.hold.akey()  # type: ignore[attr-defined]
+    p.hold.reconcile(key, via=p.fail)  # type: ignore[arg-type]
+
+
+def partial_annotations(p: AsyncPayment, key: str) -> None:
+    assert_type(p.refund.key, str)
+    assert_type(p.refund.retry(key, 1), Any)
+    assert_type(p.schedule.key, str)
+    p.refund("oops")  # type: ignore[arg-type]
+    p.refund.retry(key, "oops")  # type: ignore[arg-type]
+    p.schedule("oops")  # type: ignore[arg-type]
+    p.schedule.retry(key)  # type: ignore[call-arg]

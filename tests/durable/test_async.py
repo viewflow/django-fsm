@@ -225,6 +225,40 @@ class AsyncDurableTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(p.store.writes[-1], (fsm.StateData(target, 2), via))
                 self.assertEqual(p.events.count("notify"), hooks)
 
+    def test_sync_reconcile_rejects_async_via_before_callbacks(self):
+        events = []
+
+        class MixedPayment(SyncPayment):
+            def eligible(self):
+                events.append("condition")
+                return True
+
+            def choose(self):
+                events.append("resolver")
+                return "failed"
+
+            @SyncPayment.state.transition(
+                source="pending",
+                target=fsm.GET_STATE(choose, ["failed"]),
+                conditions=[eligible],
+            )
+            async def decline(self):
+                events.append("body")
+
+        p = MixedPayment(self.store)
+        with self.assertRaises(TimeoutError):
+            p.charge(lose_reply=True)
+        claim = self.store.record
+        with self.assertRaises(fsm.RecoveryConflict):
+            p.charge.reconcile("wrong", via=p.decline)
+        with self.assertRaises(TypeError) as caught:
+            p.charge.reconcile(claim.key, via=p.decline)
+        self.assertEqual(events, [])
+        self.assertIn("via", str(caught.exception))
+        self.assertEqual(self.store.writes, [(claim, "charge")])
+        p.charge.reconcile(claim.key)
+        self.assertEqual(self.store.record, fsm.StateData("paid", 2))
+
     async def test_mixed_workers(self):
         sync = SyncPayment(self.store)
         with self.assertRaises(TimeoutError):
@@ -383,6 +417,19 @@ class AsyncDurableTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_async_getter_hint_names_the_state(self):
+        class Webhook:
+            status = fsm.State(str, durable=True)
+
+            @status.getter()
+            async def load(self):
+                return fsm.StateData("ready")
+
+        webhook = Webhook()
+        with self.assertRaisesRegex(TypeError, r"await Webhook\.status\.aget\(obj\)"):
+            _ = webhook.status
+        self.assertEqual(await Webhook.status.aget(webhook), "ready")
+
     async def test_dynamic_targets_and_verified_recovery(self):
         events = []
 

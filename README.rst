@@ -524,10 +524,16 @@ Type checking transitions
 
 mypy and Pyright preserve the parameters and return type of an annotated
 transition. With ``durable=True``, ``retry()`` and ``aretry()`` take the original
-arguments after a positional string key. A transition passed as ``via``
-to ``reconcile()`` or ``areconcile()`` must be callable without arguments. Pyright 1.1.414 can miss a required
-argument if it has already checked a recovery method with the same
-signature except for a default value.
+arguments after a positional string key. Both checkers still validate
+arguments when the return type is ``Any``. If a method reads its own key
+(for example, ``return self.charge.key``), annotate its return type so
+Pyright can resolve the reference.
+
+A transition passed as ``via`` must be callable without arguments.
+``reconcile()`` requires a synchronous transition. ``areconcile()`` accepts
+either a synchronous or an async transition.
+Pyright 1.1.414 can miss a required argument if it has already checked a
+recovery method with the same signature except for a default value.
 
 If you use the Django mypy plugin, install ``django-stubs>=6.1.3``.
 Older plugins can report ``"str" not callable`` on valid transitions.

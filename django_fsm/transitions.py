@@ -28,6 +28,11 @@ _B = TypeVar("_B", covariant=True)
 _S = TypeVar("_S")
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
+# Any matches both sync and async return types. Match None first so Any
+# defaults to sync. Bounded variables preserve the actual result (including
+# Any) across overloads, keeping mypy from discarding the parameter list.
+_NoneResult = TypeVar("_NoneResult", bound="None")
+_C = TypeVar("_C", bound=Coroutine[Any, Any, Any])
 _CommitHook = TypeVar("_CommitHook", bound=Callable[[Any], object])
 
 
@@ -55,11 +60,11 @@ class _AsyncRecovery(Protocol):
     def __call__(self) -> object: ...
 
 
-class _AsyncDurable(_Bound[_P, Coroutine[Any, Any, _R]]):
+class _AsyncDurable(_Bound[_P, _C]):
     @abstractmethod
     async def akey(self) -> str: ...
     @abstractmethod
-    async def aretry(self, key: str, /, *args: _P.args, **kwargs: _P.kwargs) -> _R: ...
+    def aretry(self, key: str, /, *args: _P.args, **kwargs: _P.kwargs) -> _C: ...
     @abstractmethod
     async def areconcile(
         self,
@@ -110,8 +115,12 @@ class Decorator(Protocol):
     def __call__(self, func: _Stack, /) -> _Stack: ...
     @overload
     def __call__(
-        self, func: Callable[Concatenate[_S, _P], Coroutine[Any, Any, _R]], /
-    ) -> _Descriptor[_Bound[_P, Coroutine[Any, Any, _R]]]: ...
+        self, func: Callable[Concatenate[_S, _P], _NoneResult], /
+    ) -> _Descriptor[_Bound[_P, _NoneResult]]: ...
+    @overload
+    def __call__(
+        self, func: Callable[Concatenate[_S, _P], _C], /
+    ) -> _Descriptor[_Bound[_P, _C]]: ...
     @overload
     def __call__(
         self, func: Callable[Concatenate[_S, _P], _R], /
@@ -122,12 +131,16 @@ class DurableDecorator(Protocol):
     @overload
     def __call__(self, func: _Stack, /) -> _Stack: ...
 
-    # Python has no type for "any return type except Coroutine". At runtime
-    # async def selects the async binding before the synchronous fallback.
+    # Python has no type for "any return type except Coroutine", so the
+    # coroutine overload overlaps the general fallback.
+    @overload
+    def __call__(
+        self, func: Callable[Concatenate[_S, _P], _NoneResult], /
+    ) -> _Descriptor[_Durable[_P, _NoneResult]]: ...
     @overload
     def __call__(  # type: ignore[overload-overlap]
-        self, func: Callable[Concatenate[_S, _P], Coroutine[Any, Any, _R]], /
-    ) -> _Descriptor[_AsyncDurable[_P, _R]]: ...
+        self, func: Callable[Concatenate[_S, _P], _C], /
+    ) -> _Descriptor[_AsyncDurable[_P, _C]]: ...
     @overload
     def __call__(
         self, func: Callable[Concatenate[_S, _P], _R], /
@@ -139,8 +152,12 @@ class NamedFieldDecorator(Protocol):
     def __call__(self, func: _Stack, /) -> _Stack: ...
     @overload
     def __call__(
-        self, func: Callable[Concatenate[_S, _P], Coroutine[Any, Any, _R]], /
-    ) -> _FieldDescriptor[_Bound[_P, Coroutine[Any, Any, _R]]]: ...
+        self, func: Callable[Concatenate[_S, _P], _NoneResult], /
+    ) -> _FieldDescriptor[_Bound[_P, _NoneResult]]: ...
+    @overload
+    def __call__(
+        self, func: Callable[Concatenate[_S, _P], _C], /
+    ) -> _FieldDescriptor[_Bound[_P, _C]]: ...
     @overload
     def __call__(
         self, func: Callable[Concatenate[_S, _P], _R], /
@@ -151,9 +168,13 @@ class DurableFieldDecorator(Protocol):
     @overload
     def __call__(self, func: _Stack, /) -> _Stack: ...
     @overload
+    def __call__(
+        self, func: Callable[Concatenate[_S, _P], _NoneResult], /
+    ) -> _FieldDescriptor[_Durable[_P, _NoneResult]]: ...
+    @overload
     def __call__(  # type: ignore[overload-overlap]
-        self, func: Callable[Concatenate[_S, _P], Coroutine[Any, Any, _R]], /
-    ) -> _FieldDescriptor[_AsyncDurable[_P, _R]]: ...
+        self, func: Callable[Concatenate[_S, _P], _C], /
+    ) -> _FieldDescriptor[_AsyncDurable[_P, _C]]: ...
     @overload
     def __call__(
         self, func: Callable[Concatenate[_S, _P], _R], /
