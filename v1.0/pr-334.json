@@ -1,0 +1,18 @@
+{
+  "cla_version": "1.0",
+  "pull_request": 334,
+  "url": "https://github.com/viewflow/django-fsm/pull/334",
+  "title": "Support async transitions and recovery on durable State and FSMField",
+  "base": "master",
+  "head_sha": "77443e7c905dde43dd846fbfdf3b3ad1cbf0a11a",
+  "merge_commit_sha": "18aed6ec27522abc28989a223ee46ad70719d653",
+  "merged_at": "2026-12-22T17:19:51Z",
+  "merged_by": "kmmbvnr",
+  "signatures": [],
+  "unsigned": [],
+  "exempt": [
+    "kmmbvnr"
+  ],
+  "unlinked": [],
+  "coAuthors": []
+}
