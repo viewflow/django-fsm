@@ -1058,6 +1058,33 @@ class DurableFieldTests(TransactionTestCase):
         self.assertEqual(row.receipt, "")
         self.assertFalse(Invoice.objects.exists())
 
+    def test_retry_hook_rollback_preserves_renewal(self):
+        p = self.payment
+        with self.assertRaises(TimeoutError):
+            p.capture(Mock(side_effect=TimeoutError))
+        key = p.state_key
+        stale = Payment.objects.get(pk=p.pk)
+
+        def missing_receipt(retry_key):
+            self.assertEqual(retry_key, key)
+            self.assertTrue(transaction.get_autocommit())
+            self._assert_renewed_capture(key)
+            return ""
+
+        p.receipt = "unverified"
+        with self.assertRaisesRegex(ValueError, "Missing receipt"):
+            p.capture.retry(key, missing_receipt)
+        self._assert_renewed_capture(key)
+        self.assertEqual((p.state, p.state_version, p.state_key), ("pending", 2, key))
+
+        stale.receipt = "late"
+        with self.assertRaises(ConcurrentTransition):
+            stale.capture.reconcile(key)
+        p.receipt = "verified"
+        p.capture.reconcile(key)
+        self.assertEqual((p.state, p.state_version, p.state_key), ("paid", 3, None))
+        self.assertEqual(Invoice.objects.get(payment=p).receipt, "verified")
+
     def test_late_response_cannot_complete_a_renewed_capture(self):
         def delayed(key):
             self._renew_capture(key)
