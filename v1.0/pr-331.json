@@ -1,0 +1,18 @@
+{
+  "cla_version": "1.0",
+  "pull_request": 331,
+  "url": "https://github.com/viewflow/django-fsm/pull/331",
+  "title": "Preserve State and Django transition signatures in mypy and Pyright (#318)",
+  "base": "master",
+  "head_sha": "7f6746eb05ffe59446c093337b38555cd1f46477",
+  "merge_commit_sha": "d60fa860ac4b838cafbe11f2adea11c105fb1d04",
+  "merged_at": "2026-12-22T12:32:18Z",
+  "merged_by": "kmmbvnr",
+  "signatures": [],
+  "unsigned": [],
+  "exempt": [
+    "kmmbvnr"
+  ],
+  "unlinked": [],
+  "coAuthors": []
+}
