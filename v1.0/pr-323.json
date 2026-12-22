@@ -1,0 +1,18 @@
+{
+  "cla_version": "1.0",
+  "pull_request": 323,
+  "url": "https://github.com/viewflow/django-fsm/pull/323",
+  "title": "Support durable Django transitions with FSMField(durable=True)",
+  "base": "master",
+  "head_sha": "768dffa541df277f2ff5cecd4b0c95fd5fd1420b",
+  "merge_commit_sha": "f15ced90fbc6b0eefa62f1de4143d12510e5b919",
+  "merged_at": "2026-12-22T07:18:25Z",
+  "merged_by": "kmmbvnr",
+  "signatures": [],
+  "unsigned": [],
+  "exempt": [
+    "kmmbvnr"
+  ],
+  "unlinked": [],
+  "coAuthors": []
+}
