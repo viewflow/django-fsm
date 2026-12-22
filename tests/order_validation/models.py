@@ -1,3 +1,7 @@
+from __future__ import annotations
+
+from collections.abc import Mapping
+
 from django.db import models
 
 from django_fsm import FSMField
@@ -6,10 +10,11 @@ from .services import run_check
 
 
 class OrderReview(models.Model):
+    checks: models.Manager[Check]
     state = FSMField(default="pending", durable=True)
     required = {"fraud", "inventory", "details"}
 
-    def passing_review(self):
+    def passing_review(self) -> models.QuerySet[Check, Mapping[str, object]]:
         # Each required service has at most one row for this review.
         return (
             self.checks.filter(service__in=self.required, state="passed")
@@ -18,10 +23,10 @@ class OrderReview(models.Model):
             .filter(passed=len(self.required))
         )
 
-    def all_passed(self):
+    def all_passed(self) -> bool:
         return self.passing_review().exists()
 
-    def still_passed(self):
+    def still_passed(self) -> models.Exists:
         return models.Exists(self.passing_review())
 
     @state.transition(
@@ -30,16 +35,18 @@ class OrderReview(models.Model):
         conditions=[all_passed],
         guards=[still_passed],
     )
-    def approve(self):
+    def approve(self) -> None:
         pass
 
 
 class Check(models.Model):
+    state_key: str | None
     state = FSMField(default="pending", durable=True)
-    review = models.ForeignKey(
+    review_id: int
+    review: models.ForeignKey[OrderReview, OrderReview] = models.ForeignKey(
         OrderReview, on_delete=models.CASCADE, related_name="checks"
     )
-    service = models.CharField(max_length=30)
+    service: models.CharField[str, str] = models.CharField(max_length=30)
 
     class Meta:
         unique_together = ("review", "service")
@@ -47,10 +54,10 @@ class Check(models.Model):
     @state.transition(
         source="pending", target="passed", inputs=["service", "review_id"]
     )
-    def validate(self):
+    def validate(self) -> None:
         # The adapter must verify a pass. A missing reply leaves the claim open.
         run_check(self.service, self.validate.key, order=self.review_id)
 
     @state.transition(source="pending", target="failed")
-    def reject(self):
+    def reject(self) -> None:
         pass

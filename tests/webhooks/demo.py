@@ -1,20 +1,28 @@
 """python -m tests.webhooks.demo"""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from django.db import transaction
-from tests.example_support import crash_worker, run
+from django_fsm import RecoveryConflict
+from tests.example_support import Receiver, crash_worker, run
 
 from .services import verify_delivery
 
+if TYPE_CHECKING:
+    from .models import OrderPaid
+
 
 @transaction.atomic
-def enqueue(event):
+def enqueue(event: str) -> None:
     from .models import OrderPaid
 
     for name in ("warehouse", "billing", "crm"):
         OrderPaid.objects.get_or_create(event=event, destination=name)
 
 
-def deliver():
+def deliver() -> None:
     from .models import OrderPaid
 
     for row in OrderPaid.objects.filter(OrderPaid.state.ready("pending")).order_by(
@@ -23,17 +31,19 @@ def deliver():
         row.send()
 
 
-def worker(remote):
+def worker(remote: Receiver) -> None:
     remote.crash = "billing"  # Stop after billing accepts the event.
     deliver()
 
 
-def confirm(row):
+def confirm(row: OrderPaid) -> None:
+    if row.state_key is None:
+        raise RecoveryConflict("No interrupted delivery to confirm")
     verify_delivery(row.destination, row.state_key, event=row.event)
     row.send.reconcile(row.state_key)
 
 
-def demo(remote):
+def demo(remote: Receiver) -> None:
     from .models import OrderPaid
 
     enqueue("order-42-paid")

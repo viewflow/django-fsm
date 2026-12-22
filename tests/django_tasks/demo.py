@@ -1,15 +1,16 @@
 """python -m tests.django_tasks.demo"""
 
+from tests.example_support import Receiver
 from tests.worker_support import run, run_worker
 
 
-def worker(crash_after=""):
+def worker(crash_after: str = "") -> None:
     run_worker(
         "django", "db_worker", "--batch", "--no-startup-delay", crash_after=crash_after
     )
 
 
-def demo(remote):
+def demo(remote: Receiver) -> None:
     from .models import Payment
     from .tasks import charge_payment, scan_pending
 

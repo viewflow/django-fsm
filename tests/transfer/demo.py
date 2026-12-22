@@ -1,11 +1,19 @@
 """python -m tests.transfer.demo"""
 
-from tests.example_support import Declined, run
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from django_fsm import RecoveryConflict
+from tests.example_support import Declined, Receiver, run
 
 from .services import verify_credit
 
+if TYPE_CHECKING:
+    from .models import Transfer
 
-def send(amount):
+
+def send(amount: int) -> Transfer:
     from .models import Transfer
 
     transfer = Transfer.objects.create(amount=amount)
@@ -20,13 +28,15 @@ def send(amount):
     return transfer
 
 
-def confirm_credit(transfer):
+def confirm_credit(transfer: Transfer) -> None:
     key = transfer.state_key
+    if key is None:
+        raise RecoveryConflict("No interrupted credit to confirm")
     verify_credit(key, amount=transfer.amount, debit=transfer.debit_id)
     transfer.credit.reconcile(key)
 
 
-def demo(remote):
+def demo(remote: Receiver) -> None:
     remote.timeout = "credit"
     pending = send(100)
     pending.refresh_from_db()

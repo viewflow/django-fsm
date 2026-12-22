@@ -1,9 +1,11 @@
 """python -m tests.celery_worker.demo"""
 
+from tests.example_support import Receiver
 from tests.worker_support import run, run_worker
 
 
-def worker(count, *, crash_before="", crash_after=""):
+def worker(count: int, *, crash_before: str = "", crash_after: str = "") -> None:
+    assert __package__
     run_worker(
         __package__ + ".worker",
         str(count),
@@ -12,7 +14,7 @@ def worker(count, *, crash_before="", crash_after=""):
     )
 
 
-def demo(remote):
+def demo(remote: Receiver) -> None:
     from .models import Order
     from .tasks import charge, rescan, ship
 

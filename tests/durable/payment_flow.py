@@ -5,6 +5,7 @@ This example can retry because both receivers deduplicate concurrent requests
 and return the original result. For an unknown outcome see payment_recovery.py.
 """
 
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import asdict
 import json
@@ -16,23 +17,31 @@ import sys
 import tempfile
 
 from django_fsm import StateData
-from tests.durable.durable_payment import PaymentStatus, Payment as StoredPayment
+from tests.durable.durable_payment import (
+    PaymentStatus,
+    Payment as StoredPayment,
+    Provider,
+)
+
+Delivery = Callable[[str, str], None]
 
 
 class Payment(StoredPayment):
     @StoredPayment.state.transition(
         source=PaymentStatus.PAID, target=PaymentStatus.NOTIFIED
     )
-    def notify(self, deliver):
+    def notify(self, deliver: Delivery) -> None:
+        if self.receipt is None:
+            raise ValueError("Cannot notify without a receipt")
         deliver(self.notify.key, self.receipt)
 
 
-def load(db):
+def load(db: sqlite3.Connection) -> Payment:
     row = db.execute("SELECT id, record, amount, receipt FROM payments").fetchone()
     return Payment(db, *row)
 
 
-def worker(payment, provider, notify):
+def worker(payment: Payment, provider: Provider, notify: Delivery) -> None:
     """Run fresh work only. A claimed row may still have a live owner."""
     if payment.record.key:
         return
@@ -42,13 +51,13 @@ def worker(payment, provider, notify):
         payment.notify(notify)
 
 
-def attempt(directory, phase):
+def attempt(directory: Path, phase: str) -> None:
     with (
         closing(sqlite3.connect(directory / "app")) as db,
         closing(sqlite3.connect(directory / "remote")) as remote,
     ):
 
-        def effect(name, value, key):
+        def effect(name: str, value: int | str, key: str) -> None:
             with remote:
                 remote.execute("INSERT INTO calls VALUES (?, ?, ?)", (name, value, key))
                 remote.execute(
@@ -60,13 +69,13 @@ def attempt(directory, phase):
                 if original != (name, value):
                     raise ValueError("Effect key reused with different inputs")
 
-        def provider(idempotency_key, amount):
+        def provider(idempotency_key: str, amount: int) -> str:
             effect("charge", amount, idempotency_key)
             if phase == "before":
                 os._exit(17)
             return "receipt-1"
 
-        def notify(idempotency_key, receipt):
+        def notify(idempotency_key: str, receipt: str) -> None:
             effect("notify", receipt, idempotency_key)
 
         payment = load(db)
@@ -74,7 +83,9 @@ def attempt(directory, phase):
             # Run this in a separate process. The hook exits only after SQLite
             # commits the receipt and before the next effect is attempted.
             @Payment.state.setter()
-            def stop_after_receipt(obj, previous, current, transition):
+            def stop_after_receipt(
+                obj: Payment, previous: StateData, current: StateData, transition: str
+            ) -> None:
                 obj.save(previous, current, transition)
                 if current.key is None and current.value == PaymentStatus.PAID:
                     os._exit(17)
@@ -89,7 +100,7 @@ def attempt(directory, phase):
         worker(payment, provider, notify)
 
 
-def demo(directory, phase):
+def demo(directory: Path, phase: str) -> None:
     with (
         closing(sqlite3.connect(directory / "app")) as db,
         closing(sqlite3.connect(directory / "remote")) as remote,

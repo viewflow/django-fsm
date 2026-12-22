@@ -10,6 +10,7 @@ This records an existing fact even if permission to initiate a new charge has
 expired. The application is responsible for authorizing that action.
 """
 
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import asdict
 import json
@@ -21,10 +22,23 @@ import sys
 import tempfile
 
 from django_fsm import RecoveryConflict, StateData
-from tests.durable.durable_payment import PaymentStatus, Payment, usable_receipt
+from tests.durable.durable_payment import (
+    PaymentStatus,
+    Payment,
+    Provider,
+    usable_receipt,
+)
+
+Confirmation = tuple[int, str, str | None]
 
 
-def recover(payment, provider, *, dedup_valid, lookup):
+def recover(
+    payment: Payment,
+    provider: Provider,
+    *,
+    dedup_valid: bool,
+    lookup: Callable[[str], Confirmation | None],
+) -> str | None:
     """Called on a freshly loaded interrupted payment, never on a stale object."""
     record = payment.record
     record.validate()
@@ -50,7 +64,8 @@ def recover(payment, provider, *, dedup_valid, lookup):
     if amount != payment.amount:
         raise ValueError("Provider amount differs from the payment")
     if status == "declined":
-        return payment.charge.reconcile(key, via=payment.fail)
+        payment.charge.reconcile(key, via=payment.fail)
+        return None
     if status != "paid" or not usable_receipt(receipt):
         return None
     payment.receipt = receipt
@@ -58,25 +73,25 @@ def recover(payment, provider, *, dedup_valid, lookup):
     return receipt
 
 
-def load(db):
+def load(db: sqlite3.Connection) -> Payment:
     row = db.execute("SELECT id, record, amount, receipt FROM payments").fetchone()
     return Payment(db, *row)
 
 
-def discover(db):
+def discover(db: sqlite3.Connection) -> list[Payment]:
     """An operator can still load a claimed payment directly by ID."""
     rows = db.execute("""SELECT id, record, amount, receipt FROM payments
            WHERE state='pending' AND active_key IS NULL""")
     return [Payment(db, *row) for row in rows]
 
 
-def attempt(directory, mode, phase):
+def attempt(directory: Path, mode: str, phase: str) -> None:
     with (
         closing(sqlite3.connect(directory / "app")) as db,
         closing(sqlite3.connect(directory / "provider")) as remote,
     ):
 
-        def provider(idempotency_key, amount):
+        def provider(idempotency_key: str, amount: int) -> str:
             with remote:
                 status = "declined" if mode == "declined" else "paid"
                 remote.execute(
@@ -99,7 +114,7 @@ def attempt(directory, mode, phase):
             assert status == "paid"
             return "receipt-1"
 
-        def lookup(key):
+        def lookup(key: str) -> Confirmation | None:
             if mode == "unresolved":
                 return None
             return remote.execute(
@@ -119,7 +134,7 @@ def attempt(directory, mode, phase):
                 payment.charge(provider)
 
 
-def demo(directory, mode):
+def demo(directory: Path, mode: str) -> None:
     with (
         closing(sqlite3.connect(directory / "app")) as db,
         closing(sqlite3.connect(directory / "provider")) as remote,

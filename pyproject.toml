@@ -7,10 +7,67 @@ line-length = 88
 target-version = ["py310"]
 
 [tool.mypy]
-files = ["django_fsm/__init__.py", "django_fsm/persistence.py", "django_fsm/base.py", "django_fsm/fields.py", "django_fsm/typing.py", "django_fsm/_transitions.py", "django_fsm/chart.py", "django_fsm/this_object.py", "django_fsm/utils.py", "django_fsm/signals.py", "tests/typing"]
+files = [
+    "django_fsm/__init__.py",
+    "django_fsm/persistence.py",
+    "django_fsm/base.py",
+    "django_fsm/fields.py",
+    "django_fsm/typing.py",
+    "django_fsm/_transitions.py",
+    "django_fsm/chart.py",
+    "django_fsm/this_object.py",
+    "django_fsm/utils.py",
+    "django_fsm/signals.py",
+    "tests/typing",
+    "tests/durable/durable_payment.py",
+    "tests/durable/payment_*.py",
+    "tests/example_support.py",
+    "tests/worker_support.py",
+    "tests/celery_worker",
+    "tests/checkout",
+    "tests/django_tasks",
+    "tests/marketplace",
+    "tests/order_validation",
+    "tests/transfer",
+    "tests/webhooks",
+]
+exclude = ['^tests/[^/]+/test.*\.py$']
 ignore_missing_imports = true
 
+[[tool.mypy.overrides]]
+module = [
+    "tests.*.demo", "tests.*.models", "tests.*.services", "tests.*.tasks",
+    "tests.celery_worker.worker", "tests.checkout.admin",
+    "tests.durable.durable_payment", "tests.durable.payment_flow",
+    "tests.durable.payment_recovery", "tests.example_support", "tests.worker_support",
+]
+disallow_untyped_defs = true
+
 [tool.pyright]
-include = ["django_fsm/__init__.py", "django_fsm/persistence.py", "django_fsm/base.py", "django_fsm/fields.py", "django_fsm/typing.py", "django_fsm/_transitions.py", "django_fsm/chart.py", "django_fsm/this_object.py", "django_fsm/utils.py", "django_fsm/signals.py", "tests/typing"]
+include = [
+    "django_fsm/__init__.py",
+    "django_fsm/persistence.py",
+    "django_fsm/base.py",
+    "django_fsm/fields.py",
+    "django_fsm/typing.py",
+    "django_fsm/_transitions.py",
+    "django_fsm/chart.py",
+    "django_fsm/this_object.py",
+    "django_fsm/utils.py",
+    "django_fsm/signals.py",
+    "tests/typing",
+    "tests/durable/durable_payment.py",
+    "tests/durable/payment_*.py",
+    "tests/example_support.py",
+    "tests/worker_support.py",
+    "tests/celery_worker",
+    "tests/checkout",
+    "tests/django_tasks",
+    "tests/marketplace",
+    "tests/order_validation",
+    "tests/transfer",
+    "tests/webhooks",
+]
+exclude = ["tests/*/test*.py"]
 typeCheckingMode = "basic"
 pythonVersion = "3.10"

@@ -114,18 +114,20 @@ Building and Checking Packages
 Type Checking
 -------------
 
-The package includes ``py.typed``. Both mypy and Pyright check the core and
-the examples in ``tests/typing``. Each example uses ``assert_type`` to catch
-lost types and treats unused ignores as errors so an invalid call cannot
-silently start passing.
+The package includes ``py.typed``. Both mypy and Pyright check the core,
+the runnable Python and Django examples, and the calls in ``tests/typing``.
+The checks in ``tests/typing`` use ``assert_type`` to catch lost types and treat
+unused ignores as errors so an invalid call cannot silently start passing.
 
 Run the full typing suite on Python 3.11 or newer. The optional Django
 mypy plugin needs ``django-stubs>=6.1.3`` to preserve the decorator type
 on a custom field. On Python 3.10, run the checks without the plugin.
+With Django 5.2, Pyright uses stubs for the Django 6.0 Tasks example and
+warns that it cannot find the source for ``django.tasks``.
 
 .. code-block:: console
 
-    python -m pip install -e '.[test,typing]'
+    python -m pip install -e '.[test,typing]' 'celery>=5.5,<6'
     python -m mypy
     pyright
-    PYTHONPATH=.:tests python -m mypy --config-file tests/typing/mypy-plugin.ini tests/typing/usage.py
+    PYTHONPATH=.:tests python -m mypy --config-file tests/typing/mypy-plugin.ini tests/typing
