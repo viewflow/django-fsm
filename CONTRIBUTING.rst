@@ -119,9 +119,10 @@ the runnable Python and Django examples, and the calls in ``tests/typing``.
 The checks in ``tests/typing`` use ``assert_type`` to catch lost types and treat
 unused ignores as errors so an invalid call cannot silently start passing.
 
-Run the full typing suite on Python 3.11 or newer. The optional Django
-mypy plugin needs ``django-stubs>=6.1.3`` to preserve the decorator type
-on a custom field. On Python 3.10, run the checks without the plugin.
+Use Python 3.11 or newer for the ``typing`` extra. It requires
+``django-stubs>=6.1.3`` to preserve the decorator type on a custom field.
+To target Python 3.10, run ``python -m mypy --python-version 3.10``
+from the same environment. Pyright already targets Python 3.10.
 With Django 5.2, Pyright uses stubs for the Django 6.0 Tasks example and
 warns that it cannot find the source for ``django.tasks``.
 

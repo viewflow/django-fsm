@@ -40,10 +40,19 @@ from .typing import (
 )
 
 if TYPE_CHECKING:
+    from typing_extensions import TypeVar as _TypeVar
+
     from . import transitions
 
-# A literal durable=True selects a decorator with recovery operations.
-_Decorator = TypeVar("_Decorator")
+    # Bare State annotations accept both modes. Subclasses keep typed calls.
+    _Decorator = _TypeVar(
+        "_Decorator",
+        bound=transitions.Decorator,
+        default=transitions.Decorator,
+        covariant=True,
+    )
+else:
+    _Decorator = TypeVar("_Decorator")
 
 #: Bound from the predicates passed to ``State.transition`` so typed
 #: conditions/permissions keep their parameter type at the registration site.

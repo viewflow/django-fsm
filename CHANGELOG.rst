@@ -4,6 +4,15 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+- Preserve transition signatures in mypy and Pyright, including the
+  arguments and result of ``retry()`` (#318). For typed recovery calls,
+  pass the field object instead of its name. Replacing a transition with
+  a plain method drops the transition and can now trigger a mypy override
+  error. For plain Python ``State``, use ``@Base.state.super()`` to keep
+  the original transition rules.
+- Require ``django-stubs>=6.1.3`` for the Django mypy plugin. Earlier versions
+  can report ``"str" not callable`` on valid transitions. The ``typing`` extra
+  requires Python 3.11 or newer. Runtime support still starts at Python 3.10.
 - Require object change permission as well as transition permission for
   Django admin actions. Roll back durable form edits that invalidate
   transition conditions in admin and Viewflow.

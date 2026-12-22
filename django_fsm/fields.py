@@ -67,21 +67,24 @@ from .this_object import ThisObject, this
 from .typing import Condition, Permission
 from .signals import post_transition, pre_transition
 
-_Decorator = TypeVar("_Decorator")
-
 if TYPE_CHECKING:
     from django.db.models import Model as _ModelBase
     from typing_extensions import TypeVar as _TypeVar
 
     from . import transitions
 
-    # A string field name does not carry the field's durable flag.
-    _FieldMode = _TypeVar("_FieldMode", default=transitions.FieldDecorator)
+    # Bare subclasses and string field names expose the ordinary transition API.
+    _Decorator = _TypeVar(
+        "_Decorator",
+        bound=transitions.FieldDecorator,
+        default=transitions.FieldDecorator,
+        covariant=True,
+    )
 
     class _FieldBase(models.Field, Generic[_Decorator]): ...
 
 else:
-    _FieldMode = TypeVar("_FieldMode")
+    _Decorator = TypeVar("_Decorator")
     _ModelBase = object
 
     # Django copies a field by assigning __class__ on an empty object.
@@ -399,7 +402,7 @@ def _has_django_permission(permission, instance, user):
 
 
 def _field_transition(
-    field: FSMFieldMixin[_FieldMode] | str,
+    field: FSMFieldMixin[_Decorator] | str,
     source,
     target,
     label,
@@ -410,7 +413,7 @@ def _field_transition(
     inputs,
     results,
     guards,
-) -> _FieldMode:
+) -> _Decorator:
     if target is None:
         raise ValueError(
             "target=None is ambiguous with 'no target'. Omit the target"
@@ -450,7 +453,7 @@ def _field_transition(
             )
         return descriptor
 
-    return cast("_FieldMode", decorate)
+    return cast("_Decorator", decorate)
 
 
 def get_all_FIELD_transitions(instance, field):
@@ -1307,7 +1310,7 @@ GET_STATE = State.GET_STATE
 
 
 def transition(
-    field: FSMFieldMixin[_FieldMode] | str,
+    field: FSMFieldMixin[_Decorator] | str,
     source: StateValue = "*",
     target: Optional[StateValue] = DEFAULT,
     on_error: Optional[StateValue] = None,
@@ -1319,7 +1322,7 @@ def transition(
     inputs: _FieldNames = (),
     results: _FieldNames = (),
     guards: Optional[List[_Guard]] = None,
-) -> _FieldMode:
+) -> _Decorator:
     """django-fsm-compatible decorator: ``@transition(field=state, source=..., target=...)``.
 
     Supports field objects or names, wildcard sources and Django permission

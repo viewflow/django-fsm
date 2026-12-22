@@ -367,10 +367,34 @@ transition. With ``durable=True``, ``retry()`` takes the original arguments
 after a positional string key. A transition passed to ``reconcile(via=...)``
 must be callable without arguments.
 
+If you use the Django mypy plugin, install ``django-stubs>=6.1.3``.
+Older plugins can report ``"str" not callable`` on valid transitions.
+The ``django-fsm[typing]`` extra requires Python 3.11 or newer. You can
+still run django-fsm on Python 3.10 and check the code in a separate
+environment with ``mypy --python-version 3.10``.
+
 For Django recovery methods, use ``@state.transition(...)`` or
-``@transition(field=state, ...)`` in the model body. A string field name
-such as ``field="state"`` preserves the call signature but gives the type
-checker no information about whether the field is durable.
+``@transition(field=state, ...)`` in the model body. With ``field="state"``,
+both checkers preserve the call signature but reject ``key``, ``retry()``
+and ``reconcile()``, even if the named field is durable. Pass the field
+object so the checker can see ``durable=True``.
+
+Subclasses of ``State`` and ``FSMField`` inherit the ordinary transition
+API for type checking. If your subclass always uses durable transitions,
+declare that in its base class and still pass ``durable=True`` at runtime.
+
+.. code-block:: python
+
+    from django_fsm import FSMField
+    from django_fsm.transitions import DurableFieldDecorator
+
+    class PaymentField(FSMField[DurableFieldDecorator]):
+        pass
+
+    state = PaymentField(default="pending", durable=True)
+
+For plain Python, use ``State[DurableDecorator]`` with ``DurableDecorator``
+from ``django_fsm.transitions``.
 
 Django admin, Viewflow and REST
 -------------------------------

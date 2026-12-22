@@ -22,7 +22,7 @@ from .base import (
     TransitionMethod,
 )
 
-_Decorator = TypeVar("_Decorator")
+_Decorator = TypeVar("_Decorator", bound="Decorator")
 _B = TypeVar("_B", covariant=True)
 _S = TypeVar("_S")
 _P = ParamSpec("_P")
