@@ -27,12 +27,13 @@ class Store:
         self.row = StateData("pending")
         self.lock = Lock()
         self.writes = []
+        self.closed_by = {}
         self.calls = []
         self.pending = {}
         self.results = {}
         self.effects = []
 
-    def commit(self, previous, current):
+    def commit(self, previous, current, transition):
         with self.lock:
             row = self.row
             if (row.version, row.value, row.key) != (
@@ -43,6 +44,8 @@ class Store:
                 raise Conflict
             self.row = current
             self.writes.append(current)
+            if previous.key and current.key is None:
+                self.closed_by[previous.key] = transition
 
     def send(self, claim, key):
         assert key and key == claim.key
@@ -85,7 +88,7 @@ class Worker:
     @state.setter()
     def save(self, previous, current, transition):
         self.pause("claim" if current.key else "finish")
-        self.store.commit(previous, current)
+        self.store.commit(previous, current, transition)
         self.record = current
 
     def provider(self, key):
@@ -205,6 +208,7 @@ class Race:
             worker.step("finish" if action == "reconcile" else "claim")
         else:
             worker = self.workers[i]
+            declined = self.method == "charge" and self.outcome == "failed"
             if action == "crash":
                 self.crashes += 1
                 worker.step(Crash, "crash")
@@ -224,10 +228,11 @@ class Race:
                 worker.step("waiting")
                 assert store.calls[calls:] == [worker.record]
             elif action == "waiting":
-                declined = self.method == "charge" and self.outcome == "failed"
                 worker.step(Declined if declined else "finish")
             elif action == "finish":
                 worker.step("done")
+                expected_method = "fail" if declined else self.method
+                assert store.closed_by[row.key] == expected_method
                 row = StateData(self.outcome, row.version + 1)
             else:
                 raise AssertionError(action)
