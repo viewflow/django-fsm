@@ -24,6 +24,7 @@ from typing import (
     List,
     Literal,
     Optional,
+    Self,
     TypeVar,
     cast,
     overload,
@@ -73,18 +74,25 @@ if TYPE_CHECKING:
 
     from . import transitions
 
-    # Bare subclasses and string field names expose the ordinary transition API.
+    # Only a durable field or a field resolved later by name can have a commit hook.
     _Decorator = _TypeVar(
         "_Decorator",
-        bound=transitions.FieldDecorator,
-        default=transitions.FieldDecorator,
+        bound=transitions.Decorator,
+        default=transitions.Decorator,
         covariant=True,
+    )
+
+    _FieldMode = _TypeVar(
+        "_FieldMode",
+        bound=transitions.Decorator,
+        default=transitions.NamedFieldDecorator,
     )
 
     class _FieldBase(models.Field, Generic[_Decorator]): ...
 
 else:
     _Decorator = TypeVar("_Decorator")
+    _FieldMode = TypeVar("_FieldMode")
     _ModelBase = object
 
     # Django copies a field by assigning __class__ on an empty object.
@@ -402,7 +410,7 @@ def _has_django_permission(permission, instance, user):
 
 
 def _field_transition(
-    field: FSMFieldMixin[_Decorator] | str,
+    field: FSMFieldMixin[_FieldMode] | str,
     source,
     target,
     label,
@@ -413,7 +421,7 @@ def _field_transition(
     inputs,
     results,
     guards,
-) -> _Decorator:
+) -> _FieldMode:
     if target is None:
         raise ValueError(
             "target=None is ambiguous with 'no target'. Omit the target"
@@ -453,7 +461,7 @@ def _field_transition(
             )
         return descriptor
 
-    return cast("_Decorator", decorate)
+    return cast("_FieldMode", decorate)
 
 
 def get_all_FIELD_transitions(instance, field):
@@ -570,7 +578,7 @@ class FSMFieldMixin(_FieldBase[_Decorator]):
                 cls, f"{prefix}_{name}_transitions", partialmethod(helper, field=self)
             )
 
-    def ready(self, value):
+    def ready(self, value: StateValue) -> models.Q:
         """Match the given state with no active operation key.
 
         A worker can claim a row after a read. For a state-dependent edit,
@@ -625,6 +633,11 @@ class FSMFieldMixin(_FieldBase[_Decorator]):
             for item in method.get_transitions():
                 yield _FSMTransitionInfo(item)
 
+    # Class access returns this field directly, unlike Django's field descriptor.
+    @overload  # type: ignore[override]
+    def __get__(self, instance: None, owner: type | None = None) -> Self: ...
+    @overload
+    def __get__(self, instance: object, owner: type | None = None) -> Any: ...
     def __get__(self, instance: Optional[object], owner: Optional[type] = None) -> Any:
         if instance is None:
             return self
@@ -677,8 +690,8 @@ class FSMFieldMixin(_FieldBase[_Decorator]):
         source: StateValue,
         target: Optional[StateValue] = DEFAULT,
         label: Optional[str] = None,
-        conditions: Optional[List[Condition]] = None,
-        permission: Optional[Permission | str] = DEFAULT,
+        conditions: Optional[List[Condition[Any]]] = None,
+        permission: Optional[Permission[Any] | str] = DEFAULT,
         custom: Optional[Any] = None,
         on_error: Optional[StateValue] = None,
         *,
@@ -714,7 +727,7 @@ class FSMField(FSMFieldMixin[_Decorator], models.CharField):
 
     @overload
     def __init__(
-        self: FSMField[transitions.FieldDecorator],
+        self: FSMField[transitions.Decorator],
         *args: Any,
         durable: bool = False,
         **kwargs: Any,
@@ -725,11 +738,12 @@ class FSMField(FSMFieldMixin[_Decorator], models.CharField):
         super().__init__(*args, durable=durable, **kwargs)
 
 
-class FSMIntegerField(FSMFieldMixin["transitions.FieldDecorator"], models.IntegerField):
+class FSMIntegerField(FSMFieldMixin["transitions.Decorator"], models.IntegerField):
     """An integer state column with the same transition API as FSMField."""
 
 
-class FSMKeyField(FSMFieldMixin["transitions.FieldDecorator"], models.ForeignKey):
+# contribute_to_class replaces Django's relation descriptor with the FSM field.
+class FSMKeyField(FSMFieldMixin["transitions.Decorator"], models.ForeignKey):  # type: ignore[misc]
     """A foreign key whose model attribute exposes the state key, not an object."""
 
     def contribute_to_class(self, cls, name, private_only=False, **kwargs):
@@ -1310,19 +1324,19 @@ GET_STATE = State.GET_STATE
 
 
 def transition(
-    field: FSMFieldMixin[_Decorator] | str,
+    field: FSMFieldMixin[_FieldMode] | str,
     source: StateValue = "*",
     target: Optional[StateValue] = DEFAULT,
     on_error: Optional[StateValue] = None,
-    conditions: Optional[List[Condition]] = None,
-    permission: Optional[Permission | str] = None,
+    conditions: Optional[List[Condition[Any]]] = None,
+    permission: Optional[Permission[Any] | str] = None,
     custom: Optional[Any] = None,
     *,
     label: Optional[str] = None,
     inputs: _FieldNames = (),
     results: _FieldNames = (),
     guards: Optional[List[_Guard]] = None,
-) -> _Decorator:
+) -> _FieldMode:
     """django-fsm-compatible decorator: ``@transition(field=state, source=..., target=...)``.
 
     Supports field objects or names, wildcard sources and Django permission

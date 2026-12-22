@@ -126,7 +126,7 @@ warns that it cannot find the source for ``django.tasks``.
 
 .. code-block:: console
 
-    python -m pip install -e '.[test,typing]' 'celery>=5.5,<6'
+    python -m pip install -e '.[test,typing]'
     python -m mypy
     pyright
     PYTHONPATH=.:tests python -m mypy --config-file tests/typing/mypy-plugin.ini tests/typing

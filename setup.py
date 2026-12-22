@@ -41,6 +41,7 @@ setuptools.setup(
         "graphviz": ["graphviz>=0.20"],
         "rest": ["Django>=5.2", "djangorestframework>=3.11", "drf-spectacular>=0.26.2"],
         "test": [
+            "celery>=5.5,<6",
             "Django>=5.2",
             "django-guardian>=2.4",
             "graphviz>=0.20",

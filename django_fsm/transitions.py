@@ -27,7 +27,7 @@ _B = TypeVar("_B", covariant=True)
 _S = TypeVar("_S")
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
-_F = TypeVar("_F", bound=Callable[..., Any])
+_CommitHook = TypeVar("_CommitHook", bound=Callable[[Any], object])
 
 
 class _Bound(TransitionBoundMethod, Generic[_P, _R]):
@@ -72,7 +72,7 @@ class _Descriptor(Generic[_B]):
 
 class _FieldDescriptor(_Descriptor[_B]):
     @abstractmethod
-    def commit(self, func: _F, /) -> _F: ...
+    def commit(self, func: _CommitHook, /) -> _CommitHook: ...
 
 
 # Stacking adds a rule to the same descriptor. Only the innermost decorator
@@ -98,7 +98,7 @@ class DurableDecorator(Protocol):
     ) -> _Descriptor[_Durable[_P, _R]]: ...
 
 
-class FieldDecorator(Protocol):
+class NamedFieldDecorator(Protocol):
     @overload
     def __call__(self, func: _Stack, /) -> _Stack: ...
     @overload

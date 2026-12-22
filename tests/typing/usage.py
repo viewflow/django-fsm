@@ -61,7 +61,8 @@ class StoredStage(models.Model):
 class Job(FSMModelMixin, ConcurrentTransitionMixin, models.Model):
     status = FSMField(default="new", protected=True)
     phase = FSMIntegerField(default=0)
-    key = FSMKeyField(StoredStage, null=True, on_delete=models.PROTECT)
+    # The Django plugin cannot resolve foreign keys on an unregistered model.
+    key: FSMKeyField = FSMKeyField(StoredStage, null=True, on_delete=models.PROTECT)
 
     @transition(
         field=status, source="new", target="running", permission="app.start_job"
@@ -91,6 +92,8 @@ def use(review: Review, job: Job, user: Any) -> None:
         review.publish()
     chart(Review.state)
     chart(Job.status)
+    assert_type(Job.phase, FSMIntegerField)
+    assert_type(Job.key, FSMKeyField)
     if can_proceed(job.start) and has_transition_perm(job.start, user):
         job.start(1)
     for item in job.get_available_status_transitions():

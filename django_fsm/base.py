@@ -13,6 +13,7 @@ import inspect
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     Generic,
     Iterable,
@@ -57,6 +58,7 @@ else:
 #: Bound from the predicates passed to ``State.transition`` so typed
 #: conditions/permissions keep their parameter type at the registration site.
 T = TypeVar("T")
+_Hook = TypeVar("_Hook", bound=Callable[..., Any])
 
 
 async def _await_if_needed(value: Any) -> Any:
@@ -180,9 +182,9 @@ class Transition:
         source: StateValue = DEFAULT,
         target: Optional[StateValue] = DEFAULT,
         label: Optional[str] = None,
-        conditions: Optional[List[Condition]] = None,
-        permission: Optional[Permission] = DEFAULT,
-        custom: Optional[Dict] = None,
+        conditions: Optional[List[Condition[Any]]] = None,
+        permission: Optional[Permission[Any]] = DEFAULT,
+        custom: Optional[Dict[Any, Any]] = None,
         *,
         method: Optional[TransitionFunction] = None,
         on_error: Optional[StateValue] = None,
@@ -839,9 +841,9 @@ class State(Generic[_Decorator]):
         self._owners: Dict[int, Optional[asyncio.Task]] = {}
         self._persistence = Persistence(self) if durable else None
         self._default = default
-        self._setter = None
-        self._getter = None
-        self._on_success = None
+        self._setter: Callable[..., Any] | None = None
+        self._getter: Callable[..., Any] | None = None
+        self._on_success: Callable[..., Any] | None = None
         self._name: Optional[str] = None
 
     def __set_name__(self, owner: Type[object], name: str) -> None:
@@ -948,7 +950,7 @@ class State(Generic[_Decorator]):
         label: Optional[str] = None,
         conditions: Optional[List[Condition[T]]] = None,
         permission: Optional[Permission[T]] = DEFAULT,
-        custom: Optional[Dict] = None,
+        custom: Optional[Dict[Any, Any]] = None,
     ) -> _Decorator:
         """Decorator to mark a method as a state transition."""
         if target is None:
@@ -998,26 +1000,26 @@ class State(Generic[_Decorator]):
 
         return cast("_Decorator", _wrapper)
 
-    def setter(self) -> Any:
+    def setter(self) -> Callable[[_Hook], _Hook]:
         """Register a scalar setter or a durable (previous, current, transition) setter."""
 
-        def _wrapper(func: Any) -> Any:
+        def _wrapper(func: _Hook) -> _Hook:
             self._check_sync(func, "setter")
             self._setter = func
             return func
 
         return _wrapper
 
-    def getter(self) -> Any:
-        def _wrapper(func: Any) -> Any:
+    def getter(self) -> Callable[[_Hook], _Hook]:
+        def _wrapper(func: _Hook) -> _Hook:
             self._check_sync(func, "getter")
             self._getter = func
             return func
 
         return _wrapper
 
-    def on_success(self) -> Any:
-        def _wrapper(func: Any) -> Any:
+    def on_success(self) -> Callable[[_Hook], _Hook]:
+        def _wrapper(func: _Hook) -> _Hook:
             # The hook runs after the commit. Reject it before any operation.
             self._check_sync(func, "success hook")
             self._on_success = func

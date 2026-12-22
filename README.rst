@@ -367,7 +367,9 @@ Type checking transitions
 mypy and Pyright preserve the parameters and return type of an annotated
 transition. With ``durable=True``, ``retry()`` takes the original arguments
 after a positional string key. A transition passed to ``reconcile(via=...)``
-must be callable without arguments.
+must be callable without arguments. Pyright 1.1.414 can miss a required
+argument if it has already checked a recovery method with the same
+signature except for a default value.
 
 If you use the Django mypy plugin, install ``django-stubs>=6.1.3``.
 Older plugins can report ``"str" not callable`` on valid transitions.
@@ -376,7 +378,13 @@ For Django recovery methods, use ``@state.transition(...)`` or
 ``@transition(field=state, ...)`` in the model body. With ``field="state"``,
 both checkers preserve the call signature but reject ``key``, ``retry()``
 and ``reconcile()``, even if the named field is durable. Pass the field
-object so the checker can see ``durable=True``.
+object so the checker can see ``durable=True``. In a subclass you can
+also use ``@BasePayment.state.transition(...)``.
+
+An ``@charge.commit`` hook receives just the model instance.
+Both checkers reject extra required arguments and hooks on ordinary
+fields. With a field name, they allow the hook because Django resolves
+the field when it binds the transition.
 
 Subclasses of ``State`` and ``FSMField`` inherit the ordinary transition
 API for type checking. If your subclass always uses durable transitions,

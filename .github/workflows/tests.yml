@@ -98,7 +98,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install -e '.[test,typing]' 'Django==6.1b1' 'celery>=5.5,<6'
+      - run: python -m pip install -e '.[test,typing]' 'Django==6.1b1'
       - run: python -m mypy
       - run: pyright
       - run: PYTHONPATH=.:tests python -m mypy --config-file tests/typing/mypy-plugin.ini tests/typing
