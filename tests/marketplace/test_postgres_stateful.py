@@ -239,6 +239,7 @@ class GeneratedPayoutTests(TransactionTestCase):
                     self.assertFalse(worker.is_alive())
                 # Each example commits its own rows in this TransactionTestCase.
                 order.payouts.all().delete()
+                order.events.all().delete()
                 order.delete()
 
         with TemporaryDirectory() as directory:

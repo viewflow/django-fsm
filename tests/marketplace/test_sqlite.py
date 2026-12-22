@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 from tests.marketplace.demo import configure, Receiver
+from tests.marketplace.inbox import Inbox
 
 
 class Marketplace(unittest.TestCase):
@@ -22,19 +23,23 @@ class Marketplace(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.path = Path(cls.tmp.name)
-        configure(cls.path)
+        configure(cls.path, aliases=("default", "secondary"))
         from tests.marketplace.demo import initialize
 
         initialize(cls.path)
 
     def setUp(self):
-        from tests.marketplace.models import Order, Payout
+        from tests.marketplace.models import Order, OutboxEvent, Payout
 
         self.Order, self.Payout = Order, Payout
+        self.Event = OutboxEvent
+        OutboxEvent.objects.all().delete()
         Payout.objects.all().delete()
         Order.objects.all().delete()
         self.bank = Receiver(self.path)
         self.bank.reset()
+        self.inbox = Inbox(self.path)
+        self.inbox.reset()
         self.shares = {f"acct_{i}": 100 * i for i in range(1, 6)}
         self.order = Order.objects.create(intent="pi_1", shares=self.shares)
 
@@ -46,14 +51,14 @@ class Marketplace(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         return rows[0][0]
 
-    def crash(self):
+    def crash(self, *args):
         result = subprocess.run(
-            [sys.executable, "-m", "tests.marketplace.demo", str(self.path)],
+            [sys.executable, "-m", "tests.marketplace.demo", str(self.path), *args],
             cwd=Path(__file__).resolve().parents[2],
             env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
             timeout=20,
         )
-        self.assertEqual(result.returncode, 17)
+        self.assertEqual(result.returncode, 18 if args else 17)
 
     def empty_reference(self, endpoint):
         """An adapter bug: the effect happens, the reference is empty."""
@@ -566,9 +571,10 @@ class Marketplace(unittest.TestCase):
             )
 
         (rule,) = self.Payout.transfer.get_transitions()
-        with patch.object(rule, "guards", (unsafe,)):
-            with self.assertRaisesRegex(ValueError, "join"):
-                payout.transfer(self.bank)
+        for guard in (unsafe, lambda row: ~unsafe(row)):
+            with patch.object(rule, "guards", (guard,)):
+                with self.assertRaisesRegex(ValueError, "join"):
+                    payout.transfer(self.bank)
         self.assertEqual(self.bank.calls(), 1)
         self.assertIsNone(payout.state_key)
 
@@ -622,3 +628,151 @@ class Marketplace(unittest.TestCase):
             payout.transfer(self.bank)
         self.assertIsNone(payout.state_key)
         self.assertEqual(self.bank.calls(), 1)
+
+    def test_order_and_relay_crashes_preserve_message_and_order(self):
+        from tests.marketplace.models import process_order
+        from tests.marketplace.relay import relay
+
+        self.crash()  # OrderPaid committed. The worker died during payouts.
+        paid = self.Event.objects.get()
+        snapshot = {
+            "event_id": str(paid.event_id),
+            "order_id": self.order.pk,
+            "version": 2,
+            "type": "OrderPaid",
+            "charge_id": "ch_pi_1",
+            "schema_version": 1,
+        }
+        self.assertEqual(paid.message(), snapshot)
+        self.assertEqual(self.inbox.notifications(), [])
+        self.order.refresh_from_db()
+        self.order.payouts.get(seller="acct_3").verify(self.bank)
+        process_order(self.order, self.bank)
+        settled = self.Event.objects.get(kind="OrderSettled")
+        self.assertEqual(settled.version, self.order.state_version)
+        self.assertEqual(settled.version, 4)
+        # The receiver must see the original reference even after a later edit.
+        self.Order.objects.filter(pk=self.order.pk).update(charge_id="changed")
+
+        self.crash("relay")
+        paid.refresh_from_db()
+        self.assertTrue(paid.state_key)
+        relay(self.inbox)
+        self.assertEqual(self.inbox.notifications(), [snapshot])
+        self.assertFalse(self.Event.objects.get(pk=settled.pk).state_key)
+        relay(self.inbox, restart=True)
+        self.assertEqual(self.inbox.notifications(), [snapshot, settled.message()])
+        self.assertEqual(self.Event.objects.filter(state="delivered").count(), 2)
+        attempts = self.inbox.attempts()
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertEqual(attempts[0], (str(paid.event_id), paid.state_key, snapshot))
+
+    def test_decline_requires_a_verified_negative_outcome(self):
+        from django_fsm import RecoveryRequired
+
+        self.bank.decline = self.bank.lose_response = True
+        with self.assertRaises(TimeoutError):
+            self.order.capture(self.bank)
+        self.bank.unknown = True
+        with self.assertRaises(RecoveryRequired):
+            self.order.verify(self.bank)
+        self.assertFalse(self.Event.objects.exists())
+        self.bank.unknown = False
+        self.order.verify(self.bank)
+        failed = self.Event.objects.get()
+        self.assertEqual((self.order.state, self.bank.effects()), ("failed", 0))
+        self.assertEqual(
+            (failed.kind, failed.version, failed.charge_id), ("OrderFailed", 2, "")
+        )
+
+    def test_permanent_rejection_releases_next_event(self):
+        from tests.marketplace.models import process_order
+        from tests.marketplace.relay import relay
+
+        process_order(self.order, self.bank)
+        paid, settled = self.Event.objects.order_by("version")
+        self.inbox.reject.add(str(paid.event_id))
+        relay(self.inbox)
+        paid.refresh_from_db()
+        self.assertEqual((paid.state, paid.state_key), ("rejected", None))
+        self.assertEqual(self.inbox.notifications(), [])
+        relay(self.inbox)
+        self.assertEqual(self.inbox.notifications(), [settled.message()])
+
+    def test_retention_does_not_require_the_previous_event(self):
+        from tests.marketplace.models import process_order
+        from tests.marketplace.relay import relay
+
+        process_order(self.order, self.bank)
+        paid, settled = self.Event.objects.order_by("version")
+        relay(self.inbox)
+        paid.refresh_from_db()
+        self.assertEqual(paid.state, "delivered")
+        paid.delete()
+        relay(self.inbox)
+        self.assertEqual(self.inbox.notifications()[-1], settled.message())
+
+    def test_inbox_rolls_back_receipt_if_effect_fails(self):
+        from django_fsm import RecoveryRequired
+
+        self.order.capture(self.bank)
+        paid = self.Event.objects.get()
+        with closing(sqlite3.connect(self.inbox.path)) as db:
+            db.execute("""CREATE TRIGGER fail BEFORE INSERT ON notifications
+                       BEGIN SELECT RAISE(ABORT, 'failed effect'); END""")
+            try:
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "failed effect"):
+                    paid.deliver(self.inbox)
+            finally:
+                db.execute("DROP TRIGGER fail")
+        with self.assertRaises(RecoveryRequired):
+            paid.verify(self.inbox)
+        self.assertEqual(self.inbox.notifications(), [])
+        paid.deliver.retry(paid.state_key, self.inbox)
+        self.assertEqual(self.inbox.notifications(), [paid.message()])
+
+    def test_message_cannot_be_edited_or_sent_with_an_unsaved_change(self):
+        from django_fsm import ConcurrentTransition, RecoveryConflict
+
+        self.order.capture(self.bank)
+        paid = self.Event.objects.get()
+        message = paid.message()
+        paid.charge_id = "different"
+        with self.assertRaisesRegex(ValueError, "immutable"):
+            paid.save()
+        with self.assertRaisesRegex(ValueError, "immutable"):
+            self.Event.objects.filter(pk=paid.pk).update(charge_id="changed")
+        with self.assertRaises(ConcurrentTransition):
+            paid.deliver(self.inbox)
+        self.assertIsNone(paid.state_key)
+        self.assertFalse(self.inbox.notifications())
+        self.inbox.send("first", message)
+        self.inbox.send("different-key", message)
+        with self.assertRaises(RecoveryConflict):
+            self.inbox.send("another-key", paid.message())
+        self.assertEqual(self.inbox.notifications(), [message])
+
+    def test_order_and_event_use_the_same_write_database(self):
+        from django.test import override_settings
+        from tests.marketplace.relay import relay
+
+        class Router:
+            def db_for_read(self, model, **hints):
+                return "default"
+
+            def db_for_write(self, model, **hints):
+                return "secondary" if hints.get("instance") else "default"
+
+        with override_settings(DATABASE_ROUTERS=[Router()]):
+            other = self.Order.objects.using("secondary").create(
+                intent="other", shares=self.shares
+            )
+            other.capture(self.bank)
+            self.assertFalse(self.Event.objects.exists())
+            event = self.Event.objects.using("secondary").get()
+            self.assertEqual(
+                (event.order_id, event.version), (other.pk, other.state_version)
+            )
+            relay(self.inbox, using="secondary")
+            self.assertEqual(self.inbox.notifications(), [event.message()])
