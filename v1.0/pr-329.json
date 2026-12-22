@@ -1,0 +1,18 @@
+{
+  "cla_version": "1.0",
+  "pull_request": 329,
+  "url": "https://github.com/viewflow/django-fsm/pull/329",
+  "title": "Test durable FSMField recovery after same-key retries with Hypothesis",
+  "base": "master",
+  "head_sha": "740bfde8092ee80450ead7fc5c610effac74e802",
+  "merge_commit_sha": "4a91d79ee3e31411ac0ddf93317c71cd6c2bf581",
+  "merged_at": "2026-12-22T08:52:54Z",
+  "merged_by": "kmmbvnr",
+  "signatures": [],
+  "unsigned": [],
+  "exempt": [
+    "kmmbvnr"
+  ],
+  "unlinked": [],
+  "coAuthors": []
+}
