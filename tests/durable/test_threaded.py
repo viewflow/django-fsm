@@ -208,6 +208,7 @@ class Race:
             worker.step("finish" if action == "reconcile" else "claim")
         else:
             worker = self.workers[i]
+            declined = self.method == "charge" and self.outcome == "failed"
             if action == "crash":
                 self.crashes += 1
                 worker.step(Crash, "crash")
@@ -227,10 +228,11 @@ class Race:
                 worker.step("waiting")
                 assert store.calls[calls:] == [worker.record]
             elif action == "waiting":
-                declined = self.method == "charge" and self.outcome == "failed"
                 worker.step(Declined if declined else "finish")
             elif action == "finish":
                 worker.step("done")
+                expected_method = "fail" if declined else self.method
+                assert store.closed_by[row.key] == expected_method
                 row = StateData(self.outcome, row.version + 1)
             else:
                 raise AssertionError(action)

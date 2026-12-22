@@ -104,6 +104,10 @@ next observation cannot follow it. Two deliberately altered traces check
 that TLC rejects a send without a claim and a payment recorded without a
 charge.
 
+The Python workers omit `via=snooze` and the nested `close()` inside `fail()`,
+so replay skips both paths. [Recovery tests](../durable/test_recovery_targets.py)
+exercise them separately.
+
 Replay checks safety on finite paths. It cannot establish eventual progress
 or cover every thread interleaving. Database isolation and coordination
 across independent state fields remain outside these checks.
