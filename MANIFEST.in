@@ -3,4 +3,5 @@ include CLA.rst
 include pyproject.toml tox.ini requirements.txt
 include django_fsm/py.typed
 recursive-include tests *.py *.json *.ini README.rst
+recursive-include tests/simple_livekit Dockerfile Dockerfile.dockerignore compose.yaml *.html *.css *.js
 recursive-include django_fsm/tests *.py

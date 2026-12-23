@@ -41,6 +41,7 @@ dd {text-align:right; font:14px ui-monospace,monospace; margin:0 0 0 5px; overfl
 .crash {border-top:1px solid var(--line); padding-top:17px}
 .crash div {justify-content:space-between}
 p {margin:6px 0 0; line-height:1.6}
+#notice span {flex:1; min-width:200px}
 #notice {padding:14px 18px; background:#382c20; color:#ffddaa; border-radius:18px; margin-top:18px; justify-content:space-between}
 .activity {margin-top:20px; padding:22px 25px}
 #count {letter-spacing:normal; font-weight:500}

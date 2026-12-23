@@ -26,16 +26,17 @@ Manual smoke test
 -----------------
 
 1. Choose **Enable camera & mic** and grant access. Start recording, wait a
-   few seconds, then stop. Check that **Ready** shows a playable MP4 with
-   audio. **Recordings** opens recent files.
+   few seconds for LiveKit to report an active recorder, then stop. Check
+   that **Ready** shows a playable MP4 with audio. **Recordings** opens
+   recent files.
 2. Choose **New recording**, enable the camera and turn on **Simulate a
    crash**. Start again. Leave the tab open. Look for **Worker stopped**,
    state **New**, version 1, pending **start** and an empty Egress ID.
    The event log can already show the ID from LiveKit.
-3. Choose **Restart worker**. After the verified callback, expect
-   **Recording**, version 2 and the same ID. The log should show exactly
-   one Start. Stop and play the video. It should include the time the
-   worker was down. Check for one file per recording with
+3. Choose **Restart worker**. After verification, expect **Recording**,
+   version 2 and the same ID. The log should show exactly one Start.
+   Stop and play the video. It should include the time the worker was down.
+   Check for one file per recording with
    ``docker compose exec egress ls -lh /out``.
 4. Start another recording. In a second terminal in this directory, replace
    ``EG_ID`` with the displayed ID and call LiveKit directly.
@@ -46,9 +47,13 @@ Manual smoke test
 
    Expect **Ready** with zero Stop calls from Django. Start another recording
    to check that the room is free.
+5. Run ``docker compose down`` during a recording. Run
+   ``docker compose up`` again. If Egress saved part of the recording before
+   shutting down, look for **Partial** and play the clip. A failure without
+   a finalized file shows **Failed**. Both outcomes free the room.
 
-Use ``docker compose down`` to stop the demo. The SQLite database and videos
-stay in named volumes. Adding ``-v`` deletes both, including all recordings.
+The database, videos and Redis history use named volumes. Adding ``-v``
+to ``docker compose down`` deletes all three, including every recording.
 
 How recovery works
 ------------------
@@ -61,23 +66,51 @@ and a file path containing the recording ID and key. The receiver
 and checks the room, publisher and output path against the request.
 It stores events by event ID even while the worker is down.
 
-The worker copies the verified egress ID into the declared result and
-calls ``start.reconcile(key)``. django-fsm checks the local claim and saves
-the result. LiveKit does not need to deduplicate Start. If no proof arrives,
-the operation stays pending, even after a restart. Investigate the remote
-outcome before taking further action.
+The worker reads saved events first. Every five seconds it also checks
+``ListEgress`` for the same room, publisher, output path and, when known,
+Egress ID. This recovers recent results even if Django missed the callback.
+Each LiveKit call has a 30-second deadline.
 
-A matching end event also handles stops outside Django. Playback requires
-a successful end and a nonempty local file. An Egress failure releases the
-room and shows **Failed**. Old events stay with their original recording.
+After a crash, the worker copies the verified ID into the declared result
+and calls ``start.reconcile(key)``. It never resends Start. Stop becomes
+available when LiveKit reports an active recorder. After a lost Stop, the
+worker calls ``stop.retry(key)`` only if a fresh lookup still reports that
+ID as active and at least five seconds have passed since the last attempt.
+An end event also handles an external stop or a late Stop rejected with
+HTTP 412.
+
+Playback requires a matching end result and a nonempty file. A recording
+that reaches the Egress time limit can still be **Ready**. A failed job
+with a finalized file result can be **Partial**. Old events stay with
+their original recording.
+
+Releasing a stuck room
+-----------------------
+
+A rejected Start with invalid credentials or arguments fails immediately.
+A timeout or a missing job leaves the outcome uncertain. To reproduce this,
+stop Egress with ``docker compose stop egress``, start a recording and then
+run ``docker compose start egress`` after the request times out.
+
+If the job is missing or a finished file never appears, **Release room**
+becomes available after a 30-second grace period. Check the Egress log
+with ``docker compose logs egress`` and the files with
+``docker compose exec egress ls -lh /out``. Only confirm once you know the
+recorder has stopped or never started. LiveKit can forget older jobs.
+
+The server checks LiveKit again and refuses to release a running job or
+proceed if the lookup fails. It closes a pending claim with
+``reconcile(key, via=row.fail)``, or calls ``row.fail()`` when there is no
+claim. This marks the local recording **Failed**. It neither stops a
+remote recorder nor deletes files.
 
 Tests without a LiveKit server
 ------------------------------
 
-Run from the repository root in a virtual environment. The fake service
-logs every Start to a file that survives the worker process. The tests use
-real SQLite writes, signed SDK events and a child process that exits
-before the database can save the ID.
+Run from the repository root in a virtual environment. The LiveKit SDK
+sends real requests to a local HTTP server. The tests exercise signed
+webhooks, lost replies, retry timing, byte ranges and a child process that
+exits before SQLite can save the ID.
 
 .. code-block:: console
 

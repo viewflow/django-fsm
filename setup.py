@@ -49,6 +49,7 @@ setuptools.setup(
         ],
         "typing": [
             "Django>=5.2",
+            "livekit-api==1.2.3",
             "mypy>=2.5",
             "pyright>=1.1.414",
             "django-stubs>=6.1.3",

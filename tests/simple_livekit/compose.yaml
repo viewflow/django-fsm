@@ -2,6 +2,8 @@ name: simple-livekit
 services:
   redis:
     image: redis:8-alpine
+    command: redis-server --appendonly yes
+    volumes: [events:/data]
   livekit:
     image: livekit/livekit-server:v1.14.1
     depends_on: [redis]
@@ -22,6 +24,9 @@ services:
   egress:
     image: livekit/egress:v1.15.0
     depends_on: [livekit]
+    # SIGTERM drains indefinitely while a camera is publishing.
+    stop_signal: SIGINT
+    stop_grace_period: 30s
     network_mode: service:livekit
     volumes: [videos:/out]
     environment:
@@ -46,3 +51,4 @@ services:
 volumes:
   database:
   videos:
+  events:
