@@ -1,0 +1,18 @@
+{
+  "cla_version": "1.0",
+  "pull_request": 336,
+  "url": "https://github.com/viewflow/django-fsm/pull/336",
+  "title": "Exercise worker crash recovery in a runnable LiveKit recording studio (#326)",
+  "base": "master",
+  "head_sha": "836b5d40a80e020a0332af448513b6f40e0a7721",
+  "merge_commit_sha": "31007e30a49c33915d7b3c88895dad732e65662f",
+  "merged_at": "2026-12-23T20:00:36Z",
+  "merged_by": "kmmbvnr",
+  "signatures": [],
+  "unsigned": [],
+  "exempt": [
+    "kmmbvnr"
+  ],
+  "unlinked": [],
+  "coAuthors": []
+}
