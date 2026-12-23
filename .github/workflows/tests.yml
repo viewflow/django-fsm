@@ -28,9 +28,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install -e . 'Django==6.0.*' 'celery>=5.5,<6' 'django-tasks-db>=0.13,<0.14'
+      - run: python -m pip install -e . 'Django==6.0.*' 'celery>=5.5,<6' 'django-tasks-db>=0.13,<0.14' 'livekit-api==1.2.3'
       - run: python -m django test tests.celery_worker --settings=tests.celery_worker.settings
       - run: python -m django test tests.django_tasks --settings=tests.django_tasks.settings
+      - run: python -m django test tests.simple_livekit --settings=tests.simple_livekit.settings
   marketplace-postgres:
     runs-on: ubuntu-latest
     services:

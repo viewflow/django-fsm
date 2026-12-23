@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>Recording studio · Simple LiveKit</title>
+  <link rel="stylesheet" href="/static/theme.css">
+  <link rel="stylesheet" href="/static/studio.css">
+  <script type="module" src="/static/material.min.js"></script>
+  <script defer src="/static/livekit-client.umd.js"></script>
+  <script type="module" src="/static/studio.js"></script>
+</head>
+<body>
+<header>
+  <strong><svg viewBox="0 0 34 34" aria-hidden="true"><path d="M3 15v4 M10 8v18 M17 3v28 M24 10v14 M31 15v4"/></svg>Simple LiveKit</strong>
+  <span id="worker" class="badge">Connecting</span>
+  <material-button id="library" icon="video_library" variant="outlined" label="Recordings"></material-button>
+</header>
+<main>
+  <h1>Recording studio</h1>
+  <div class="studio">
+    <section class="panel">
+      <div id="stage">
+        <svg id="waves" viewBox="0 0 720 405" preserveAspectRatio="none" aria-hidden="true"></svg>
+        <video id="preview" autoplay muted playsinline hidden></video>
+        <video id="playback" controls playsinline hidden></video>
+        <span id="mode" class="badge">Preview</span>
+        <material-button id="connect" label="Enable camera &amp; mic" icon="videocam" size="m"></material-button>
+      </div>
+      <div class="controls">
+        <material-icon-button id="mic" variant="tonal" icon="mic_off" aria-label="Toggle microphone" disabled></material-icon-button>
+        <material-icon-button id="camera" variant="tonal" icon="videocam_off" aria-label="Toggle camera" disabled></material-icon-button>
+        <time id="timer">00:00:00</time>
+        <material-button id="record" icon="fiber_manual_record" label="Start recording" disabled></material-button>
+        <material-button id="download" icon="download" variant="tonal" label="Download" hidden></material-button>
+        <material-button id="again" icon="add" label="New recording" hidden></material-button>
+      </div>
+    </section>
+    <aside class="panel">
+      <h2>Session details</h2>
+      <dl>
+        <dt>Room</dt><dd>studio</dd>
+        <dt>State</dt><dd><span class="badge" id="state">New</span></dd>
+        <dt>Version</dt><dd id="version">0</dd>
+        <dt>Pending operation</dt><dd id="pending">—</dd>
+        <dt>Egress ID</dt><dd id="egress">—</dd>
+      </dl>
+      <div class="crash">
+        <div><b>Simulate a crash</b><material-switch id="crash" aria-label="Crash after LiveKit accepts Start"></material-switch></div>
+        <p>Exit the worker once LiveKit accepts Start, before Django saves the ID.</p>
+      </div>
+    </aside>
+  </div>
+  <div id="notice" role="status" hidden><span></span>
+    <material-button id="restart" icon="restart_alt" label="Restart worker" hidden></material-button>
+  </div>
+  <section class="panel activity">
+    <h2>Event log <span id="count">0 Starts · 0 Stops</span></h2>
+    <ol id="log" aria-live="polite"></ol>
+  </section>
+</main>
+<dialog>
+  <h2>Recordings <material-icon-button id="close" variant="standard" icon="close" aria-label="Close"></material-icon-button></h2>
+  <div id="clips"></div>
+</dialog>
+</body>
+</html>

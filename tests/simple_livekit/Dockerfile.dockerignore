@@ -1,0 +1,5 @@
+*
+!django_fsm/
+!tests/__init__.py
+!tests/simple_livekit/
+**/__pycache__/

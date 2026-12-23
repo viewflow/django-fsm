@@ -1,0 +1,66 @@
+@font-face {font-family:Manrope;font-weight:200 800;src:url(manrope-latin-wght-normal.woff2)}
+@font-face {font-family:"Material Symbols Outlined";src:url(material-symbols-outlined.woff2)}
+:root.dark {
+  color-scheme:dark;
+  --md-sys-color-primary:#c6b5ff; --md-sys-color-on-primary:#28175b;
+  --md-sys-color-secondary-container:#32303e; --md-sys-color-on-secondary-container:#eeeaff;
+  --md-sys-color-on-surface:#efedf6; --md-sys-color-outline:#575464;
+  --line:#30303b; --muted:#aca9bc;
+  background:#101015; color:#f5f4fb; font:15px Manrope,sans-serif;
+}
+* {box-sizing:border-box}
+[hidden] {display:none!important}
+body {max-width:1220px; margin:auto; padding:0 4% 36px}
+header, strong, .controls, h2, .crash div, #notice, #clips a {display:flex; align-items:center; gap:12px}
+header {height:84px; border-bottom:1px solid var(--line)}
+strong {font-size:20px; letter-spacing:-.7px; margin-right:auto}
+strong svg {width:32px; stroke:var(--md-sys-color-primary); stroke-width:4; stroke-linecap:round}
+h1 {font-size:clamp(27px,3.2vw,42px); letter-spacing:-.05em; margin:34px 0 24px}
+h2 {margin:0; font-size:19px; letter-spacing:-.5px; justify-content:space-between}
+.studio {display:grid; grid-template-columns:minmax(0,2.15fr) minmax(316px,1fr); gap:20px}
+.panel, dialog {background:#1c1c24; border:1px solid var(--line); border-radius:24px; overflow:hidden}
+#stage {display:grid; position:relative; place-items:center; aspect-ratio:16/9; background:radial-gradient(ellipse at 55% 100%,#433382,transparent 65%),linear-gradient(135deg,#252043,#11111d)}
+#waves, video {position:absolute; inset:0; width:100%; height:100%}
+video {background:#09090c; object-fit:contain}
+#preview {transform:scaleX(-1)}
+#mode {position:absolute; top:18px; left:18px; background:#111119bf}
+#connect {position:relative; box-shadow:0 8px 30px #11082a88; border-radius:40px}
+.controls {padding:18px 20px; justify-content:center}
+time {font:15px ui-monospace,monospace; letter-spacing:.04em; margin-right:auto}
+#record[disabled] {--md-sys-color-on-primary:#c2bbce}
+#record {--md-sys-color-primary:#ff667e; --md-sys-color-on-primary:#320614}
+.badge {display:inline-flex; align-items:center; gap:8px; background:#363346; color:#ddd4ff; padding:6px 12px; border-radius:32px; font:bold 13px Manrope}
+.badge:before {content:""; background:currentColor; width:7px; height:7px; border-radius:50%}
+.badge.ok {color:#81e7bd; background:#18342e}
+.badge.warn {color:#ffba80; background:#402921}
+#mode.live {color:#ff8397}
+aside {padding:25px; display:flex; flex-direction:column}
+dl {display:grid; grid-template-columns:auto 1fr; align-items:center; margin:18px 0 22px; flex:1; row-gap:14px}
+dt, p, #count, li time {color:var(--muted); font-size:14px}
+dd {text-align:right; font:14px ui-monospace,monospace; margin:0 0 0 5px; overflow-wrap:anywhere}
+.crash {border-top:1px solid var(--line); padding-top:17px}
+.crash div {justify-content:space-between}
+p {margin:6px 0 0; line-height:1.6}
+#notice {padding:14px 18px; background:#382c20; color:#ffddaa; border-radius:18px; margin-top:18px; justify-content:space-between}
+.activity {margin-top:20px; padding:22px 25px}
+#count {letter-spacing:normal; font-weight:500}
+ol {padding:0; margin:16px 0 0}
+li {display:flex; gap:16px; align-items:center; border-top:1px solid var(--line); padding:12px 0; overflow-wrap:anywhere}
+li time {margin:0; white-space:nowrap}
+li:last-child {padding-bottom:0}
+li:only-child {color:var(--muted); font-size:14px}
+dialog {width:min(420px,90vw); padding:20px; color:inherit; max-height:75vh; overflow:auto}
+dialog::backdrop {background:#050511bf}
+#clips a {padding:14px 0; color:#d1befd; border-top:1px solid var(--line)}
+@media(max-width:880px) {
+  .studio {grid-template-columns:1fr}
+  header {height:72px; gap:6px} strong {font-size:16px; gap:7px} strong svg {width:23px}
+  dl {row-gap:12px} aside,.activity {padding:18px}
+}
+@media(max-width:560px) {
+  header {flex-wrap:wrap; height:auto; padding:12px 0} #worker {order:3; font-size:12px; padding:4px 10px}
+  h1 {margin:16px 0} .panel {border-radius:18px} .studio {gap:14px}
+  .controls {gap:6px; padding:12px 8px; flex-wrap:wrap}
+  time {font-size:12px; letter-spacing:0} #mode {top:8px; left:8px}
+  #notice,li {flex-wrap:wrap; gap:8px} li {font-size:13px}
+}
