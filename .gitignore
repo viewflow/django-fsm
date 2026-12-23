@@ -5,5 +5,4 @@ django_fsm.egg-info/
 .tox/
 .venv/
 .antigravitycli/
-
-
+.simple-mcp/
