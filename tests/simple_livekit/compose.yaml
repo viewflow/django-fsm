@@ -1,0 +1,54 @@
+name: simple-livekit
+services:
+  redis:
+    image: redis:8-alpine
+    command: redis-server --appendonly yes
+    volumes: [events:/data]
+  livekit:
+    image: livekit/livekit-server:v1.14.1
+    depends_on: [redis]
+    ports:
+      - "127.0.0.1:7880:7880"
+      - "127.0.0.1:7881:7881"
+      - "127.0.0.1:7882:7882/udp"
+    environment:
+      LIVEKIT_CONFIG: |
+        keys:
+          demo: simple-livekit-local-development-key-only
+        redis:
+          address: redis:6379
+        rtc:
+          enable_loopback_candidate: true
+          tcp_port: 7881
+          udp_port: 7882
+  egress:
+    image: livekit/egress:v1.15.0
+    depends_on: [livekit]
+    # SIGTERM drains indefinitely while a camera is publishing.
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+    network_mode: service:livekit
+    volumes: [videos:/out]
+    environment:
+      EGRESS_CONFIG_BODY: |
+        api_key: demo
+        api_secret: simple-livekit-local-development-key-only
+        ws_url: ws://127.0.0.1:7880
+        redis:
+          address: redis:6379
+  web:
+    build:
+      context: ../..
+      dockerfile: tests/simple_livekit/Dockerfile
+    depends_on: [egress]
+    init: true
+    ports: ["127.0.0.1:8000:8000"]
+    volumes: [database:/data, videos:/out]
+    environment:
+      LIVEKIT_API_KEY: demo
+      LIVEKIT_API_SECRET: simple-livekit-local-development-key-only
+      LIVEKIT_URL: http://livekit:7880
+volumes:
+  database:
+  videos:
+  events:

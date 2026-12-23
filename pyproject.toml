@@ -29,6 +29,7 @@ files = [
     "tests/django_tasks",
     "tests/marketplace",
     "tests/order_validation",
+    "tests/simple_livekit",
     "tests/transfer",
     "tests/webhooks",
 ]
@@ -68,6 +69,7 @@ include = [
     "tests/django_tasks",
     "tests/marketplace",
     "tests/order_validation",
+    "tests/simple_livekit",
     "tests/transfer",
     "tests/webhooks",
 ]
