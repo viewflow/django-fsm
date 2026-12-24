@@ -1,0 +1,18 @@
+{
+  "cla_version": "1.0",
+  "pull_request": 338,
+  "url": "https://github.com/viewflow/django-fsm/pull/338",
+  "title": "Recover a Square Sandbox refund across two MCP agent sessions (#327)",
+  "base": "master",
+  "head_sha": "903b736981103d3abce41fe801f6f06a6eafde45",
+  "merge_commit_sha": "f13c41ff75ae5abf568c1547909284bf50fb3496",
+  "merged_at": "2026-12-24T05:43:54Z",
+  "merged_by": "kmmbvnr",
+  "signatures": [],
+  "unsigned": [],
+  "exempt": [
+    "kmmbvnr"
+  ],
+  "unlinked": [],
+  "coAuthors": []
+}
