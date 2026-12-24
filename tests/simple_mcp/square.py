@@ -9,8 +9,48 @@ from django.conf import settings
 from . import simulator
 
 
+class Refused(Exception):
+    """Square explicitly refused the original refund submission."""
+
+
+# Only documented refusals for this POST. Other 4xx responses (including
+# idempotency conflicts) may refer to an existing refund.
+REFUSALS = {
+    400: {
+        "GENERIC_DECLINE",
+        "INSUFFICIENT_PERMISSIONS_FOR_REFUND",
+        "PAYMENT_NOT_REFUNDABLE",
+        "PAYMENT_NOT_REFUNDABLE_DUE_TO_DISPUTE",
+        "REFUND_AMOUNT_INVALID",
+        "REFUND_DECLINED",
+        "REFUND_ERROR_PAYMENT_NEEDS_COMPLETION",
+        "UNSUPPORTED_COUNTRY",
+        "UNSUPPORTED_CURRENCY",
+    },
+    401: {
+        "UNAUTHORIZED",
+        "ACCESS_TOKEN_EXPIRED",
+        "ACCESS_TOKEN_REVOKED",
+        "CLIENT_DISABLED",
+    },
+    403: {"FORBIDDEN", "INSUFFICIENT_SCOPES"},
+}
+
+
 class Unverified(Exception):
     """A missing, ambiguous or inconsistent result is never permission to retry."""
+
+
+def is_refusal(status: int, data: object) -> bool:
+    codes = REFUSALS.get(status)
+    if not codes or not isinstance(data, dict) or data.get("refund") is not None:
+        return False
+    errors = data.get("errors")
+    if not isinstance(errors, list) or not errors:
+        return False
+    return all(
+        isinstance(error, dict) and error.get("code") in codes for error in errors
+    )
 
 
 def call(path: str, body: dict | None = None) -> dict:
@@ -33,8 +73,14 @@ def call(path: str, body: dict | None = None) -> dict:
                 follow_redirects=False,
             )
             entry.outcome = str(response.status_code)
-            response.raise_for_status()
             result = response.json()
+            if (
+                method == "POST"
+                and path == "refunds"
+                and is_refusal(response.status_code, result)
+            ):
+                raise Refused
+            response.raise_for_status()
         else:
             result = simulator.request(path, body)
             entry.outcome = "200"

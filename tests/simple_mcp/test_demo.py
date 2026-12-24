@@ -104,7 +104,7 @@ class RefundTests(TransactionTestCase):
         args = '{"request_id":"R-1042"}'
         replies = [
             tool("submit_refund", args),
-            tool("list_pending_requests", "{}"),
+            tool("list_pending_requests", ""),
             tool("recover_refund", args),
             {"content": "Done"},
         ]
@@ -148,12 +148,62 @@ class RefundTests(TransactionTestCase):
                     ],
                 )
                 self.assertNotIn(key, str(conversations))
+                # The model must also receive valid JSON on the following turn.
+                function = conversations[2][-2]["tool_calls"][0]["function"]
+                self.assertEqual(function["arguments"], "{}")
                 self.assertEqual((await Request.objects.aget()).state, "completed")
                 self.assertEqual(await self.posts.acount(), 1)
             finally:
                 for agent in views.agents.values():
                     agent.inbox.put_nowait("")
                 await views.server
+
+    async def test_model_rejection_reports_the_parameter_without_echoing_secrets(self):
+        error = {
+            "code": "unsupported_value",
+            "param": "temperature",
+            "message": "Unsupported value. Token secret-value",
+        }
+        response = httpx.Response(
+            400, json={"error": error}, request=httpx.Request("POST", "https://test")
+        )
+        agent = client.Agent()
+        agent.inbox.put_nowait("List cases")
+        agent.inbox.put_nowait("")
+        with (
+            patch.object(client, "MODEL", "test"),
+            patch.object(httpx.AsyncClient, "post", return_value=response) as post,
+        ):
+            await agent.run()
+        self.assertNotIn("temperature", post.call_args.kwargs["json"])
+        message = agent.chat[-1]["text"]
+        self.assertIn("400", message)
+        self.assertIn("unsupported_value", message)
+        self.assertIn("temperature", message)
+        self.assertNotIn("secret-value", message)
+        self.assertEqual(len(agent.history), 1)
+
+    async def test_sandbox_child_gets_network_settings_without_the_model_key(self):
+        network = {
+            "HTTPS_PROXY": "http://proxy.invalid",
+            "no_proxy": "localhost",
+            "SSL_CERT_FILE": "/test/ca.pem",
+            "SSL_CERT_DIR": "/test/certs",
+        }
+        with (
+            self.settings(SANDBOX=True),
+            patch.dict(
+                os.environ,
+                network,
+                SIMPLE_MCP_API_KEY="model",
+                SQUARE_SANDBOX_TOKEN="test",
+            ),
+            patch.object(client, "stdio_client", wraps=client.stdio_client) as launch,
+        ):
+            async with connect():
+                env = launch.call_args.args[0].env
+                self.assertEqual({k: env.get(k) for k in network}, network)
+                self.assertNotIn("SIMPLE_MCP_API_KEY", env)
 
     async def test_lost_local_result_and_duplicate_mcp_calls(self):
         args = {"request_id": self.row.pk}
@@ -300,6 +350,75 @@ class RefundTests(TransactionTestCase):
         with self.assertRaises(ConcurrentTransition):
             self.row.submit()
         self.assertFalse(self.posts.exists())
+
+    async def test_refused_submit_closes_its_claim_without_a_refund(self):
+        for status, code in (
+            (401, "UNAUTHORIZED"),
+            (403, "INSUFFICIENT_SCOPES"),
+            (400, "REFUND_DECLINED"),
+        ):
+            case = await Request.objects.acreate(
+                pk=code, payment_id=self.row.payment_id, amount=2000
+            )
+            response = httpx.Response(
+                status,
+                json={"errors": [{"code": code}]},
+                request=httpx.Request("POST", "https://test"),
+            )
+            with (
+                self.settings(SANDBOX=True),
+                patch.dict(os.environ, SQUARE_SANDBOX_TOKEN="test"),
+                patch.object(httpx, "request", return_value=response) as http,
+            ):
+                for action in ("submit", "recover", "submit"):
+                    result = await operate(action, case.pk)
+                    self.assertEqual(result["state"], "failed")
+                http.assert_called_once()
+            await case.arefresh_from_db()
+            self.assertEqual(
+                (case.state_version, case.state_key, case.refund_id), (2, None, None)
+            )
+
+    async def test_uncertain_post_and_refused_lookup_keep_the_original_claim(self):
+        def error(status, *codes):
+            return httpx.Response(
+                status,
+                json={"errors": [{"code": code} for code in codes]},
+                request=httpx.Request("POST", "https://test"),
+            )
+
+        denied = httpx.Response(
+            403,
+            json={"errors": [{"code": "FORBIDDEN"}]},
+            request=httpx.Request("GET", "https://test"),
+        )
+        for number, response in enumerate(
+            (
+                httpx.ReadTimeout("Lost response"),
+                error(409, "CONFLICT"),
+                error(400, "IDEMPOTENCY_KEY_REUSED"),
+                error(400, "REFUND_DECLINED", "UNKNOWN"),
+                error(401),
+                error(503, "UNAVAILABLE"),
+            )
+        ):
+            case = await Request.objects.acreate(
+                pk=f"unknown-{number}", payment_id=self.row.payment_id, amount=2000
+            )
+            with (
+                self.settings(SANDBOX=True),
+                patch.dict(os.environ, SQUARE_SANDBOX_TOKEN="test"),
+                patch.object(httpx, "request", side_effect=[response, denied]) as http,
+            ):
+                for action in ("submit", "recover", "submit"):
+                    result = await operate(action, case.pk)
+                    self.assertEqual(result["state"], "unverified")
+                self.assertEqual(
+                    [call.args[0] for call in http.call_args_list], ["POST", "GET"]
+                )
+                key = http.call_args_list[0].kwargs["json"]["idempotency_key"]
+            await case.arefresh_from_db()
+            self.assertEqual((case.state_version, case.state_key), (1, key))
 
     def test_sandbox_request_and_audit_redaction(self):
         body = {**self.row.payload, "id": "rf_sandbox", "status": "COMPLETED"}

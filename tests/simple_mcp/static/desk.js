@@ -65,9 +65,11 @@ function chat(id,s) {
   form.querySelector('material-icon-button').disabled = !online || busy;
   input.disabled = !online;
   const action = ['completed','failed'].includes(s.state) ? 'repeat' : id==='B' || s.pending || s.refund ? 'find' : 'submit';
-  if (agent?.status==='stopped') {
+  const stopped = agent?.status === 'stopped';
+  input.placeholder = stopped ? 'Session ended' : '';
+  if (stopped) {
     input.value = '';
-    input.placeholder = 'Session ended';
+    delete form.dataset.action;
   } else if (form.dataset.action !== action && agent?.status !== 'working') {
     if (input.readOnly || !form.dataset.action || !input.value) input.value = prompts[action];
     form.dataset.action = action;
@@ -94,11 +96,12 @@ function render(s) {
   $('crash').disabled = pending || state!=='approved' || status!=='online';
   $('restart').disabled = busy || !(status==='stopped' || (!agents.B && status==='online' && current.chat.length));
   $('guide').textContent = error || (
-    status==='stopped' ? 'The server stopped. Restart it to hand the case to Agent B.' :
+    status==='stopped' ? 'The server stopped. Restart it to open a fresh session for Agent B.' :
     status==='working' ? 'Waiting for the agent to finish…' :
     pending ? 'The outcome is unverified. Recover the original refund before taking further action.' :
     state==='submitted' ? 'Square is still processing the refund. Check again later.' :
     state==='completed' ? 'Refund complete. Repeat the request and compare the attempt count and refund IDs.' :
+    state==='failed' && !refund ? 'The provider refused the request. No refund was issued.' :
     state==='failed' ? 'The provider rejected or failed the refund. This case is closed.' :
     'With the fault enabled, the server exits before Django can save the refund ID.');
   for (const id of ['A','B']) chat(id,s);

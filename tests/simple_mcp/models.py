@@ -37,10 +37,12 @@ class Request(models.Model):
             "reason": f"Support case {self.pk} / {self.marker.hex}",
         }
 
+    approval_inputs = ("queue", "payment_id", "amount", "marker")
+
     @state.transition(
         source="approved",
         target="submitted",
-        inputs=["queue", "payment_id", "amount", "marker"],
+        inputs=approval_inputs,
         results=["refund_id"],
     )
     def submit(self) -> str:
@@ -49,6 +51,10 @@ class Request(models.Model):
             os._exit(17)  # The provider accepted it. Django has not stored the ID.
         self.refund_id = refund["id"]
         return refund["status"]
+
+    @state.transition(source="approved", target="failed", inputs=approval_inputs)
+    def reject(self) -> None:
+        """The provider refused the request before issuing a refund ID."""
 
     @state.transition(source="submitted", target="completed", inputs=["refund_id"])
     def complete(self) -> None:

@@ -48,13 +48,20 @@ Ollama and run the following in the same virtual environment.
 Alternatively, set these variables for another OpenAI-compatible Chat
 Completions endpoint and set ``SIMPLE_MCP_API_KEY`` if required. The model
 gets the messages and tool results for its own session, including test
-case and refund IDs. Keep credentials out of chat.
+case and refund IDs. Keep credentials out of chat. The client leaves the
+temperature at the model's default. When the endpoint rejects a request,
+the chat shows the HTTP status and any recognizable error code and
+parameter name.
 
 Use a US `Square Sandbox <https://developer.squareup.com/docs/devtools/sandbox/overview>`_
 account and set ``SQUARE_SANDBOX_TOKEN`` in the shell to its Sandbox access
 token. Never use production credentials. The adapter uses only
 ``connect.squareupsandbox.com`` and a
 `test payment token <https://developer.squareup.com/docs/devtools/sandbox/payments>`_.
+
+The Sandbox server inherits the desk's
+`HTTPX proxy and certificate settings <https://www.python-httpx.org/environment_variables/>`_.
+It receives the Sandbox token and has no need for the model API key.
 
 .. code-block:: console
 
@@ -107,6 +114,13 @@ What prevents a second refund
   It requires exactly one matching marker and checks the returned ID,
   payment, amount, currency and status. Then ``submit.reconcile(key)``
   commits the ID without a second POST. Later checks use that exact ID.
+* If Square explicitly refuses the initial refund POST, for example with
+  ``REFUND_DECLINED`` or an
+  `authorization error <https://developer.squareup.com/docs/build-basics/general-considerations/handling-errors>`_,
+  ``submit.reconcile(key, via=reject)`` closes the case as **failed**
+  without a refund ID. This requires a matching HTTP status and known
+  error codes. An authorization error during a lookup cannot establish
+  the outcome of an earlier POST.
 * If the lookup fails, nothing matches or the evidence is ambiguous,
   the operation stays visible for review. This example assumes no retry
   window for Square and never resends an uncertain request. A duplicate

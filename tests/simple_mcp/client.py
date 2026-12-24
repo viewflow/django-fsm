@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 import json
 import os
+import re
 import sys
 
 from django.conf import settings
@@ -26,6 +27,16 @@ manual review is needed. Reply briefly in the user's language."""
 async def connect() -> AsyncIterator[ClientSession]:
     env = {"SIMPLE_MCP_DIR": str(settings.HOME)}
     if settings.SANDBOX:
+        # Match the desk's HTTPX settings without inheriting model credentials.
+        network = {
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+        }
+        env.update((k, v) for k, v in os.environ.items() if k.upper() in network)
         env.update(
             SIMPLE_MCP_SANDBOX="1",
             SQUARE_SANDBOX_TOKEN=os.environ["SQUARE_SANDBOX_TOKEN"],
@@ -54,11 +65,33 @@ async def completion(messages: list[dict], tools: list[dict]) -> dict:
                 "model": MODEL,
                 "messages": messages,
                 "tools": tools,
-                "temperature": 0,
             },
         )
         response.raise_for_status()
         return response.json()["choices"][0]["message"]
+
+
+def model_error(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        response = exc.response
+        message = f"Model endpoint returned HTTP {response.status_code}."
+        # Free-form messages can echo prompts or credentials.
+        try:
+            data = response.json()
+        except ValueError:
+            return message
+        error = data.get("error") if isinstance(data, dict) else None
+        if isinstance(error, dict):
+            for field in ("code", "param"):
+                value = error.get(field)
+                if isinstance(value, str) and re.fullmatch(
+                    r"[a-z][a-z0-9_]{0,63}", value
+                ):
+                    message += f" {field}={value}"
+        return message
+    if isinstance(exc, httpx.HTTPError):
+        return "Could not reach the model endpoint. Check the connection."
+    return "Check the model and its tool support."
 
 
 class Agent:
@@ -99,16 +132,10 @@ class Agent:
                         KeyError,
                         TypeError,
                         IndexError,
-                    ):
-                        del self.history[
-                            previous:
-                        ]  # Drop any incomplete tool exchange.
-                        self.chat.append(
-                            {
-                                "role": "error",
-                                "text": "Check the model and its tool support.",
-                            }
-                        )
+                    ) as exc:
+                        # Drop any incomplete tool exchange.
+                        del self.history[previous:]
+                        self.chat.append({"role": "error", "text": model_error(exc)})
         except Exception:
             self.chat.append(
                 {
@@ -149,6 +176,9 @@ class Agent:
             )
             for call in calls:
                 fn = call["function"]
+                # Normalize the history too, since the next model call replays it.
+                if fn["name"] == "list_pending_requests" and not fn.get("arguments"):
+                    fn["arguments"] = "{}"
                 result = await self.call(
                     session, fn["name"], json.loads(fn["arguments"])
                 )

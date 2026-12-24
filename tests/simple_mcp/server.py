@@ -43,8 +43,13 @@ def operate(action: str, request_id: str = "") -> dict[str, Any]:
         return {"error": "Case unavailable"}
     try:
         if action == "submit" and row.state == "approved" and not row.state_key:
-            status = row.submit()
-            row.settle(status)
+            try:
+                status = row.submit()
+            except square.Refused:
+                assert row.state_key is not None
+                row.submit.reconcile(row.state_key, via=row.reject)
+            else:
+                row.settle(status)
         elif action == "recover":
             row.recover()
     except (ConcurrentTransition, RecoveryConflict, square.Unverified):
