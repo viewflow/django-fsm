@@ -56,6 +56,10 @@ class Request(models.Model):
     def reject(self) -> None:
         """The provider refused the request before issuing a refund ID."""
 
+    @state.transition(source="approved", target="approved", inputs=approval_inputs)
+    def release(self) -> None:
+        """Square denied access before it could use this approval."""
+
     @state.transition(source="submitted", target="completed", inputs=["refund_id"])
     def complete(self) -> None:
         pass

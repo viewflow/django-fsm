@@ -45,6 +45,9 @@ Ollama and run the following in the same virtual environment.
     export SIMPLE_MCP_MODEL=qwen3:1.7b
     export SIMPLE_MCP_BASE_URL=http://127.0.0.1:11434/v1
 
+If you use an HTTP proxy, include ``127.0.0.1,localhost`` in ``NO_PROXY``
+so requests to local Ollama stay on your machine.
+
 Alternatively, set these variables for another OpenAI-compatible Chat
 Completions endpoint and set ``SIMPLE_MCP_API_KEY`` if required. The model
 gets the messages and tool results for its own session, including test
@@ -95,6 +98,12 @@ omit ``--sandbox``. A restart reuses the local files under
 set ``SIMPLE_MCP_DIR`` to a fresh directory before launching. Each new
 Sandbox run seeds a separate test payment.
 
+If Square denies access, the agent stops the current turn. Check the
+Sandbox permissions and ``SQUARE_SANDBOX_TOKEN``, then restart the Python
+demo from the terminal with the same data directory. The **Restart server**
+button starts another MCP process with the desk's existing credentials.
+Ask the agent to find outstanding cases again.
+
 What prevents a second refund
 -----------------------------
 
@@ -114,15 +123,18 @@ What prevents a second refund
   It requires exactly one matching marker and checks the returned ID,
   payment, amount, currency and status. Then ``submit.reconcile(key)``
   commits the ID without a second POST. Later checks use that exact ID.
-* If Square explicitly refuses the initial refund POST, for example with
-  ``REFUND_DECLINED`` or an
-  `authorization error <https://developer.squareup.com/docs/build-basics/general-considerations/handling-errors>`_,
+* If Square explicitly denies access on the initial refund POST,
+  ``submit.reconcile(key, via=release)`` clears that claim and keeps the
+  case **approved**. A new submission after correcting access gets a new
+  key. This requires a matching HTTP status and known access errors only,
+  including ``INSUFFICIENT_PERMISSIONS_FOR_REFUND`` with HTTP 400.
+* If Square refuses the refund itself, for example with
+  `REFUND_DECLINED <https://developer.squareup.com/reference/square/refunds-api/refund-payment>`_,
   ``submit.reconcile(key, via=reject)`` closes the case as **failed**
-  without a refund ID. This requires a matching HTTP status and known
-  error codes. An authorization error during a lookup cannot establish
-  the outcome of an earlier POST.
+  without a refund ID.
 * If the lookup fails, nothing matches or the evidence is ambiguous,
-  the operation stays visible for review. This example assumes no retry
+  the operation stays visible for review. An access error during a lookup
+  leaves the original claim intact. This example assumes no retry
   window for Square and never resends an uncertain request. A duplicate
   submission reads the saved state. A separate transition records the
   `final provider status <https://developer.squareup.com/docs/payments-api/refund-payments>`_.

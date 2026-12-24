@@ -9,6 +9,17 @@ from django.conf import settings
 from . import simulator
 
 
+class Unverified(Exception):
+    """A missing, ambiguous or inconsistent result is never permission to retry."""
+
+    def __init__(self, status: int | None = None):
+        self.status = status
+
+
+class AccessDenied(Unverified):
+    """Square denied access to this particular request."""
+
+
 class Refused(Exception):
     """Square explicitly refused the original refund submission."""
 
@@ -16,17 +27,17 @@ class Refused(Exception):
 # Only documented refusals for this POST. Other 4xx responses (including
 # idempotency conflicts) may refer to an existing refund.
 REFUSALS = {
-    400: {
-        "GENERIC_DECLINE",
-        "INSUFFICIENT_PERMISSIONS_FOR_REFUND",
-        "PAYMENT_NOT_REFUNDABLE",
-        "PAYMENT_NOT_REFUNDABLE_DUE_TO_DISPUTE",
-        "REFUND_AMOUNT_INVALID",
-        "REFUND_DECLINED",
-        "REFUND_ERROR_PAYMENT_NEEDS_COMPLETION",
-        "UNSUPPORTED_COUNTRY",
-        "UNSUPPORTED_CURRENCY",
-    },
+    "GENERIC_DECLINE",
+    "PAYMENT_NOT_REFUNDABLE",
+    "PAYMENT_NOT_REFUNDABLE_DUE_TO_DISPUTE",
+    "REFUND_AMOUNT_INVALID",
+    "REFUND_DECLINED",
+    "REFUND_ERROR_PAYMENT_NEEDS_COMPLETION",
+    "UNSUPPORTED_COUNTRY",
+    "UNSUPPORTED_CURRENCY",
+}
+ACCESS_ERRORS = {
+    400: {"INSUFFICIENT_PERMISSIONS_FOR_REFUND"},
     401: {
         "UNAUTHORIZED",
         "ACCESS_TOKEN_EXPIRED",
@@ -37,13 +48,12 @@ REFUSALS = {
 }
 
 
-class Unverified(Exception):
-    """A missing, ambiguous or inconsistent result is never permission to retry."""
-
-
-def is_refusal(status: int, data: object) -> bool:
-    codes = REFUSALS.get(status)
-    if not codes or not isinstance(data, dict) or data.get("refund") is not None:
+def only_errors(data: object, codes: set[str]) -> bool:
+    if (
+        not isinstance(data, dict)
+        or data.get("refund") is not None
+        or data.get("payment") is not None
+    ):
         return False
     errors = data.get("errors")
     if not isinstance(errors, list) or not errors:
@@ -57,6 +67,7 @@ def call(path: str, body: dict | None = None) -> dict:
     from .models import Call
 
     method = "POST" if body else "GET"
+    status = None
     route = path.split("/")[0] + ("/:id" if "/" in path else "")
     entry = Call.objects.create(route=f"{method} /v2/{route}")
     try:
@@ -72,12 +83,16 @@ def call(path: str, body: dict | None = None) -> dict:
                 timeout=12,
                 follow_redirects=False,
             )
-            entry.outcome = str(response.status_code)
+            status = response.status_code
+            entry.outcome = str(status)
             result = response.json()
+            if status in ACCESS_ERRORS and only_errors(result, ACCESS_ERRORS[status]):
+                raise AccessDenied(status)
             if (
                 method == "POST"
                 and path == "refunds"
-                and is_refusal(response.status_code, result)
+                and status == 400
+                and only_errors(result, REFUSALS)
             ):
                 raise Refused
             response.raise_for_status()
@@ -93,7 +108,7 @@ def call(path: str, body: dict | None = None) -> dict:
             raise Unverified
         return item
     except (httpx.HTTPError, ValueError, KeyError, TypeError):
-        raise Unverified from None
+        raise Unverified(status) from None
     finally:
         entry.save(update_fields=["outcome"])
 

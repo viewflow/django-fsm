@@ -19,18 +19,19 @@ async function act(path, data) {
   if (busy) return;
   busy = true;
   error = '';
-  try { await post(path,data); }
-  catch (e) { error = e.message; }
+  try { await post(path,data); return true; }
+  catch (e) { error = e.message; return false; }
   finally { busy = false; }
 }
 for (const id of ['A','B']) {
   const form = $(id).querySelector('form'), input = form.querySelector('textarea');
   const button = form.querySelector('material-icon-button');
-  function send() {
+  async function send() {
     if (button.disabled || busy || !input.value.trim()) return;
-    act('send/' + id, {message:input.value, action:form.dataset.action, crash:$('crash').checked});
+    const message = input.value;
     button.disabled = true;
-    if (!input.readOnly) input.value = '';
+    const sent = await act('send/' + id, {message, action:form.dataset.action, crash:$('crash').checked});
+    if (sent && !input.readOnly && input.value === message) input.value = '';
   }
   button.onclick = send;
   form.onsubmit = e => { e.preventDefault(); send(); };
@@ -67,10 +68,10 @@ function chat(id,s) {
   const action = ['completed','failed'].includes(s.state) ? 'repeat' : id==='B' || s.pending || s.refund ? 'find' : 'submit';
   const stopped = agent?.status === 'stopped';
   input.placeholder = stopped ? 'Session ended' : '';
-  if (stopped) {
+  if (stopped && (input.readOnly || !input.value)) {
     input.value = '';
     delete form.dataset.action;
-  } else if (form.dataset.action !== action && agent?.status !== 'working') {
+  } else if (!stopped && form.dataset.action !== action && agent?.status !== 'working') {
     if (input.readOnly || !form.dataset.action || !input.value) input.value = prompts[action];
     form.dataset.action = action;
   }
@@ -108,8 +109,8 @@ function render(s) {
   $('payment').textContent = s.payment;
   $('version').textContent = 'v'+version;
   $('state').textContent = state;
-  $('state').className = state==='completed'?'done':'';
-  $('result').textContent = pending ? 'submit pending · no ID' : refund || 'No refund ID yet';
+  $('state').className = state==='completed' ? 'done' : state==='failed' ? 'failed' : '';
+  $('result').textContent = pending ? 'submit pending · no ID' : refund || (state==='failed' ? 'No refund issued' : 'No refund ID yet');
   $('attempts').textContent = calls.filter(c=>c.route==='POST /v2/refunds').length;
   const key = JSON.stringify(calls);
   if (lastLog !== key) {
@@ -117,7 +118,8 @@ function render(s) {
     $('count').textContent = calls.length + ' calls';
     $('log').replaceChildren(...calls.reverse().map(c=>{
       const item=entry('li','');
-      item.append(entry('time',new Date(c.created).toLocaleTimeString([],{hour12:false})),c.route,entry('b',c.outcome));
+      const outcome = entry('b', c.outcome, /^2\d\d$/.test(c.outcome) ? 'done' : 'failed');
+      item.append(entry('time',new Date(c.created).toLocaleTimeString([],{hour12:false})),c.route,outcome);
       return item;
     }));
   }

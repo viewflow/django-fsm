@@ -69,6 +69,7 @@ textarea {flex:1; min-width:0; font:500 14px/1.45 Manrope,sans-serif; color:inhe
 .stats strong {display:block; margin:5px 0; font-size:23px; letter-spacing:-.9px}
 #state {color:var(--purple); text-transform:capitalize}
 #state.done {color:var(--green)}
+#state.failed,li b.failed {color:#b3261e}
 code {display:block; color:var(--gray); font:12px/1.5 ui-monospace,monospace; overflow-wrap:anywhere}
 details {border-top:1px solid var(--line); padding:15px 22px}
 summary {cursor:pointer; font-weight:700}

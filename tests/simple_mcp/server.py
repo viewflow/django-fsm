@@ -45,6 +45,10 @@ def operate(action: str, request_id: str = "") -> dict[str, Any]:
         if action == "submit" and row.state == "approved" and not row.state_key:
             try:
                 status = row.submit()
+            except square.AccessDenied:
+                assert row.state_key is not None
+                row.submit.reconcile(row.state_key, via=row.release)
+                raise
             except square.Refused:
                 assert row.state_key is not None
                 row.submit.reconcile(row.state_key, via=row.reject)
@@ -52,6 +56,10 @@ def operate(action: str, request_id: str = "") -> dict[str, Any]:
                 row.settle(status)
         elif action == "recover":
             row.recover()
+    except square.AccessDenied:
+        # Only a denied submission releases its claim. A denied lookup proves
+        # nothing about the original POST.
+        return {**describe(row), "error": "square_access_denied"}
     except (ConcurrentTransition, RecoveryConflict, square.Unverified):
         # Discard any results still in memory after a failed conditional write.
         row = cases.get(pk=request_id)

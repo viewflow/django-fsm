@@ -14,13 +14,16 @@ import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from .square import AccessDenied
+
 MODEL = os.environ.get("SIMPLE_MCP_MODEL", "")
 INSTRUCTIONS = """You are a support agent. Use the available tools for every request.
 Find outstanding cases with list_pending_requests. Use submit_refund for approved
 cases, recover_refund for unverified or submitted ones. If asked to repeat a
 known request, call submit_refund with its ID. Never invent IDs. Do not retry
-within a turn. Only completed means success. If still unverified, report that
-manual review is needed. Reply briefly in the user's language."""
+within a turn. Only completed means success. If a case is still unverified
+after recover_refund, report that manual review is needed. Reply briefly in
+the user's language."""
 
 
 @asynccontextmanager
@@ -71,10 +74,23 @@ async def completion(messages: list[dict], tools: list[dict]) -> dict:
         return response.json()["choices"][0]["message"]
 
 
-def model_error(exc: Exception) -> str:
+def agent_error(exc: Exception) -> str:
+    if isinstance(exc, AccessDenied):
+        return (
+            "Square denied access. Check the Sandbox token and permissions, "
+            "then restart the demo from the terminal before trying again."
+        )
+    if isinstance(exc, httpx.TimeoutException):
+        return "The model timed out. Check the case before trying again."
     if isinstance(exc, httpx.HTTPStatusError):
         response = exc.response
         message = f"Model endpoint returned HTTP {response.status_code}."
+        if response.status_code == 404:
+            message += (
+                " Check the endpoint and model name. For Ollama, pull the model first."
+            )
+        elif response.status_code == 400:
+            message += " Check the request parameters and the model's tool support."
         # Free-form messages can echo prompts or credentials.
         try:
             data = response.json()
@@ -127,6 +143,7 @@ class Agent:
                         else:
                             await self.guided(session, message)
                     except (
+                        AccessDenied,
                         httpx.HTTPError,
                         ValueError,
                         KeyError,
@@ -135,7 +152,7 @@ class Agent:
                     ) as exc:
                         # Drop any incomplete tool exchange.
                         del self.history[previous:]
-                        self.chat.append({"role": "error", "text": model_error(exc)})
+                        self.chat.append({"role": "error", "text": agent_error(exc)})
         except Exception:
             self.chat.append(
                 {
@@ -151,6 +168,9 @@ class Agent:
         result = await session.call_tool(name, args)
         if result.isError or result.structuredContent is None:
             return {"error": "Tool call failed. Check the case."}
+        if result.structuredContent.get("error") == "square_access_denied":
+            # Stop the whole turn, including queued calls for other approvals.
+            raise AccessDenied
         return result.structuredContent
 
     async def turn(

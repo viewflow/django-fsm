@@ -15,6 +15,7 @@ from .models import Call, Request
 
 agents: dict[str, Agent] = {}
 server: asyncio.Task
+restarting = asyncio.Lock()
 prompts = {
     "submit": "Process the approved refund R-1042.",
     "find": "Find and finish outstanding cases.",
@@ -66,14 +67,17 @@ async def status(request: HttpRequest) -> JsonResponse:
 
 @require_POST
 async def restart(request: HttpRequest) -> HttpResponse:
-    agent = agents["B"] if "B" in agents else agents["A"]
-    if agent.status == "online":
-        agent.status = "closing"
-        agent.inbox.put_nowait("")
-        await server
-    elif agent.status != "stopped":
+    if restarting.locked():
         return HttpResponse(status=409)
-    start("B")
+    async with restarting:
+        agent = agents["B"] if "B" in agents else agents["A"]
+        if agent.status == "online":
+            agent.status = "closing"
+            agent.inbox.put_nowait("")
+            await server
+        elif agent.status != "stopped":
+            return HttpResponse(status=409)
+        start("B")
     return HttpResponse(status=204)
 
 

@@ -2,7 +2,9 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
+import socket
 from threading import Barrier
 from unittest.mock import patch
 
@@ -13,10 +15,10 @@ from django.test import TransactionTestCase
 from django_fsm import ConcurrentTransition
 from mcp import McpError
 from mcp.shared.session import CONNECTION_CLOSED
+from mcp.types import CallToolResult
 
-from . import client, square, views
+from . import client, demo, square, views
 from .client import connect
-from .demo import seed
 from .models import Call, Request
 from .server import operate
 
@@ -29,9 +31,73 @@ class RefundTests(TransactionTestCase):
             str(connection.settings_dict["NAME"]), str(settings.DATA / "desk.sqlite3")
         )
         self.addCleanup((settings.DATA / "provider.sqlite3").unlink, missing_ok=True)
-        seed()
+        demo.seed()
         self.row = Request.objects.get()
         self.posts = Call.objects.filter(route="POST /v2/refunds")
+
+    def test_occupied_port_stops_before_creating_a_payment_or_agent(self):
+        with (
+            socket.socket() as busy,
+            patch("uvicorn.Config.configure_logging"),
+            self.assertLogs("uvicorn.error", "ERROR"),
+            patch.object(demo, "seed") as payment,
+            patch.object(views, "start") as start,
+        ):
+            busy.bind(("127.0.0.1", 0))
+            busy.listen()
+            with self.assertRaises(SystemExit) as error:
+                demo.run(busy.getsockname()[1])
+            self.assertNotEqual(error.exception.code, 0)
+            payment.assert_not_called()
+            start.assert_not_called()
+
+    def test_seed_reports_invalid_token_and_preserves_payment_key(self):
+        self.row.delete()
+        key = (settings.DATA / "seed-key").read_text()
+        response = httpx.Response(
+            401,
+            json={"errors": [{"code": "UNAUTHORIZED", "detail": "secret"}]},
+            request=httpx.Request("POST", "https://test"),
+        )
+        with (
+            self.settings(SANDBOX=True),
+            patch.dict(os.environ, SQUARE_SANDBOX_TOKEN="secret"),
+            patch.object(httpx, "request", return_value=response),
+            self.assertRaisesRegex(SystemExit, "401.*SQUARE_SANDBOX_TOKEN") as error,
+        ):
+            demo.seed()
+        self.assertNotIn("secret", str(error.exception))
+        self.assertEqual((settings.DATA / "seed-key").read_text(), key)
+        self.assertFalse(Request.objects.exists())
+
+    async def test_overlapping_restarts_only_launch_one_agent(self):
+        a = client.Agent()
+        a.status = "online"
+        stopped = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def close():
+            await a.inbox.get()
+            a.status = "stopped"
+            stopped.set()
+            await finish.wait()
+
+        with (
+            patch.object(views, "agents", {"A": a}),
+            patch.object(views, "server", asyncio.create_task(close()), create=True),
+            patch.object(views, "start") as start,
+        ):
+            first = asyncio.create_task(self.async_client.post("/restart/"))
+            try:
+                await asyncio.wait_for(stopped.wait(), 5)
+                with self.assertLogs("django.request", "WARNING"):
+                    second = await self.async_client.post("/restart/")
+                self.assertEqual(second.status_code, 409)
+            finally:
+                finish.set()
+                response = await first
+            self.assertEqual(response.status_code, 204)
+            start.assert_called_once_with("B")
 
     async def test_new_mcp_session_after_server_exit(self):
         await Request.objects.aupdate(crash=True)
@@ -157,6 +223,49 @@ class RefundTests(TransactionTestCase):
                 for agent in views.agents.values():
                     agent.inbox.put_nowait("")
                 await views.server
+
+    def test_model_errors_give_local_setup_hints(self):
+        for status, hint in ((400, "tool support"), (404, "pull the model")):
+            request = httpx.Request("POST", "https://test")
+            response = httpx.Response(status, text="secret", request=request)
+            error = httpx.HTTPStatusError("secret", request=request, response=response)
+            message = client.agent_error(error)
+            self.assertIn(hint, message)
+            self.assertNotIn("secret", message)
+        self.assertIn("timed out", client.agent_error(httpx.ReadTimeout("secret")))
+
+    async def test_access_error_stops_a_batch_before_the_next_submission(self):
+        calls = [
+            {
+                "id": case,
+                "function": {
+                    "name": "submit_refund",
+                    "arguments": json.dumps({"request_id": case}),
+                },
+            }
+            for case in ("R-1042", "R-1043")
+        ]
+        denied = CallToolResult(
+            content=[],
+            structuredContent={
+                "state": "approved",
+                "error": "square_access_denied",
+            },
+        )
+        agent = client.Agent()
+        agent.inbox.put_nowait("Submit both cases")
+        agent.inbox.put_nowait("")
+        with (
+            patch.object(client, "MODEL", "test"),
+            patch.object(client, "completion", return_value={"tool_calls": calls}),
+            patch.object(
+                client.ClientSession, "call_tool", return_value=denied
+            ) as tool,
+        ):
+            await agent.run()
+        tool.assert_awaited_once_with("submit_refund", {"request_id": "R-1042"})
+        self.assertIn("Square denied access", agent.chat[-1]["text"])
+        self.assertEqual(len(agent.history), 1)
 
     async def test_model_rejection_reports_the_parameter_without_echoing_secrets(self):
         error = {
@@ -351,33 +460,74 @@ class RefundTests(TransactionTestCase):
             self.row.submit()
         self.assertFalse(self.posts.exists())
 
-    async def test_refused_submit_closes_its_claim_without_a_refund(self):
-        for status, code in (
-            (401, "UNAUTHORIZED"),
-            (403, "INSUFFICIENT_SCOPES"),
-            (400, "REFUND_DECLINED"),
+    async def test_denied_submission_keeps_approval_for_corrected_credentials(self):
+        for number, (status, code) in enumerate(
+            (
+                (401, "ACCESS_TOKEN_EXPIRED"),
+                (403, "INSUFFICIENT_SCOPES"),
+                (400, "INSUFFICIENT_PERMISSIONS_FOR_REFUND"),
+            )
         ):
             case = await Request.objects.acreate(
-                pk=code, payment_id=self.row.payment_id, amount=2000
+                pk=f"access-{number}", payment_id=self.row.payment_id, amount=2000
             )
-            response = httpx.Response(
-                status,
-                json={"errors": [{"code": code}]},
-                request=httpx.Request("POST", "https://test"),
+            request = httpx.Request("POST", "https://test")
+            denied = httpx.Response(
+                status, json={"errors": [{"code": code}]}, request=request
             )
+            refund = {**case.payload, "id": f"rf_{number}", "status": "COMPLETED"}
+            accepted = httpx.Response(200, json={"refund": refund}, request=request)
             with (
                 self.settings(SANDBOX=True),
-                patch.dict(os.environ, SQUARE_SANDBOX_TOKEN="test"),
-                patch.object(httpx, "request", return_value=response) as http,
+                patch.dict(os.environ, SQUARE_SANDBOX_TOKEN="expired"),
+                patch.object(httpx, "request", side_effect=[denied, accepted]) as http,
             ):
-                for action in ("submit", "recover", "submit"):
-                    result = await operate(action, case.pk)
-                    self.assertEqual(result["state"], "failed")
+                result = await operate("submit", case.pk)
+                self.assertEqual(result["error"], "square_access_denied")
+                self.assertIn(
+                    await operate("status", case.pk),
+                    (await operate("list"))["requests"],
+                )
+                await case.arefresh_from_db()
+                self.assertEqual(
+                    (case.state, case.state_version, case.state_key, case.refund_id),
+                    ("approved", 2, None, None),
+                )
                 http.assert_called_once()
-            await case.arefresh_from_db()
-            self.assertEqual(
-                (case.state_version, case.state_key, case.refund_id), (2, None, None)
-            )
+                os.environ["SQUARE_SANDBOX_TOKEN"] = "corrected"
+                result = await operate("submit", case.pk)
+                self.assertEqual(result["state"], "completed")
+                self.assertEqual(result["refund_id"], refund["id"])
+                self.assertEqual(await operate("submit", case.pk), result)
+                first, second = http.call_args_list
+                self.assertEqual(
+                    second.kwargs["headers"]["Authorization"], "Bearer corrected"
+                )
+                self.assertNotEqual(
+                    first.kwargs["json"]["idempotency_key"],
+                    second.kwargs["json"]["idempotency_key"],
+                )
+
+    async def test_refused_submit_closes_its_claim_without_a_refund(self):
+        response = httpx.Response(
+            400,
+            json={"errors": [{"code": "REFUND_DECLINED"}]},
+            request=httpx.Request("POST", "https://test"),
+        )
+        with (
+            self.settings(SANDBOX=True),
+            patch.dict(os.environ, SQUARE_SANDBOX_TOKEN="test"),
+            patch.object(httpx, "request", return_value=response) as http,
+        ):
+            for action in ("submit", "recover", "submit"):
+                result = await operate(action, self.row.pk)
+                self.assertEqual(result["state"], "failed")
+            http.assert_called_once()
+        await self.row.arefresh_from_db()
+        self.assertEqual(
+            (self.row.state_version, self.row.state_key, self.row.refund_id),
+            (2, None, None),
+        )
 
     async def test_uncertain_post_and_refused_lookup_keep_the_original_claim(self):
         def error(status, *codes):
@@ -398,6 +548,8 @@ class RefundTests(TransactionTestCase):
                 error(409, "CONFLICT"),
                 error(400, "IDEMPOTENCY_KEY_REUSED"),
                 error(400, "REFUND_DECLINED", "UNKNOWN"),
+                error(401, "UNAUTHORIZED", "UNKNOWN"),
+                error(400, "INSUFFICIENT_PERMISSIONS_FOR_REFUND", "REFUND_DECLINED"),
                 error(401),
                 error(503, "UNAVAILABLE"),
             )
@@ -413,6 +565,8 @@ class RefundTests(TransactionTestCase):
                 for action in ("submit", "recover", "submit"):
                     result = await operate(action, case.pk)
                     self.assertEqual(result["state"], "unverified")
+                    if action == "recover":
+                        self.assertEqual(result["error"], "square_access_denied")
                 self.assertEqual(
                     [call.args[0] for call in http.call_args_list], ["POST", "GET"]
                 )
