@@ -10,9 +10,10 @@ the [generated SQL](../marketplace/test_sqlite.py) and
 ## Run TLC
 
 Use Java 21 and the
-[TLA+ 1.8.0 tools jar](https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar)
+[TLA+ tools build 2026.12.24.010009](https://github.com/viewflow/django-fsm/releases/download/ci-tla2tools-2026.12.24.010009/tla2tools.jar)
 (SHA-256 `146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89`).
-TLC prints its build date, 2026-12-24, instead of the release number.
+We mirror the JAR from [upstream revision 8650790](https://github.com/tlaplus/tlaplus/commit/865079098ff49444e6e0b814adf9f88699db9d61)
+because upstream replaces the file under the `v1.8.0` tag.
 Run the check from the repository root.
 
 ```sh

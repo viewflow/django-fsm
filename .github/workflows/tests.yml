@@ -86,7 +86,7 @@ jobs:
           distribution: temurin
           java-version: '21'
       - run: |
-          curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/viewflow/django-fsm/releases/download/ci-tla2tools-2026.12.24.010009/tla2tools.jar
           echo "146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
       - run: tests/spec/check.sh "$RUNNER_TEMP/tla2tools.jar"
       - uses: actions/setup-python@v5
