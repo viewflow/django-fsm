@@ -11,8 +11,8 @@ the [generated SQL](../marketplace/test_sqlite.py) and
 
 Use Java 21 and the
 [TLA+ 1.8.0 tools jar](https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar)
-(SHA-256 `b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7`).
-TLC prints its build date, 2026-12-16, instead of the release number.
+(SHA-256 `146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89`).
+TLC prints its build date, 2026-12-24, instead of the release number.
 Run the check from the repository root.
 
 ```sh
