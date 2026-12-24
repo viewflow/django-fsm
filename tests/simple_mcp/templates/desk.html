@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Refund desk · Simple MCP</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/material/theme.css">
+  <link rel="stylesheet" href="/static/desk.css">
+  <script type="module" src="/static/material/material.min.js"></script>
+  <script type="module" src="/static/desk.js"></script>
+</head>
+<body>
+<header><nav>
+  <svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="13" fill="#533ad8"/>
+    <path d="M10 24V14l5-3 5 3v12l5 3 5-3V16M10 18l10 6 10-6" fill="none" stroke="white" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  </svg>
+  <strong>Simple MCP</strong><span class="section">Refund desk</span>
+  <span class="source"><i>science</i>{% if sandbox %}Square Sandbox{% else %}Local simulator{% endif %}</span>
+  <span class="pill" id="connection">Connecting</span>
+</nav></header>
+<main>
+  {% csrf_token %}
+  <div class="intro">
+    <div><h1>Two agents, one refund</h1>
+      <p>Case <b>R-1042</b> <span>·</span> $20.00 approved <span>·</span> {{ model|default:"Guided demo" }}</p>
+    </div>
+    <div class="controls">
+      <label><material-switch id="crash" checked aria-label="Kill MCP server after submission"></material-switch>
+        <span>Kill MCP server<small>After the refund is accepted</small></span>
+      </label>
+      <material-button id="restart" variant="outlined" icon="restart_alt" label="Restart server" disabled></material-button>
+    </div>
+  </div>
+  <div class="agents">
+  {% for name in 'AB' %}
+    <section class="agent" id="{{ name }}">
+      <div class="top">
+        <div class="avatar"><i>{% if name == 'A' %}smart_toy{% else %}robot_2{% endif %}</i></div>
+        <div><h2>Agent {{ name }}</h2><small>{% if name == 'A' %}Submission{% else %}Recovery{% endif %}</small></div>
+        <span class="pill">Waiting</span>
+      </div>
+      <div class="transcript" role="log" aria-label="Agent {{ name }} conversation">
+        <div class="empty">
+          <i>{% if name == 'A' %}outbox{% else %}history{% endif %}</i>
+          {% if name == 'A' %}<b>Ready to submit</b>Send the approved case to Agent A.
+          {% else %}<b>Fresh session</b>Restart the server to start with an empty chat.{% endif %}
+        </div>
+      </div>
+      <form>
+        <textarea rows="2" aria-label="Message for Agent {{ name }}" maxlength="1000" {% if not model %}readonly{% endif %}>{% if name == 'A' %}{{ prompts.submit }}{% else %}{{ prompts.find }}{% endif %}</textarea>
+        <material-icon-button variant="filled" icon="arrow_upward" aria-label="Send to Agent {{ name }}" disabled></material-icon-button>
+      </form>
+    </section>
+  {% endfor %}
+  </div>
+  <div id="guide" role="status"></div>
+  <section class="proof">
+    <div class="top">
+      <h2>Refund verification</h2>
+      <material-button id="verify" icon="refresh" label="Check provider" variant="text"></material-button>
+    </div>
+    <div class="stats">
+      <div><span>Original payment</span><strong>$50.00</strong><code id="payment"></code></div>
+      <div><span>Refund attempts</span><strong id="attempts">0</strong><code>POST /v2/refunds</code></div>
+      <div><span>Provider refunds</span><strong id="total">Checking…</strong><code id="remote"></code></div>
+      <div><span>Django state <b id="version"></b></span><strong id="state">Loading…</strong><code id="result"></code></div>
+    </div>
+    <details open>
+      <summary>Provider activity <small id="count"></small></summary>
+      <ol id="log"></ol>
+    </details>
+  </section>
+</main>
+{{ prompts|json_script:"prompts" }}
+</body>
+</html>

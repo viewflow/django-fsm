@@ -30,6 +30,7 @@ files = [
     "tests/marketplace",
     "tests/order_validation",
     "tests/simple_livekit",
+    "tests/simple_mcp",
     "tests/transfer",
     "tests/webhooks",
 ]
@@ -70,6 +71,7 @@ include = [
     "tests/marketplace",
     "tests/order_validation",
     "tests/simple_livekit",
+    "tests/simple_mcp",
     "tests/transfer",
     "tests/webhooks",
 ]
